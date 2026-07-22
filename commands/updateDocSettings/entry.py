@@ -38,13 +38,24 @@ def update_doc_settings(eventArgs: adsk.core.DocumentEventArgs):
     # Make sure that it is the first time opening the document and that it is a Fusion Design and not Eagle or something.
     # Creating a new document will not trigger this event, so it should only trigger with imported files.
     # futil.log(f"{eventArgs.document.isSaved} {eventArgs.document.isModified} {eventArgs.document.isActive}")
-    if eventArgs.document.dataFile.versions.count == 1 and eventArgs.document.objectType == "adsk::fusion::FusionDocument":
-        design = adsk.fusion.FusionDocument.cast(eventArgs.document).design
-        design.designType = adsk.fusion.DesignTypes.ParametricDesignType
-        update_units, unit = get_settings()
-        futil.log(f"Update units: {update_units}, unit: {unit}")
-        if update_units:
-            design.fusionUnitsManager.distanceDisplayUnits = unit
+    doc = eventArgs.document
+    # Only Fusion Designs (skip Eagle/electronics and other document types).
+    if doc.objectType != "adsk::fusion::FusionDocument":
+        return
+    # A freshly imported file has exactly one version. Documents without a valid
+    # dataFile (e.g. new/unsaved/local docs) raise InternalValidationError when
+    # accessing dataFile.versions, so guard it and skip those gracefully.
+    try:
+        if doc.dataFile is None or doc.dataFile.versions.count != 1:
+            return
+    except:
+        return
+    design = adsk.fusion.FusionDocument.cast(doc).design
+    design.designType = adsk.fusion.DesignTypes.ParametricDesignType
+    update_units, unit = get_settings()
+    futil.log(f"Update units: {update_units}, unit: {unit}")
+    if update_units:
+        design.fusionUnitsManager.distanceDisplayUnits = unit
 
 def get_settings():
     settings = shared_state.load_settings(CMD_ID)
