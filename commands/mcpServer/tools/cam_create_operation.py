@@ -1,0 +1,176 @@
+# Copyright (c) Fusion-Essentials contributors
+# Dual-licensed under the MIT and Apache-2.0 licenses; see LICENSE-MIT and LICENSE-APACHE.
+
+"""Create (and by default generate) a CAM milling operation in a setup: pick a strategy, a tool by
+(library_url, index) reference, add it, and generate the toolpath."""
+
+import adsk.core
+import adsk.cam
+
+from ..mcp_primitives.tool import Tool
+from ..mcp_primitives.item import Item
+from ..mcp_primitives.registry import register
+from ._common import ok, error, safe
+from ._cam_common import get_cam, find_setup
+
+app = adsk.core.Application.get()
+
+
+def _doc_tool_at(cam, index):
+    """Fetch a Tool from THIS document's tool library by index (cam.documentToolLibrary). This is the
+    library cam_edit_tools writes to at scope='document' - so an agent can create an op against a
+    tool it just made in the doc, with no URL plumbing. Returns (tool, None) or (None, error)."""
+    dtl = safe(lambda: cam.documentToolLibrary)
+    if dtl is None:
+        return None, "This document has no document tool library."
+    n = safe(lambda: dtl.count, 0) or 0
+    if n == 0:
+        return None, ("The document tool library is empty. Add a tool first "
+                      "(cam_edit_tools scope='document' action='add').")
+    if not (0 <= index < n):
+        return None, f"tool_index {index} out of range (document library has {n} tools)."
+    t = safe(lambda: dtl.item(index))
+    return (t, None) if t is not None else (None, f"No tool at document index {index}.")
+
+
+def _tool_at(library_url, index):
+    """Fetch a Tool by (library_url, index) - the reference handle cam_edit_tools (list) returns for a
+    SHARED library (local/cloud/hub/Fusion samples). Returns (tool, None) or (None, error)."""
+    libs = safe(lambda: adsk.cam.CAMManager.get().libraryManager.toolLibraries)
+    if not libs:
+        return None, "Tool libraries unavailable."
+    url = safe(lambda: adsk.core.URL.create(library_url))
+    if not url:
+        return None, f"Bad tool_library_url '{library_url}'."
+    lib = safe(lambda: libs.toolLibraryAtURL(url))
+    if not lib:
+        return None, f"Could not load tool library at '{library_url}'."
+    n = safe(lambda: lib.count, 0) or 0
+    if not (0 <= index < n):
+        return None, f"tool_index {index} out of range (library has {n} tools)."
+    t = safe(lambda: lib.item(index))
+    if t is None:
+        return None, f"No tool at index {index}."
+    return t, None
+
+
+def _strategy_names(setup):
+    out = []
+    for s in safe(lambda: list(setup.operations.compatibleStrategies), []) or []:
+        nm = safe(lambda s=s: s.name)
+        if nm:
+            out.append(nm)
+    return out
+
+
+def handler(setup: str = "", strategy: str = "", tool_library_url: str = "",
+            tool_index: int = -1, tool_scope: str = "", generate: bool = True) -> dict:
+    """See TOOL_DESCRIPTION."""
+    cam, cerr = get_cam()
+    if not cam:
+        return error(cerr)
+
+    target, available = find_setup(cam, setup)
+    if not target:
+        return error(f"No setup named '{setup}'. Setups: {', '.join(str(n) for n in available)}.")
+
+    strategy = (strategy or "").strip()
+    strategies = _strategy_names(target)
+    if strategy not in strategies:
+        return error(f"Strategy '{strategy}' isn't compatible with setup '{setup}'. Compatible: "
+                     f"{', '.join(strategies[:40])}.")
+
+    # tool: document library (by index) or a shared library (by url + index)
+    tool_scope = (tool_scope or "").strip().lower()
+    if tool_index is None or tool_index < 0:
+        return error("Provide 'tool_index' (with 'tool_scope=document' for this doc's library, or "
+                     "'tool_library_url' for a shared one) - both from cam_edit_tools.")
+    if tool_scope == "document":
+        tool, terr = _doc_tool_at(cam, tool_index)
+    elif tool_library_url:
+        tool, terr = _tool_at(tool_library_url, tool_index)
+    else:
+        return error("Provide a tool reference: 'tool_scope=document' + 'tool_index', OR "
+                     "'tool_library_url' + 'tool_index' (from cam_edit_tools).")
+    if terr:
+        return error(terr)
+
+    # createInput can raise on an invalid strategy despite the check (be safe), so guard the mutation.
+    try:
+        opin = target.operations.createInput(strategy)
+    except Exception as e:
+        return error(f"createInput('{strategy}') failed: {e}")
+    if not opin:
+        return error(f"createInput('{strategy}') returned nothing.")
+    try:
+        opin.tool = tool
+    except Exception as e:
+        return error(f"Could not assign the tool to a '{strategy}' operation: {e}")
+
+    ops_before = safe(lambda: target.operations.count)
+    op = target.operations.add(opin)        # MUTATION
+    if not op:
+        return error("operations.add returned no operation.")
+    ops_after = safe(lambda: target.operations.count)
+    if ops_before is not None and ops_after is not None and ops_after <= ops_before:
+        return error(f"operations.add returned '{safe(lambda: op.name)}' but the setup's operation "
+                     f"count did not increase ({ops_before} before, {ops_after} after) - the "
+                     "operation did not land.")
+
+    result = {
+        "operation": safe(lambda: op.name),
+        "setup": setup,
+        "strategy": strategy,
+        "generation_started": False,
+        "note": "Operation created. " + ("" if generate else
+                "Pass generate=true (or call cam_generate) to compute the toolpath."),
+    }
+
+    if generate:
+        gerr = None
+        try:
+            cam.generateToolpath(op)         # async future; the op updates in place
+        except Exception as e:
+            gerr = str(e)
+        result["generation_started"] = gerr is None
+        if gerr:
+            result["generate_error"] = gerr
+            result["note"] = f"Operation created but toolpath generation errored: {gerr}"
+        else:
+            # hasToolpath/isToolpathValid read this early are STALE (the generation is async) -
+            # reporting them here would report a false negative, so they are deliberately omitted.
+            result["note"] = ("Operation created; toolpath generation started (async). Confirm with "
+                              "cam_get(include=['operations']) (hasToolpath / isToolpathValid) once "
+                              "generation completes.")
+    return ok(result)
+
+
+TOOL_DESCRIPTION = (
+    "CREATE a CAM milling operation in a setup (the 'apply an operation' half of CAM). 'setup' = the "
+    "setup name; 'strategy' = face / adaptive / pocket2d / drill / bore / contour2d / ... (validated "
+    "against the setup's compatible strategies). TOOL ref: 'tool_scope=document' + 'tool_index' (this "
+    "doc's library - what cam_edit_tools scope='document' adds; no URL needed) OR 'tool_library_url' "
+    "+ 'tool_index' (a shared library). 'generate' (default true) computes the toolpath. WRITES. Then "
+    "cam_select_geometry targets the geometry. cam_create_setup makes the setup first."
+)
+
+tool = (
+    Tool.create_simple(name="cam_create_operation", description=TOOL_DESCRIPTION)
+    .add_input_property("setup", {"type": "string", "description": "Setup name (from cam_get)."})
+    .add_input_property("strategy", {"type": "string",
+            "description": "Strategy name, e.g. face / adaptive / pocket2d / drill / bore / contour2d."})
+    .add_input_property("tool_scope", {"type": "string", "enum": ["document"],
+            "description": "Set 'document' to take the tool from this doc's library by tool_index (no url)."})
+    .add_input_property("tool_library_url", {"type": "string",
+            "description": "Shared tool library url (from cam_edit_tools) - omit if tool_scope=document."})
+    .add_input_property("tool_index", {"type": "integer",
+            "description": "Tool index within the chosen library (from cam_edit_tools)."})
+    .add_input_property("generate", {"type": "boolean",
+            "description": "Generate the toolpath after creating (default true)."})
+    .strict_schema()
+)
+item = Item.create_tool_item(tool=tool, write="write", handler=handler, run_on_main_thread=True)
+
+
+def register_tool():
+    register(item)

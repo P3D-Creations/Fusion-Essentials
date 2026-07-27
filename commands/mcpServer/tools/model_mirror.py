@@ -1,0 +1,100 @@
+# Copyright (c) Fusion-Essentials contributors
+# Dual-licensed under the MIT and Apache-2.0 licenses; see LICENSE-MIT and LICENSE-APACHE.
+
+"""MCP building block: mirror solid bodies across a plane.
+
+  model_mirror -> reflect one or more BODIES across a plane to make the symmetric half - the other
+                  side of a V-bank, a left/right bracket, a symmetric housing. Optionally join the
+                  mirror to the original. WRITES.
+
+"""
+
+import adsk.core
+import adsk.fusion
+
+from ..mcp_primitives.tool import Tool
+from ..mcp_primitives.item import Item
+from ..mcp_primitives.registry import register
+from ._common import error, ok, safe, target_component
+from . import _common
+from . import _inputs
+from . import _assert
+
+# PlaneRef input (multi-source: origin alias | construction name | face/plane handle) for the mirror plane.
+_PLANE = _inputs.PlaneRef("plane", default="yz", description="The plane to mirror across.")
+_BODIES = _inputs.BodyRefList("bodies", required=True, description="The bodies to mirror.")
+
+app = adsk.core.Application.get()
+
+
+def handler(bodies=None, plane: str = "yz", join: bool = False) -> dict:
+    """See TOOL_DESCRIPTION."""
+    design = _common.design()
+    if not design:
+        return error("No active design. Create or open a document first (see doc_new).")
+    comp = target_component(design)
+
+    # plane is a PlaneRef input: resolves an origin alias OR a construction-plane name OR a
+    # planar-face/plane handle - the kind handles all three (including arbitrary planes) + validation.
+    mirror_plane, perr = _PLANE.resolve(plane)
+    if perr:
+        return error(perr)
+
+    # bodies is a BodyRefList: each by handle (precise) or name; resolved+validated by the kind.
+    body_ents, berr = _BODIES.resolve(bodies)
+    if berr:
+        return error(berr)
+    coll = adsk.core.ObjectCollection.create()
+    for b in body_ents:
+        coll.add(b)
+    if coll.count == 0:
+        return error("No valid bodies resolved to mirror.")
+
+    try:
+        mi = comp.features.mirrorFeatures.createInput(coll, mirror_plane)
+        # combine the mirror with the source when requested (default keeps them separate)
+        mi.isCombine = bool(join)
+        feature = comp.features.mirrorFeatures.add(mi)
+    except Exception as e:
+        return error(f"Mirror failed: {e}.")
+    if not feature:
+        return error("Mirror returned no feature.")
+
+    result_bodies = []
+    fb = safe(lambda: feature.bodies)
+    for i in range(safe(lambda: fb.count, 0) if fb else 0):
+        result_bodies.append(safe(lambda i=i: fb.item(i).name))
+
+    return ok({
+        "mirrored": True,
+        "feature": safe(lambda: feature.name),
+    "source_bodies": [safe(lambda b=b: b.name) for b in body_ents],
+    "plane": (plane or "yz"),
+    "joined": bool(join),
+    "result_bodies": result_bodies,
+    "note": "Bodies mirrored across the plane. Pair with view_screenshot to view.",
+    })
+
+
+TOOL_DESCRIPTION = (
+    "Mirror solid BODIES across a plane - make the symmetric half (the other side of a "
+    "V-bank, a left/right part, a symmetric housing). 'bodies' is the body handle(s)/name(s) to "
+    "mirror (a list or comma-separated). 'plane' is an origin alias (xy/xz/yz), a construction-plane "
+    "name, or a planar-face/plane handle from find_geometry. 'join' combines the mirror with the "
+    "original into one body (default false = separate). WRITES; returns the resulting body names."
+)
+
+mirror_tool = (
+    Tool.create_simple(name="model_mirror", description=TOOL_DESCRIPTION)
+    .add_input_property(_BODIES.name, _BODIES.schema())
+    .add_input_property(_PLANE.name, _PLANE.schema())
+    .add_input_property("join", {"type": "boolean",
+            "description": "Combine the mirror with the original into one body (default false)."})
+    .strict_schema()
+)
+mirror_item = Item.create_tool_item(tool=mirror_tool, write="write", handler=handler, run_on_main_thread=True,
+                                    postconditions=[_assert.FeatureHealthy()])
+
+
+def register_tool():
+    register(mirror_item)
