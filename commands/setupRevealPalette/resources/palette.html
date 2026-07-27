@@ -1,0 +1,148 @@
+<meta charset="utf-8">
+<title>Reveal Component</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    font-family: "Segoe UI", Tahoma, Arial, sans-serif;
+    font-size: 12px; color: #1e1e1e; background: #f5f5f5;
+  }
+  #wrap { display: flex; flex-direction: column; height: 100%; box-sizing: border-box; padding: 6px; }
+  #top { flex: 0 0 auto; }
+  #filter {
+    width: 100%; box-sizing: border-box; padding: 4px 6px; margin-bottom: 4px;
+    border: 1px solid #b0b0b0; border-radius: 3px; font-size: 12px;
+  }
+  #toolbar { display: flex; gap: 6px; align-items: center; margin-bottom: 4px; }
+  button {
+    padding: 3px 8px; font-size: 12px; cursor: pointer;
+    border: 1px solid #a0a0a0; border-radius: 3px; background: #ffffff;
+  }
+  button:hover { background: #e8e8e8; }
+  #count { margin-left: auto; color: #666; font-size: 11px; }
+  #list { flex: 1 1 auto; overflow-y: auto; border: 1px solid #cfcfcf; background: #ffffff; border-radius: 3px; }
+  .row {
+    padding: 4px 6px; border-bottom: 1px solid #eee; cursor: pointer;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .row:hover { background: #dbeeff; }
+  .row .name { font-weight: 600; }
+  .row .path { color: #777; font-size: 11px; }
+  .row.hidden .name, .row.hidden .path { color: #b0b0b0; font-style: italic; }
+  .row .tag {
+    display: inline-block; font-size: 10px; color: #a06000; background: #fff3d6;
+    border: 1px solid #e6cf95; border-radius: 3px; padding: 0 4px; margin-left: 4px;
+  }
+  #status {
+    flex: 0 0 auto; margin-top: 4px; padding: 3px 4px; color: #333;
+    font-size: 11px; min-height: 14px; border-top: 1px solid #ddd;
+  }
+</style>
+
+<div id="wrap">
+  <div id="top">
+    <input id="filter" type="text" placeholder="Filter components..." oninput="render()">
+    <div id="toolbar">
+      <button onclick="doRestore()">Restore visibility</button>
+      <button onclick="refresh()">Refresh</button>
+      <span id="count">0 components</span>
+    </div>
+  </div>
+  <div id="list"></div>
+  <div id="status">Loading...</div>
+</div>
+
+<script>
+  var components = [];
+
+  function setStatus(msg) {
+    document.getElementById('status').textContent = msg || '';
+  }
+
+  function esc(s) {
+    return String(s == null ? '' : s)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+
+  function render() {
+    var filter = (document.getElementById('filter').value || '').toLowerCase();
+    var list = document.getElementById('list');
+    list.innerHTML = '';
+    var shown = 0;
+    for (var i = 0; i < components.length; i++) {
+      var c = components[i];
+      var hay = ((c.name || '') + ' ' + (c.path || '')).toLowerCase();
+      if (filter && hay.indexOf(filter) === -1) continue;
+      shown++;
+      var row = document.createElement('div');
+      row.className = 'row' + (c.visible ? '' : ' hidden');
+      var tag = c.visible ? '' : '<span class="tag">hidden</span>';
+      row.innerHTML = '<div class="name">' + esc(c.name) + tag + '</div>' +
+                      '<div class="path">' + esc(c.path) + '</div>';
+      (function (token, name) {
+        row.onclick = function () { doReveal(token, name); };
+      })(c.token, c.name);
+      list.appendChild(row);
+    }
+    document.getElementById('count').textContent =
+      shown + ' / ' + components.length + ' components';
+  }
+
+  function doReveal(token, name) {
+    setStatus('Revealing ' + (name || '') + '...');
+    try {
+      adsk.fusionSendData('reveal', token).then(function (reply) {
+        setStatus(reply);
+      });
+    } catch (e) {
+      setStatus('Error: ' + e);
+    }
+  }
+
+  function doRestore() {
+    setStatus('Restoring visibility...');
+    try {
+      adsk.fusionSendData('restore', '').then(function (reply) {
+        setStatus(reply);
+      });
+    } catch (e) {
+      setStatus('Error: ' + e);
+    }
+  }
+
+  function refresh() {
+    try {
+      adsk.fusionSendData('refresh', '').then(function (reply) {});
+    } catch (e) {
+      setStatus('Error: ' + e);
+    }
+  }
+
+  // Receives pushes from Python via palette.sendInfoToHTML(action, data).
+  window.fusionJavaScriptHandler = {
+    handle: function (action, data) {
+      try {
+        if (action === 'setComponents') {
+          var parsed = JSON.parse(data || '{}');
+          components = parsed.components || [];
+          render();
+          setStatus('Ready. Click a component to reveal it.');
+        } else if (action === 'status') {
+          setStatus(data || '');
+        }
+      } catch (e) {
+        setStatus('handle error: ' + e);
+      }
+      // Must return a non-empty string.
+      return 'OK';
+    }
+  };
+
+  // Handshake: tell Python the page is ready to receive data.
+  window.addEventListener('load', function () {
+    try {
+      adsk.fusionSendData('htmlLoaded', '');
+    } catch (e) {
+      setStatus('handshake error: ' + e);
+    }
+  });
+</script>

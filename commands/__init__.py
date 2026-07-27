@@ -9,6 +9,10 @@ from .addHolder import entry as addHolder
 from .colorHoles import entry as colorHoles
 from .updateTools import entry as updateTools
 from .ncPathRemap import entry as ncPathRemap
+from .autoNameSetups import entry as autoNameSetups
+from .autoConfigSetup import entry as autoConfigSetup
+from .setupRevealPalette import entry as setupRevealPalette
+from .surfaceOffsetTool import entry as surfaceOffsetTool
 
 commands = [
     updateDocSettings,
@@ -16,7 +20,11 @@ commands = [
     addHolder,
     colorHoles,
     updateTools,
-    ncPathRemap
+    ncPathRemap,
+    autoNameSetups,
+    autoConfigSetup,
+    setupRevealPalette,
+    surfaceOffsetTool
 ]
 
 default_settings: dict = {}
