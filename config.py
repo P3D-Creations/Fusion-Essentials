@@ -30,3 +30,13 @@ design_tab_name = f'{ADDIN_NAME}'
 tools_panel_id = f'{ADDIN_NAME}_tools_panel'
 tools_panel_name = 'Tools'
 tools_panel_after = ''
+
+# Manufacture (CAM) workspace mirror of the add-in tab + panel. A small set of workspace-agnostic
+# commands (Settings, Backup Manager, Add-in Manager) live here too; the modeling-only commands
+# (holder, surface offset, colour holes) stay Design-only.
+cam_workspace_id = 'CAMEnvironment'
+cam_tab_id = f'{ADDIN_NAME}_cam_tab'
+cam_tab_name = f'{ADDIN_NAME}'
+cam_panel_id = f'{ADDIN_NAME}_cam_panel'
+cam_panel_name = 'Tools'
+cam_panel_after = ''

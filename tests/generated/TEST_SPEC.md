@@ -4,7 +4,7 @@ _Auto-generated from the test suite by `tests/gen_spec.py`. Do not edit by
 hand — every line below is pinned by a passing test. Re-run the generator
 after changing tests._
 
-**Tools with a test file:** 159  |  **Behaviors pinned:** 3093
+**Tools with a test file:** 167  |  **Behaviors pinned:** 3207
 
 ## `_cam_common`
 
@@ -261,6 +261,25 @@ after changing tests._
 **ExtrudeTargetComponent**
 - uses active component when present
 - falls back to root
+
+## `addin_classify`
+
+> Classifying Scripts-and-Add-Ins entries (addinManager.classify).
+
+**Classify**
+- user added path is a clean permanent removal
+- default addins folder is rescanned so unlink does not stick
+- application plugins bundle is rescanned
+- bundle recognised by suffix even without a matching root
+- internal magic token is not removable
+- sample magic token is not removable
+- install tree path is internal
+- path wins over a misleading location hint
+- forward and back slashes classify the same
+- unc user path survives normalisation
+**DuplicateGroups**
+- finds names that appear more than once
+- no duplicates returns empty
 
 ## `appearance_set`
 
@@ -523,6 +542,115 @@ after changing tests._
 - no local world axis vector map
 - the lint bites
 
+## `backup_config_snapshot`
+
+> Taking and restoring configuration snapshots (backupManager.config_snapshot + paths).
+
+**Expand**
+- absent source expands to nothing
+- file expands to itself
+- glob matches only the pattern
+- tree walks recursively
+**TakeSnapshot**
+- captures present files and records missing ones
+- manifest is written and reloadable
+- a missing source is not counted as a failure
+**ReadManifest**
+- rejects a manifest from a different version
+**PlanAndApplyRestore**
+- plan targets this machines path not the stored one
+- plan detects identical content
+- apply overwrites and backs up the original
+- apply skips identical files
+- restore can be scoped to categories
+**SnapshotItemsMap**
+- every item has a known category and kind
+- items can be filtered by category
+- layout category covers window and palette geometry
+
+## `backup_paths`
+
+> Pure path helpers: cloud-name sanitizing and the export-tree mirror (backupManager.paths).
+
+**SanitizeComponent**
+- forbidden windows characters become underscores
+- a clean name is unchanged
+- trailing dot and space are trimmed
+- empty or whitespace becomes a single underscore
+- all illegal keeps one underscore per character
+**MirrorExportPath**
+- mirrors hub project folder document
+- illegal cloud names are sanitized into the path
+- same folder documents land together
+- extension is configurable and normalized
+- empty folder chain puts the document directly under the hub
+
+## `backup_policy`
+
+> Retention and forced-save policy for the Backup Manager - the two "what should happen" decisions.
+
+**NormalizeKeepVersions**
+- words for indefinite all mean keep all
+- a number is the limit
+- nonsense and negatives fall back to keep all
+**PlanRetention**
+- keep all prunes nothing
+- keeps the newest n per document
+- limit is per document not global
+- documents are grouped by lineage not by name
+- never prunes the last copy even at limit one
+- unidentified archives are never pruned
+- reports bytes that would be reclaimed
+- entries without a timestamp sort oldest and prune first
+- same timestamp ties break deterministically
+**NormalizeMaxMinutes**
+- off words and zero disable the watchdog
+- a number is minutes
+- nonsense disables rather than guessing
+**Decide**
+- unmodified document is never saved
+- watchdog off skips everything
+- not yet due reports the remaining time
+- overdue and idle saves
+- an autosave also restarts the clock
+- busy fusion defers rather than saving mid command
+- never saved document is refused not guessed at
+- no reference time means not measurable rather than overdue
+- first seen dirty is used when no save time is known
+**VerifySaved**
+- save returning false is a failure
+- still modified after a true return is a failure
+- cleared modified flag confirms the save
+
+## `backup_recovery_index`
+
+> Reading Fusion's crash-recovery manifest and the ._xx identity sidecar (backupManager).
+
+**DecodeXmlBytes**
+- decodes utf16 with bom
+- decodes utf8
+**ParseManifest**
+- reads every field of a record
+- orders newest first
+- accepts utf16 bytes with an encoding declaration
+- skips records with no recovery path and non record elements
+**ParseSidecar**
+- reads the identity fields
+- returns none without a lineage urn
+**LineageOf**
+- version urn and lineage urn reduce to the same id
+- none stays none
+- different documents do not collide
+**VerifyTarget**
+- matching lineage passes
+- version urn as the target still matches its lineage
+- lineage mismatch is refused and names both sides
+- name only match is refused
+- matching lineage but wrong folder is refused
+- matching lineage but wrong version is refused
+- all supplied fields agreeing passes and reports each check
+- missing identity is refused
+
 ## `banned_vocabulary`
 
 > Lint: no BANNED VOCABULARY word appears in any agent-facing wire string.
@@ -545,6 +673,30 @@ after changing tests._
 **BespokeFakeRatchet**
 - bespoke fake class count does not regress
 - the lint bites
+
+## `busy_tracker`
+
+> Fusion busy-state tracking for the MCP server (server/busy_tracker.py).
+
+**ActiveCommand**
+- idle by default
+- a real command reads as busy
+- the neutral select command is not busy
+- command end clears busy
+- out of order end for a different command does not clear
+- a bare end clears whatever is active
+**QueueDepth**
+- increment and decrement
+- decrement never goes negative
+**StallDetection**
+- not stalled when nothing is queued
+- stalled when work is queued and dispatch is old
+- recent dispatch with queue is just moving not stalled
+- dispatch resets the stall clock
+**Explain**
+- explains stalled
+- explains busy
+- explains responsive
 
 ## `cam_activate_setup`
 
@@ -3917,6 +4069,21 @@ after changing tests._
 - create missing sketch errors
 - create rejects nonpositive height
 
+## `status_log`
+
+> Throttle logic for the MCP server's Text Commands status lines (server/status_log.py).
+
+- no calls is never due
+- not due before the interval elapses
+- due after the interval and reports count and last tool
+- window resets after being taken
+- off suppresses activity lines entirely
+- off also suppresses the shutdown flush
+- flush reports counted calls that never reached the interval
+- interval is floored so settings cannot flood the palette
+- bad interval falls back to default rather than raising
+- concurrent note tool call loses no counts
+
 ## `surface_create`
 
 > Unit tests for surface_create.py — CREATE open (non-solid) surface bodies.
@@ -4151,6 +4318,17 @@ after changing tests._
 - body query surfaces BodyRef
 - include kinds false omits them
 - kinds note points to convention
+
+## `sys_get_status`
+
+> The non-blocking server-status tool (tools/sys_get_status.py).
+
+**SysGetStatus**
+- reports up and responsive when idle
+- reports busy with the active command
+- reports stalled when queue is stuck
+- runs off the main thread
+- declares itself a read
 
 ## `sys_reload_addin`
 

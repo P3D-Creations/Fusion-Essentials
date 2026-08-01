@@ -4,6 +4,7 @@ import os
 from ...lib import fusion360utils as futil
 from ... import config
 from ... import shared_state
+from ..genPanels import entry as genPanels
 import time
 import random
 from typing import List
@@ -35,10 +36,8 @@ current_commands = []
 def start(commands: List):
     cmd_def = ui.commandDefinitions.addButtonDefinition(CMD_ID, CMD_NAME, CMD_Description, ICON_FOLDER)
     futil.add_handler(cmd_def.commandCreated, command_created)
-    workspace = ui.workspaces.itemById(WORKSPACE_ID)
-    panel = workspace.toolbarPanels.itemById(PANEL_ID)
-    control = panel.controls.addCommand(cmd_def, COMMAND_BESIDE_ID, False)
-    control.isPromoted = IS_PROMOTED
+    # Settings is workspace-agnostic: place it in the add-in panel in both Design and Manufacture.
+    genPanels.add_command_control(cmd_def, is_promoted=IS_PROMOTED, cam=True)
     feature_settings = shared_state.load_settings("FEATURE_ENABLEMENT")
     for command in commands:
         name = command.CMD_ID.replace(" ", "_")
@@ -59,15 +58,9 @@ def stop():
 
     running_commands.clear()
     current_commands.clear()
-    # Get the various UI elements for this command
-    workspace = ui.workspaces.itemById(WORKSPACE_ID)
-    panel = workspace.toolbarPanels.itemById(PANEL_ID)
-    command_control = panel.controls.itemById(CMD_ID)
+    # Remove the Settings control from every add-in panel it was placed in (Design + Manufacture).
+    genPanels.remove_command_control(CMD_ID, cam=True)
     command_definition = ui.commandDefinitions.itemById(CMD_ID)
-
-    if command_control:
-        command_control.deleteMe()
-
     if command_definition:
         command_definition.deleteMe()
 

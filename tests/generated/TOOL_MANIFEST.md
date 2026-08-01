@@ -2,7 +2,7 @@
 
 _Auto-generated from the live registry by `tests/gen_manifest.py`. Do not edit by hand — re-run the generator after adding/renaming a tool or kind. `--check` fails the suite if this is stale. This is the batch form of the `sys_find_tool` live lookup: the one place to see what already exists before building it._
 
-**Tools:** 139  |  **Input-kinds:** 17  |  write-status: `·` read · `✎` write · `⚠` destructive
+**Tools:** 140  |  **Input-kinds:** 17  |  write-status: `·` read · `✎` write · `⚠` destructive
 
 ## Input kinds — reference EXISTING geometry/structure with these (don't hand-roll a name/index)
 
@@ -256,6 +256,7 @@ Before adding a tool input that points at a face/edge/body/plane/axis/profile/oc
 | · | `sys_find_tool` | SEARCH this server's own tools + the typed input-kinds (in _inputs.py) by keyword - to find what ALREADY EXISTS before building or hand-rolling it |
 | · | `sys_get_api_doc` | Search the LIVE Fusion API documentation (classes, methods, properties, enum values) by regex, returning names, signatures, and docstrings |
 | · | `sys_get_selection` | Read the user's CURRENT selection in Fusion and describe each selected entity so you can intuit what they meant |
+| · | `sys_get_status` | Is the server up and Fusion responsive right now, or busy in a command so main-thread tools will queue? Never blocks (does not touch the main thread), so it ans... |
 | ✎ | `sys_reload_addin` | Reload the Fusion-Essentials add-in to pick up code changes (developer tool) |
 | ✎ | `sys_request_selection` | Hand control to the USER to pick an entity in Fusion, then HOLD the call until they do or it times out - no poll loop needed |
 

@@ -21,6 +21,7 @@ import asyncio
 import errno
 import json
 import threading
+import time
 import uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
@@ -30,6 +31,8 @@ from ....lib import fusion360utils as futil
 from ..mcp_primitives.item import Item
 from ..version import __version__
 from .task_manager import TaskManager
+from . import status_log
+from . import busy_tracker
 
 # The MCP path served by Fusion's built-in server; we mirror it so clients
 # configured for the well-known endpoint reach us unchanged.
@@ -224,6 +227,10 @@ class SimpleMCPServer:
             return {"jsonrpc": "2.0", "id": request_id, "result": validation_error}
 
         futil.log(f"MCP calling tool: {tool_name}")
+        # Count only (pure, lock-guarded) - we are on an HTTP worker thread here, so nothing that
+        # touches adsk may run. The throttled line is written later, from the main thread, in
+        # _execute_on_main_thread's callback.
+        status_log.note_tool_call(tool_name)
         try:
             if item.run_on_main_thread:
                 result = await self._execute_on_main_thread(
@@ -332,6 +339,9 @@ class SimpleMCPServer:
         result_lock = threading.Lock()
 
         def callback(data):
+            # This runs ON the main thread, so its very execution is proof the main thread reached
+            # idle - stamp that so sys_get_status can distinguish 'queue is moving' from 'stalled'.
+            busy_tracker.note_dispatch(time.monotonic())
             try:
                 result = handler_func(**data['arguments'])
                 with result_lock:
@@ -341,6 +351,12 @@ class SimpleMCPServer:
                 with result_lock:
                     result_holder['exception'] = e
                     result_holder['completed'] = True
+            finally:
+                # This callback IS the main thread (TaskManager marshals it here), which is the only
+                # place the Text Commands heartbeat may be written. Emitted after the result is
+                # recorded, so a logging problem can never affect the tool's outcome; emit_if_due
+                # swallows its own errors and no-ops until the interval elapses.
+                status_log.emit_if_due()
 
         if not TaskManager.is_running():
             TaskManager.start()
@@ -349,15 +365,21 @@ class SimpleMCPServer:
         if not task_id:
             raise Exception("Failed to post task to TaskManager")
 
-        timeout = MAIN_THREAD_TASK_TIMEOUT_S
-        start_time = time.time()
-        while enforce_timeout is False or (time.time() - start_time < timeout):
-            with result_lock:
-                if result_holder['completed']:
-                    if result_holder['exception'] is not None:
-                        raise result_holder['exception']
-                    return result_holder['result']
-            await asyncio.sleep(0.01)
+        # Track the posted-but-not-yet-run task so sys_get_status can report queue depth from a
+        # worker thread. Decremented once, in finally, whatever the outcome (run/cancel/timeout).
+        busy_tracker.queue_incremented()
+        try:
+            timeout = MAIN_THREAD_TASK_TIMEOUT_S
+            start_time = time.time()
+            while enforce_timeout is False or (time.time() - start_time < timeout):
+                with result_lock:
+                    if result_holder['completed']:
+                        if result_holder['exception'] is not None:
+                            raise result_holder['exception']
+                        return result_holder['result']
+                await asyncio.sleep(0.01)
+        finally:
+            busy_tracker.queue_decremented()
 
         # Timed out. Try to cancel the still-pending task so it never runs after we've given up.
         # cancel() returns True ONLY if it removed a task that had NOT yet started - in that case
@@ -372,10 +394,12 @@ class SimpleMCPServer:
                 if result_holder['exception'] is not None:
                     raise result_holder['exception']
                 return result_holder['result']
+        why = busy_tracker.explain(busy_tracker.snapshot(time.monotonic()))
         if cancelled:
             raise Exception(
                 f"Handler execution timed out ({timeout}s); the operation was cancelled before it "
-                "started running. No change was made - safe to retry.")
+                f"started running. No change was made - safe to retry. {why} "
+                "Poll sys_get_status to see when Fusion is responsive again.")
         raise Exception(
             f"Handler is still running after {timeout}s and could NOT be cancelled (an in-flight "
             "main-thread operation cannot be interrupted). It may still COMMIT its result. Do NOT "
@@ -446,7 +470,16 @@ class MCPHandler(BaseHTTPRequestHandler):
             return
         # Convenience/diagnostic endpoints (not part of the MCP transport).
         if self.path == '/health':
-            self._send_json({"status": "healthy", "server": self.mcp_server.name, "version": self.mcp_server.server_info["version"]})
+            # Include the Fusion busy snapshot so a NON-MCP poller (a shell curl loop, a dashboard)
+            # gets the same responsive/busy/stalled signal an agent gets from sys_get_status, without
+            # speaking the MCP protocol. Read is pure (busy_tracker), so it never blocks.
+            body = {"status": "healthy", "server": self.mcp_server.name,
+                    "version": self.mcp_server.server_info["version"]}
+            try:
+                body["fusion"] = busy_tracker.snapshot(time.monotonic())
+            except Exception:
+                pass
+            self._send_json(body)
             return
         if self.path == '/tools':
             self._send_json(self.mcp_server._handle_tools_list(1))

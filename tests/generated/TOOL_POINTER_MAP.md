@@ -6,7 +6,7 @@ navigate by: where each tool's text (its **description** = the manual, its runti
 = the situational tip) names ANOTHER tool. Act on the Blindspots below - fix dead references,
 close orphans, factor duplicated guards into shared helpers.
 
-**Tools:** 139  |  **description breadcrumbs:** 534  |  **note/error breadcrumbs:** 255
+**Tools:** 140  |  **description breadcrumbs:** 534  |  **note/error breadcrumbs:** 255
   |  **guidance smells flagged:** 2
 ## Blindspots to engineer
 
@@ -14,8 +14,8 @@ close orphans, factor duplicated guards into shared helpers.
 - none - every named breadcrumb resolves to a real tool.
 
 ### Orphans (no breadcrumb leads here - reachable only via workspace_orient / search)
-**Read/Acquire (4)** - higher concern, a check-your-work tool nothing points to:
-  `model_compute_holder`, `model_measure_relation`, `sys_get_api_doc`, `view_screenshot_multi`
+**Read/Acquire (5)** - higher concern, a check-your-work tool nothing points to:
+  `model_compute_holder`, `model_measure_relation`, `sys_get_api_doc`, `sys_get_status`, `view_screenshot_multi`
 
 **Edit (24)** - usually leaf actions, scan for genuine gaps:
   `cam_activate_setup`, `cam_delete`, `cam_post`, `cam_reorder`, `cam_set_nc_comment`, `cam_show_toolpath`, `design_configure`, `design_recompute`, `doc_insert_derive`, `drawing_update`, `mesh_combine`, `model_arrange`, `model_draft`, `model_hole`, `model_set_material`, `model_shell`, `model_split`, `model_sweep`, `sketch_project`, `sketch_set_text`, `surface_delete_face`, `surface_reverse_normal`, `surface_untrim`, `sys_reload_addin`
@@ -1379,6 +1379,9 @@ are omitted; this is the GUIDANCE layer, not input validation.)
 - No Fusion user interface available.
 - Nothing is selected in Fusion. Ask the user to click an entity, then call sys_get_selection again (or re-run sys_request_selection).
 - Could not read the selection:
+
+### `sys_get_status`
+- Main-thread tools (everything except this status read and the registry reads) will QUEUE until Fusion goes idle. Poll this tool to see when responsive becomes true, then retry. Reads/writes are not...
 
 ### `sys_request_selection`
 - A sys_request_selection call is already waiting (

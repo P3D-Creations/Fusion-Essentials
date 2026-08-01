@@ -13,6 +13,8 @@ from .autoNameSetups import entry as autoNameSetups
 from .autoConfigSetup import entry as autoConfigSetup
 from .setupRevealPalette import entry as setupRevealPalette
 from .surfaceOffsetTool import entry as surfaceOffsetTool
+from .backupManager import entry as backupManager
+from .addinManager import entry as addinManager
 from .mcpServer import entry as mcpServer
 
 commands = [
@@ -26,6 +28,8 @@ commands = [
     autoConfigSetup,
     setupRevealPalette,
     surfaceOffsetTool,
+    backupManager,
+    addinManager,
     mcpServer
 ]
 

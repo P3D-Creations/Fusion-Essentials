@@ -23,7 +23,11 @@ import adsk.core
 from ...lib import fusion360utils as futil
 from ... import config
 from ... import shared_state
+import time
+
 from .server import mcp_server
+from .server import status_log
+from .server import busy_tracker
 from .server.task_manager import TaskManager
 from .mcp_primitives import registry
 from .mcp_primitives import GATEABLE_FAMILIES, GATED_TOOLS, family_of, unregister
@@ -48,6 +52,13 @@ PORT = 27182
 # high-risk execute_api_script tool can be toggled independently.
 SETTINGS_ID = f'{config.COMPANY_NAME}_{config.ADDIN_NAME}_MCP'
 _ALLOW_EXECUTE_KEY = 'allow_execute_api_script'
+_ACTIVITY_INTERVAL_KEY = 'activity_log_interval'
+
+# Options for the Text Commands activity heartbeat, in seconds, plus an 'off' choice. Strings
+# because the settings dialog's dropdown stores the selected item's NAME (see
+# commands/settings/entry.py:131) - parsed back to an int by _activity_interval_seconds().
+_ACTIVITY_INTERVAL_OPTIONS = ['15', '30', '60', '120', 'off']
+_ACTIVITY_INTERVAL_DEFAULT = '60'
 
 # Tool modules that are NOT auto-registered by the pkgutil sweep in _collect_items(): each is
 # registered explicitly, only when the user opts in, elsewhere in this file. Derived from
@@ -102,6 +113,14 @@ DEFAULT_SETTINGS = {
         "label": "Enable surface MCP tools",
         "default": True,
     },
+    # How often the Text Commands palette gets an "N tool call(s)" line. Throttled so a chatty
+    # agent cannot flood the log, while still proving an LLM actually reached the server.
+    _ACTIVITY_INTERVAL_KEY: {
+        "type": "dropdown",
+        "label": "Text Commands activity log interval (seconds)",
+        "options": _ACTIVITY_INTERVAL_OPTIONS,
+        "default": _ACTIVITY_INTERVAL_DEFAULT,
+    },
 }
 
 # Register this module's settings group so it appears as a Settings tab.
@@ -115,6 +134,26 @@ def _execute_api_script_allowed() -> bool:
         return bool(settings.get(_ALLOW_EXECUTE_KEY, {}).get("default", False))
     except Exception:
         return False
+
+
+def _activity_interval_seconds() -> int:
+    """Read the activity-heartbeat interval setting, in seconds; 'off' (or any bad value) -> 0.
+
+    Same defensive read style as the other settings readers here: a missing file, a missing key, or
+    a value that no longer matches the options list must never break server startup, so every
+    failure falls back to the default interval rather than raising.
+    """
+    try:
+        settings = shared_state.load_settings(SETTINGS_ID)
+        raw = settings.get(_ACTIVITY_INTERVAL_KEY, {}).get("default", _ACTIVITY_INTERVAL_DEFAULT)
+    except Exception:
+        raw = _ACTIVITY_INTERVAL_DEFAULT
+    if str(raw).strip().lower() == 'off':
+        return status_log.ACTIVITY_OFF
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return int(_ACTIVITY_INTERVAL_DEFAULT)
 
 
 def _disabled_families() -> set:
@@ -221,6 +260,17 @@ def start():
     try:
         TaskManager.start()
 
+        # Arm the Text Commands status lines before anything can be reported through them, and drop
+        # any counts left over from a previous run (a reload calls stop() then start()).
+        status_log.configure(_activity_interval_seconds())
+        status_log.reset()
+
+        # Arm busy-tracking so sys_get_status can report whether Fusion is idle or in a command, and
+        # start watching command start/end. Handlers live on the global list, cleared at add-in stop.
+        busy_tracker.reset(time.monotonic())
+        futil.add_handler(ui.commandStarting, _on_command_starting)
+        futil.add_handler(ui.commandTerminated, _on_command_terminated)
+
         items = _collect_items()
         result = mcp_server.start_server(HOST, PORT, items=items)
         status = result.get("status")
@@ -233,6 +283,7 @@ def start():
                 f'{CMD_NAME}: running on http://{HOST}:{PORT}/mcp '
                 f'({len(items)} item(s) registered)'
             )
+            status_log.server_up(HOST, PORT, mcp_server.MCP_PATH, len(items))
 
             # Layer-2 self-check: confirm WE are the server answering on the port.
             # If a foreign server replies, Autodesk's built-in server won the race
@@ -247,16 +298,35 @@ def start():
         elif status == mcp_server.START_PORT_IN_USE:
             # Autodesk's built-in MCP server already holds the port; our bind failed.
             TaskManager.stop()
+            status_log.port_conflict(PORT, "likely Fusion's built-in MCP server")
             _warn_port_conflict(
                 f'Fusion-Essentials MCP server could not start: port {PORT} is already in use.'
             )
         else:
             # Some other startup failure; details already logged.
             TaskManager.stop()
-            futil.log(f'{CMD_NAME}: failed to start ({result.get("message", "unknown error")})')
+            message = result.get("message", "unknown error")
+            futil.log(f'{CMD_NAME}: failed to start ({message})')
+            status_log.start_failed(message)
     except Exception:
         # A failure here must never break the rest of the add-in.
         futil.handle_error(f'{CMD_NAME}.start')
+
+
+def _on_command_starting(args):
+    """Feed busy_tracker when any Fusion command begins. Main thread; must never raise."""
+    try:
+        busy_tracker.command_started(getattr(args, 'commandId', '') or '', time.monotonic())
+    except Exception:
+        pass
+
+
+def _on_command_terminated(args):
+    """Feed busy_tracker when a Fusion command ends. Main thread; must never raise."""
+    try:
+        busy_tracker.command_ended(getattr(args, 'commandId', '') or '', time.monotonic())
+    except Exception:
+        pass
 
 
 def _start_ownership_check():
@@ -279,6 +349,9 @@ def _start_ownership_check():
         futil.log(f'{CMD_NAME}: port {PORT} answered by a different MCP server')
 
         def _warn_on_main(_data):
+            # On the main thread now, so the Text Commands line is safe to write here (not from
+            # the probe thread above).
+            status_log.shadowed(PORT, "a different MCP server (likely Fusion's built-in one)")
             _warn_port_conflict(
                 f'Another MCP server is already answering on port {PORT} '
                 "(most likely Fusion's built-in MCP server)."
@@ -337,12 +410,25 @@ def stop():
             sys_reload_addin.uninstall_reload_event()
         except Exception:
             futil.handle_error(f'{CMD_NAME}.stop.uninstall_reload_event')
-        if _http_server is not None or _server_thread is not None:
-            mcp_server.stop_server(_http_server, _server_thread)
+        # Report any calls counted since the last heartbeat before the counters go away - a short
+        # session that never reached the interval would otherwise log no activity at all.
+        status_log.flush('server stopping')
+        was_running = _http_server is not None or _server_thread is not None
+        joined = True
+        if was_running:
+            # stop_server returns whether the serving thread actually joined inside its timeout;
+            # a thread still alive after shutdown means the port may not be free yet, which is
+            # exactly what the user needs to know before reloading the add-in.
+            joined = mcp_server.stop_server(_http_server, _server_thread)
         TaskManager.stop()
         _http_server = None
         _server_thread = None
         _mcp = None
         futil.log(f'{CMD_NAME}: stopped')
+        if was_running:
+            status_log.server_down(
+                'cleanly' if joined else
+                f'but the serving thread did not exit in time - port {PORT} may still be held'
+            )
     except Exception:
         futil.handle_error(f'{CMD_NAME}.stop')

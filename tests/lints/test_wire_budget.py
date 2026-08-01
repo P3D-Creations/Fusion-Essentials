@@ -57,6 +57,12 @@ sketch_dimension's lone-line length + point:0-is-origin facts, sketch_add_3d_lin
 is_construction input, joint_create's free-part-moves warning, joint_drive's poses-do-not-survive-
 recompute warning, design_delete_feature's indices-shift warning, and joint_create_origin's
 model_parameters (dNN names) read-back.
+
+sys_get_status - a NEW tool: the non-blocking server+Fusion busy-state read (responsive / busy /
+active_command / queue_depth / main_thread_stalled), run off the main thread so it answers while
+every other tool would time out. +547 bytes measured (228,550->229,097) after trimming its own
+description first; it earns its own weight as a new capability (a client can tell a blocked server
+from a dead one, and poll for when Fusion is reachable again).
 """
 
 import json
@@ -65,10 +71,10 @@ import pytest
 
 from conftest import load_mcp_server, register_all_tools
 
-# Snug watermark: current real total is 228,550. Ratchet DOWN as prose moves to errors/notes or a
+# Snug watermark: current real total is 229,097. Ratchet DOWN as prose moves to errors/notes or a
 # description tightens; a new tool (or a tool whose capability genuinely grows) that needs the room
 # slims something else in the same change, or raises this by exactly its own measured weight.
-TOTAL_PAYLOAD_BUDGET_BYTES = 228_550
+TOTAL_PAYLOAD_BUDGET_BYTES = 229_097
 PER_TOOL_BUDGET_BYTES = 4_500
 
 # General per-description ceiling; a named override carries its own audited reason and is
