@@ -26,6 +26,7 @@ WHY PATH, NOT JUST location
 """
 
 import os
+import platform
 from collections import namedtuple
 
 # What an entry fundamentally is.
@@ -50,17 +51,37 @@ purge_meaning    one line the UI shows next to the remove control, so the effect
 """
 
 
-def default_scan_roots(appdata: str, install_dir: str = '') -> dict:
+def user_data_root() -> str:
+    """Where this platform keeps Fusion's per-user tree - the root the scan folders hang off.
+
+    %APPDATA% is a Windows-only variable, so reading it directly yields '' on macOS and Linux and
+    every scan root degrades to a bare relative path that can never prefix-match an absolute one.
+    The consequence is not cosmetic: an add-in in the rescanned AddIns folder then classifies as
+    user-added, and the UI promises a removal that startup silently undoes. Mirrors the layout
+    shared_state.get_settings_directory() uses.
+    """
+    system = platform.system()
+    if system == 'Windows':
+        return os.environ.get('APPDATA') or os.path.join(os.path.expanduser('~'), 'AppData', 'Roaming')
+    if system == 'Darwin':
+        return os.path.join(os.path.expanduser('~'), 'Library', 'Application Support')
+    return os.path.join(os.path.expanduser('~'), '.config')
+
+
+def default_scan_roots(appdata: str = '', install_dir: str = '') -> dict:
     """The folders Fusion rescans for add-ins/scripts at startup, keyed for classification.
 
-    'appdata' is %APPDATA%; 'install_dir' is the Fusion webdeploy folder (optional - only used to
+    'appdata' is the per-user data root (%APPDATA% on Windows); an empty value means "ask the
+    platform" via user_data_root(), so a caller that only has the Windows environment variable gets
+    correct roots on every OS. 'install_dir' is the Fusion webdeploy folder (optional - only used to
     recognise internal/sample entries by absolute path when they are not stored as magic tokens).
     """
-    fusion_api = os.path.join(appdata, 'Autodesk', 'Autodesk Fusion 360', 'API')
+    root = appdata or user_data_root()
+    fusion_api = os.path.join(root, 'Autodesk', 'Autodesk Fusion 360', 'API')
     return {
         'addins': os.path.join(fusion_api, 'AddIns'),
         'scripts': os.path.join(fusion_api, 'Scripts'),
-        'bundles': os.path.join(appdata, 'Autodesk', 'ApplicationPlugins'),
+        'bundles': os.path.join(root, 'Autodesk', 'ApplicationPlugins'),
         'install': install_dir or '',
     }
 
@@ -75,6 +96,20 @@ def _norm(path: str) -> str:
         return ''
     text = path.replace('\\', '/').rstrip('/')
     return text.lower()
+
+
+#: Fusion installs itself into a versioned webdeploy tree ('.../Autodesk/webdeploy/<channel>/<hash>/'),
+#: so an entry living under one is shipped even when no install_dir was supplied to compare against.
+_WEBDEPLOY_SEGMENT = '/autodesk/webdeploy/'
+
+
+def _in_webdeploy(path_norm: str) -> bool:
+    return _WEBDEPLOY_SEGMENT in path_norm
+
+
+def is_shipped(kind: str) -> bool:
+    """Whether a kind is content Fusion ships - never removable, and never ours to stop and start."""
+    return kind in (KIND_INTERNAL, KIND_SAMPLE)
 
 
 def _under(path_norm: str, root: str) -> bool:
@@ -102,7 +137,7 @@ def classify(path: str, location=None, scan_roots=None) -> Classification:
 
     path_norm = _norm(raw)
 
-    if _under(path_norm, scan_roots.get('install', '')):
+    if _under(path_norm, scan_roots.get('install', '')) or _in_webdeploy(path_norm):
         # Anything inside the install tree is shipped; treat as internal (not removable).
         return _verdict(KIND_INTERNAL)
     if _under(path_norm, scan_roots.get('bundles', '')) or path_norm.endswith('.bundle') \

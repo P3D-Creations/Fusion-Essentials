@@ -26,6 +26,7 @@ import traceback
 import adsk.core
 
 from ...lib import fusion360utils as futil
+from . import classify
 
 app = adsk.core.Application.get()
 
@@ -82,15 +83,31 @@ def reload_script(script) -> tuple:
         return False, f'{name}: reload raised - see Text Commands log'
 
 
-def reload_all(scripts, self_folder, include_self=True) -> dict:
-    """Reload every running add-in in 'scripts'. Fusion-Essentials (self_folder) is deferred to last.
+def is_reloadable(path: str, location=None, scan_roots=None) -> bool:
+    """Whether an entry is a USER add-in - one we may legitimately stop and start again.
 
-    Returns {'reloaded': [msg...], 'failed': [msg...], 'self_deferred': bool}. Other add-ins reload
-    inline and their results are collected; self, if present and include_self, is scheduled on a
-    custom event that fires after this returns (reloading self inline would kill this loop).
+    Fusion's own internal and sample add-ins appear in app.scripts alongside the user's, and they
+    refuse stop(). Feeding them to the reload loop turns every one of them into a reported failure,
+    which buries the failures that are real: a machine with two user add-ins reporting "11 FAILED"
+    is describing Fusion's shipped content, not the user's. Shipped entries are skipped, not tried.
+    """
+    return not classify.is_shipped(classify.classify(path, location, scan_roots).kind)
+
+
+def reload_all(scripts, self_folder, include_self=True, scan_roots=None) -> dict:
+    """Reload every running USER add-in in 'scripts'. Fusion-Essentials (self_folder) goes last.
+
+    'scripts' may be the whole app.scripts collection; Fusion's shipped internal/sample entries are
+    filtered out here (is_reloadable) rather than attempted and counted as failures.
+
+    Returns {'reloaded': [msg...], 'failed': [msg...], 'skipped': [name...], 'self_deferred': bool}.
+    Other add-ins reload inline and their results are collected; self, if present and include_self,
+    is scheduled on a custom event that fires after this returns (reloading self inline would kill
+    this loop).
     """
     self_norm = _norm(self_folder)
-    reloaded, failed = [], []
+    scan_roots = scan_roots if scan_roots is not None else classify.default_scan_roots()
+    reloaded, failed, skipped = [], [], []
     self_seen = False
 
     for script in scripts:
@@ -100,6 +117,12 @@ def reload_all(scripts, self_folder, include_self=True) -> dict:
         if self_norm and _norm(folder) == self_norm:
             self_seen = True
             continue                    # defer self to the end
+        # Same representative path the dialog classifies on: the folder, else the entry id - a
+        # shipped entry carries Fusion's magic token there rather than a real folder.
+        path = folder or _safe(lambda: script.id, '')
+        if not is_reloadable(path, _safe(lambda: script.location, None), scan_roots):
+            skipped.append(_safe(lambda: script.name, '(unknown)'))
+            continue
         ok, message = reload_script(script)
         (reloaded if ok else failed).append(message)
 
@@ -107,7 +130,12 @@ def reload_all(scripts, self_folder, include_self=True) -> dict:
     if include_self and self_seen:
         self_deferred = _schedule_self_reload(self_folder)
 
-    return {'reloaded': reloaded, 'failed': failed, 'self_deferred': self_deferred}
+    if skipped:
+        futil.log(f'Add-in reload: skipped {len(skipped)} add-in(s) shipped with Fusion '
+                  f'({", ".join(skipped)})')
+
+    return {'reloaded': reloaded, 'failed': failed, 'skipped': skipped,
+            'self_deferred': self_deferred}
 
 
 def _schedule_self_reload(self_folder) -> bool:

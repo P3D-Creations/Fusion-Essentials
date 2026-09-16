@@ -32,7 +32,10 @@ CONFTEST_PATH = os.path.join(TESTS_DIR, "conftest.py")
 # accepted target. A genuinely novel test surface may bump this with a one-line reason comment.
 # +5: model_create_component parent-nesting fakes (the createForAssemblyContext occurrence-proxy graph,
 # a surface conftest's geometry fakes do not model) + the extrude parameter-expression units engine.
-_BASELINE = 556
+# +7: the Settings dialog's CommandInputs surface (tabs, children, dropdown list items) and a
+# resource-folder-refusing addTabCommandInput - a UI-builder shape, not a geometry one, so none of
+# conftest's design fakes model any of it.
+_BASELINE = 563
 
 
 def _top_level_classes(path):
