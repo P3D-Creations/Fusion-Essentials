@@ -4,7 +4,7 @@ _Auto-generated from the test suite by `tests/gen_spec.py`. Do not edit by
 hand — every line below is pinned by a passing test. Re-run the generator
 after changing tests._
 
-**Tools with a test file:** 169  |  **Behaviors pinned:** 3283
+**Tools with a test file:** 172  |  **Behaviors pinned:** 3317
 
 ## `_cam_common`
 
@@ -280,6 +280,22 @@ after changing tests._
 **DuplicateGroups**
 - finds names that appear more than once
 - no duplicates returns empty
+
+## `addin_reload_scope`
+
+> What Reload All is allowed to touch (addinManager.reload.is_reloadable, classify roots).
+
+**ShippedAddinsAreNotReloaded**
+- a magic token entry is never reloaded
+- an entry inside the install tree is never reloaded
+- a user add in is reloadable
+- an add in in the rescanned addins folder is still reloadable
+- reload all filters and reports skipped
+**ScanRootsOnThisPlatform**
+- roots are absolute without being handed appdata
+- the mac root is application support
+- an explicit root still wins
+- the real addins folder classifies as a rescanned folder
 
 ## `appearance_set`
 
@@ -3893,6 +3909,49 @@ after changing tests._
 - a generated token is printed once in full
 - a loaded token is reported only by fingerprint
 - every status line is pure ascii
+
+## `server_port_holder`
+
+> Who holds the port when a bind fails, and surviving a reload (server/mcp_server.py).
+
+**ClassifyHolder**
+- our server in our process is our own leftover
+- our server in another process is a second fusion
+- our server with no pid is not claimed as ours
+- a different server name is foreign
+- no usable health body is silent not foreign
+- identify reports silent when nothing listens
+**StartServerBindFailure**
+- retries before concluding the port is taken
+- a retry that succeeds is a normal start
+- a non bind oserror is not reported as a port conflict
+**PortReleasedOnStop**
+- reuse address is on everywhere except windows
+- the same port rebinds after a client connection outlives the stop
+- port is free tracks the listener
+**HealthIdentity**
+- health reports our name and this process
+- ownership is unreachable when nothing answers
+
+## `settings_dialog_opens`
+
+> The Settings dialog opens against a real settings file (settings/entry.command_created).
+
+**TheStoredFileIsTheBrokenShape**
+- every stored icon folder is missing
+- the fake fusion would refuse those folders
+**SelfHeal**
+- load settings init repoints every stale icon path
+- the repair keeps the user values
+**TheDialogOpens**
+- command created builds every tab without a failure box
+- each setting type becomes its input
+- it opens even straight off the stale file
+- a malformed block costs its own tab only
+- a file with no feature enablement block still opens
+**SettingsReadsAndWrites**
+- reading a module that is not in the file is empty not a raise
+- saving a module that is not in the file creates it
 
 ## `settings_icon_paths`
 

@@ -180,6 +180,43 @@ def server_up(host: str, port: int, path: str, tool_count: int) -> None:
     _write(f'UP - http://{host}:{port}{path} - {tool_count} tool(s) registered')
 
 
+def network_exposed(host: str, port: int, tool_count: int, authenticated: bool) -> None:
+    """The server bound a NON-LOOPBACK address. MAIN THREAD ONLY.
+
+    Three lines rather than one: what changed, its blast radius, and what to do about it. Each has
+    to survive on its own in a scrolling palette, and the middle line is the one a user must not be
+    able to miss - without a bearer token there is nothing between the network and the tool surface.
+    """
+    _write(f'WARNING - bound {host}:{port} - reachable from EVERY host that can route to this machine')
+    if authenticated:
+        _write(f'AUTH - a bearer token is required, so a caller without it cannot reach any of the '
+               f'{tool_count} enabled tool(s)')
+        _write('WARNING - a stolen token is full access - scope the port to trusted hosts with a '
+               'firewall rule as well')
+    else:
+        _write(f'WARNING - NO AUTHENTICATION - ANY host on the network can call all {tool_count} '
+               f'enabled tool(s) and drive this Fusion session')
+        _write('WARNING - turn on "Require bearer token" in Settings -> MCP Server, and scope the '
+               'port to trusted hosts with a firewall rule')
+
+
+def auth_required(fingerprint: str) -> None:
+    """Bearer auth is on. MAIN THREAD ONLY. Reports the token's fingerprint, never the token."""
+    _write(f'AUTH - bearer token required - clients must send "Authorization: Bearer <token>" '
+           f'(token {fingerprint})')
+
+
+def auth_token_generated(token: str) -> None:
+    """A token was just minted. MAIN THREAD ONLY. The ONE line that prints the token in full.
+
+    Printed once, at the start that created it, because the user has to copy it into a client
+    config; every later start reports only the fingerprint (see auth_required).
+    """
+    _write(f'AUTH - generated a new bearer token: {token}')
+    _write('AUTH - copy it into your MCP client config (Authorization: Bearer <token>); it is also '
+           'shown in Settings -> MCP Server')
+
+
 def server_down(detail: str = '') -> None:
     """The server stopped. MAIN THREAD ONLY."""
     _write(f'DOWN - stopped{" - " + detail if detail else ""}')
@@ -194,6 +231,27 @@ def port_conflict(port: int, detail: str = '') -> None:
     """
     tail = f' - {detail}' if detail else ''
     _write(f'PORT CONFLICT - port {port} already in use - Fusion-Essentials MCP is NOT running{tail}')
+
+
+def port_busy_self(port: int, same_process: bool = True) -> None:
+    """The port is held by a Fusion-Essentials server, not a foreign one. MAIN THREAD ONLY.
+
+    Says NOT RUNNING like port_conflict, because the outcome for the user is the same - but names
+    the real holder, so the repair is "stop and start the add-in again" (or close the other Fusion),
+    not "go turn off a Fusion preference" that has nothing to do with it.
+    """
+    who = ("this session's previous Fusion-Essentials server (still closing)" if same_process
+           else "a Fusion-Essentials server in another Fusion process")
+    repair = ('stop the add-in, wait a moment, start it again' if same_process
+              else 'close the other Fusion session, or run the server in only one of them')
+    _write(f'PORT BUSY - port {port} held by {who} - Fusion-Essentials MCP is NOT running - {repair}')
+
+
+def port_busy_unknown(port: int) -> None:
+    """The port is held by something that does not answer /health at all. MAIN THREAD ONLY."""
+    _write(f'PORT BUSY - port {port} held by a process that does not answer /health - '
+           f'Fusion-Essentials MCP is NOT running - check what owns the port '
+           f'(lsof -nP -iTCP:{port} -sTCP:LISTEN)')
 
 
 def shadowed(port: int, answered_by: str = 'a different MCP server') -> None:

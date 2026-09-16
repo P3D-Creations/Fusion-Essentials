@@ -14,7 +14,7 @@ Investigation was code + logs + on-disk state only. Nothing was run against the 
 | # | What the user sees | Root cause | Severity |
 |---|---|---|---|
 | 1 | The **Settings** dialog fails / shows a `Failed:` traceback box | Every stored `img_path` points at a folder that no longer exists, and the repair helper that is supposed to fix that is Windows-only | **This is "the settings are broken"** |
-| 2 | A message box on load: *"Fusion-Essentials MCP server could not start: port 27182 is already in use"* | Fusion's own new built-in MCP server took port 27182 first | Working as designed; needs a user decision |
+| 2 | A message box on load: *"Fusion-Essentials MCP server could not start: port 27182 is already in use"*, blaming Fusion's built-in MCP server | The port was held by Fusion-Essentials' OWN previous listener (SO_REUSEADDR off, so a client connection still winding down blocks the rebind), and every EADDRINUSE was reported as the built-in server | **Wrong diagnosis shown to the user** |
 | 3 | `Add-In Manager: Reload All: 11 FAILED` | Reload All walks **every** `app.scripts` entry, including Fusion's shipped internal/sample add-ins, which cannot be stopped | Cosmetic noise, but it hides real failures |
 
 ---
@@ -157,7 +157,7 @@ retention tiers).
 
 ---
 
-## 2. The MCP port conflict - Fusion now ships its own server on 27182
+## 2. The MCP "port conflict" - our own previous instance, misreported
 
 Observed in Text Commands:
 
@@ -165,34 +165,68 @@ Observed in Text Commands:
 [FE-MCP] PORT CONFLICT - port 27182 already in use - Fusion-Essentials MCP is NOT running - likely Fusion's built-in MCP server
 ```
 
-That line is emitted by `status_log.port_conflict` (`commands/mcpServer/server/status_log.py:233`),
-driven from `commands/mcpServer/entry.py` (the `START_PORT_IN_USE` branch), which also raises a
-message box and opens Preferences (`_warn_port_conflict`). **This is designed behaviour, not a
-bug**: `PORT = 27182` (`commands/mcpServer/entry.py:55`) is deliberately Fusion's well-known MCP
-port, and the module docstring already states that whichever server binds first wins.
+**The message was wrong.** Fusion's built-in MCP server (Preferences > General > API) is DISABLED on
+this machine. The port was held by Fusion-Essentials' own previous server, and the code had no way
+to tell the difference: `start_server` reported `START_PORT_IN_USE` for any EADDRINUSE, and
+`entry.start` translated every one of those into "likely Fusion's built-in MCP server" plus a dialog
+that opens Preferences - a toggle the user had already turned off.
 
-What changed is the environment: this Insider build added *Preferences > General > API > "Fusion MCP
-Server (runs locally on this device)"*, also on 27182. Whichever of the two starts first owns the
-port. The later `[FE-MCP] UP - http://127.0.0.1:27182/mcp - 140 tool(s) registered` shows
-Fusion-Essentials winning the race after the toggle.
+### Why the port was still held
 
-This is also part of "an error when the add-in loads": the port-conflict message box appears at
-add-in start.
+`stop_server` already does the right things - `shutdown()`, `server_close()`, `join()` - so the
+LISTENING socket is closed. The blocker is the CONNECTIONS: handler threads are daemons (correct - a
+wedged MCP client must never hang Fusion's stop), so a client's socket can still be winding down
+when the next bind runs a few milliseconds later. And the server class said:
 
-**Recommendation - a user decision, not a code fix.** Pick one:
+```python
+allow_reuse_address = False  # we WANT bind to fail loudly if 27182 is taken
+```
+(`commands/mcpServer/server/mcp_server.py`, `ThreadedHTTPServer`)
 
-- **Turn Fusion's built-in MCP server OFF** (Preferences > General > API) and keep Fusion-Essentials
-  on 27182. Existing client configs keep working; the 140-tool surface is the Fusion-Essentials one.
-- **Keep Fusion's built-in server** and disable the Fusion-Essentials MCP command in Settings, to
-  stop the conflict dialog at every start.
+Without SO_REUSEADDR, a POSIX bind fails EADDRINUSE while any old connection for that port lingers.
+On POSIX the flag does NOT let two live listeners share a port - a real second server still fails -
+so switching it off bought nothing and cost every reload. (On Windows it DOES allow taking over
+another process's listening socket, which is why it stays off there.)
+
+Reproduced outside Fusion, with the pre-fix setting, on an ephemeral port: start server -> open one
+client connection -> `stop_server` -> start again on the same port:
+
+```
+WITHOUT SO_REUSEADDR -> port_in_use silent
+```
+
+`port_in_use` is the bug; `silent` is the new classifier correctly reporting that nothing foreign was
+answering - exactly the case that used to be announced as Fusion's built-in server.
+
+### Fix (implemented)
+
+1. `ThreadedHTTPServer.allow_reuse_address = os.name != 'nt'` - on everywhere but Windows, with the
+   two meanings of the flag written down.
+2. `start_server` retries the bind (`BIND_RETRIES = 4`, `BIND_RETRY_DELAY_S = 0.25`), so a listener
+   still closing becomes a normal start instead of a reported conflict.
+3. `/health` now returns `"pid": os.getpid()`, and new `probe_health` / `classify_holder` /
+   `identify_port_holder` turn a failed bind into one of four verdicts:
+   `HOLDER_SELF_PROCESS` (our own listener in THIS Fusion - a reload artifact),
+   `HOLDER_OTHER_FUSION` (a second Fusion running the add-in), `HOLDER_FOREIGN` (a different MCP
+   server - the real collision), `HOLDER_SILENT` (something holds it but does not answer /health).
+   `start_server` returns the verdict as `result["holder"]`.
+4. `entry._report_port_in_use(holder)` reports per verdict. **Only `HOLDER_FOREIGN` raises the
+   dialog that opens Preferences.** The rest get a Text Commands line naming the real holder and the
+   repair that actually applies (`status_log.port_busy_self` / `port_busy_unknown`), and no modal -
+   a reload artifact must not interrupt the user.
+5. `entry.stop()` now reports the PORT, not just the thread: `mcp_server.port_is_free` says whether
+   the port really came back, so a slow release is stated at stop time rather than read as a
+   conflict a second later.
+
+### Still true, and still the user's call
+
+27182 is deliberately Fusion's well-known MCP port (`commands/mcpServer/entry.py`, `PORT = 27182`),
+and whichever server binds first owns it. With Fusion's built-in server off, that is always
+Fusion-Essentials. If it is ever turned back on, the dialog now appears only for that genuine case.
 
 Deliberately **not** implemented: an automatic fallback to 27183. It would silently move the
-endpoint out from under every MCP client config that names 27182, and it would make "which server am
-I talking to?" ambiguous - the opposite of what the honesty contract in `CLAUDE.md` asks for. If a
-fallback is wanted later, it should be an explicit port setting in the MCP Server settings tab
-(there is already a `text` input type for exactly this kind of field), not an automatic hop.
-
----
+endpoint out from under every MCP client config that names 27182. If a fallback is wanted, it should
+be an explicit port field in the MCP Server settings tab.
 
 ## 3. `Reload All: 11 FAILED`
 
@@ -221,8 +255,12 @@ The classifier that already knows the difference is right there but is not used 
 (`commands/addinManager/classify.py:37-38, 93-96`), and the *table* filters on it - the reload does
 not.
 
-**Recommended fix (not implemented here, see "What was deliberately left alone"):** filter shipped
-entries out of the reload set and report them as "skipped (shipped)" rather than "FAILED".
+**Fix (implemented).** The filter lives in `commands/addinManager/reload.py`, not in the dialog:
+new `is_reloadable(path, location, scan_roots)` asks `classify` whether an entry is shipped, and
+`reload_all` skips those, returning them under a new `skipped` key and logging the count. Shipped
+entries are never stopped, so they can never be counted as failures. `reload_all` also defaults its
+own scan roots (`classify.default_scan_roots()`), so the reload path is correct on macOS with no
+change to the caller.
 
 ### Related mac bug found in the same file
 
@@ -236,8 +274,15 @@ scan_roots = classify.default_scan_roots(os.environ.get('APPDATA', ''))
 an add-in living in `~/Library/Application Support/Autodesk/Autodesk Fusion 360/API/AddIns` is
 classified `KIND_USER_ADDED`, and the dialog promises a clean permanent removal that Fusion's startup
 rescan will silently undo - exactly the confusion `classify.py`'s docstring says it exists to
-prevent. The mac equivalent already exists in `shared_state.get_settings_directory()`
-(`~/Library/Application Support`); `default_scan_roots` should be fed from a platform-aware helper.
+prevent.
+
+**Fix (implemented), without touching entry.py:** `classify.user_data_root()` returns the platform's
+per-user root (`%APPDATA%` / `~/Library/Application Support` / `~/.config`), and
+`default_scan_roots(appdata='')` falls back to it when handed an empty value - which is exactly what
+`os.environ.get('APPDATA', '')` yields on macOS. The existing call site at
+`commands/addinManager/entry.py:139` is therefore correct as written, with no edit. `classify` also
+now recognises Fusion's install tree by its `/autodesk/webdeploy/` path segment, so a shipped entry
+is identified even when no install dir was supplied.
 
 ---
 
@@ -272,19 +317,28 @@ loader by path.
 
 ---
 
-## What was deliberately left alone
+## Working-tree entanglement (why the fixes are shaped the way they are)
 
-- The Add-in Manager reload filter and the `APPDATA` scan roots (#3). Both fixes are small, but
-  `commands/addinManager/entry.py` carries ~91 lines of **uncommitted work from another session** in
-  the working tree; committing that file would sweep unrelated changes into this fix. Do them once
-  that work is committed.
-- An automatic MCP fallback port (#2) - see the reasoning above.
+`commands/addinManager/entry.py` and the three mcpServer files carry uncommitted work from another
+session in this checkout, so a fix that edits them cannot be committed without sweeping that work in.
+
+- **#3 avoided the problem entirely.** Both fixes live in `commands/addinManager/classify.py` and
+  `commands/addinManager/reload.py`, which are clean. `entry.py` needs no edit: the reload filter is
+  inside `reload_all`, and the scan-root repair is a fallback inside `default_scan_roots`, so the
+  existing call sites are correct as written.
+- **#2 could not.** The port-holder work sits directly on top of that uncommitted work - it calls
+  `HOST_LOOPBACK` and keeps `start_server`'s `auth_token` parameter, neither of which exists at HEAD -
+  so committing only those hunks would produce code that raises `NameError`. Those three files are
+  therefore committed whole, in their own commit that says so.
+
+Deliberately still not implemented: an automatic MCP fallback port (#2) - see the reasoning above.
 
 ## What the user must do
 
-1. Reload (or restart) Fusion-Essentials once. On start it rewrites the stale `img_path` values, and
-   the Settings dialog opens again. No hand-editing needed.
-2. Decide the MCP ownership of port 27182 (Fusion's built-in server vs Fusion-Essentials') to stop
-   the port-conflict dialog at every start.
-3. Read `Reload All: N FAILED` as "N shipped Fusion add-ins declined", not as a Fusion-Essentials
-   failure, until #3 is fixed.
+1. Reload (or restart) Fusion-Essentials once, so Fusion re-imports the changed modules. That alone
+   picks up all three fixes.
+2. Nothing else. The Settings dialog opens off the stale file and rewrites the paths as it goes;
+   a reload no longer reports a port conflict against itself; Reload All no longer counts Fusion's
+   shipped add-ins as failures.
+3. If the port-conflict dialog ever appears again, it now means what it says: a genuinely foreign
+   MCP server holds 27182, and Preferences > General > API is the place to look.

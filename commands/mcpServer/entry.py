@@ -8,11 +8,15 @@ plus start()/stop()) so it participates in the settings-driven enablement loop i
 commands/settings/entry.py. The enable checkbox for this module defaults to False
 (see commands/__init__.py), so start() only runs when the user opts in and reloads.
 
-start() hosts a local MCP server on 127.0.0.1:27182 path /mcp -- the same
-well-known endpoint Fusion's built-in MCP server uses -- but only when that
-built-in server is OFF (otherwise the port is taken and we report it). 27182 is
-Fusion's preferred default port; whichever server binds first wins, and if ours
-loses we detect it and guide the user (see _start_ownership_check / start()).
+start() hosts an MCP server on 127.0.0.1:27182 path /mcp -- the same well-known
+endpoint Fusion's built-in MCP server uses -- but only when that built-in server
+is OFF (otherwise the port is taken and we report it). 27182 is Fusion's
+preferred default port; whichever server binds first wins, and if ours loses we
+detect it and guide the user (see _start_ownership_check / start()).
+
+Two settings widen that posture, both off by default and independent of each
+other: binding every interface (serving a trusted LAN) and requiring a bearer
+token on every request. See README.md, "Headless / network binding".
 """
 
 import importlib
@@ -38,20 +42,27 @@ ui = app.userInterface
 CMD_ID = f'{config.COMPANY_NAME}_{config.ADDIN_NAME}_MCP_Server'
 CMD_NAME = 'MCP Server'
 CMD_Description = (
-    'Host a local Model Context Protocol (MCP) server so AI agents (e.g. Claude) '
-    'can interact with your Fusion session. Off by default; loopback only.'
+    'Host a Model Context Protocol (MCP) server so AI agents (e.g. Claude) '
+    'can interact with your Fusion session. Off by default; loopback unless you '
+    'opt in to binding every interface.'
 )
 
-# Loopback only, on Fusion's well-known MCP port/path so clients configured for the
-# standard Fusion MCP endpoint reach us unchanged.
-HOST = '127.0.0.1'
+# Loopback by default, on Fusion's well-known MCP port/path so clients configured for the
+# standard Fusion MCP endpoint reach us unchanged. HOST is ALSO the address the post-start
+# ownership probe connects to, which is why it stays loopback even when the server binds
+# every interface (see _bind_host / _start_ownership_check).
+HOST = mcp_server.HOST_LOOPBACK
 PORT = 27182
 
 # This module's own settings group (separate from the FEATURE_ENABLEMENT checkbox
 # that gates the whole module). Gives the MCP server its own Settings tab where the
-# high-risk execute_api_script tool can be toggled independently.
+# high-risk execute_api_script tool, the network bind, and bearer auth are toggled
+# independently.
 SETTINGS_ID = f'{config.COMPANY_NAME}_{config.ADDIN_NAME}_MCP'
 _ALLOW_EXECUTE_KEY = 'allow_execute_api_script'
+_BIND_ALL_KEY = 'bind_all_interfaces'
+_REQUIRE_TOKEN_KEY = 'require_bearer_token'
+_TOKEN_KEY = 'bearer_token'
 _ACTIVITY_INTERVAL_KEY = 'activity_log_interval'
 
 # Options for the Text Commands activity heartbeat, in seconds, plus an 'off' choice. Strings
@@ -74,6 +85,28 @@ DEFAULT_SETTINGS = {
         # GATED_TOOLS so sys_capability_map's gated-tool report can never quote a stale label.
         "label": GATED_TOOLS["sys_execute_script"],
         "default": False,
+    },
+    _BIND_ALL_KEY: {
+        "type": "checkbox",
+        # High-risk in the same way the script hatch is: the label IS the consent signal, so it
+        # states the exposure rather than just the address. Off means loopback, the shipped posture.
+        "label": ('Bind to all interfaces (0.0.0.0) - SECURITY RISK: every host on your network '
+                  'can drive this Fusion session unless you also require a bearer token'),
+        "default": False,
+    },
+    _REQUIRE_TOKEN_KEY: {
+        "type": "checkbox",
+        "label": ('Require bearer token - clients must send "Authorization: Bearer <token>" '
+                  '(a token is generated on the next reload if the field below is empty)'),
+        "default": False,
+    },
+    _TOKEN_KEY: {
+        # The secret itself. It lives in the same per-user settings FILE as every other setting -
+        # AppData on Windows, Application Support on macOS (shared_state.get_settings_directory) -
+        # which is outside this repo and never tracked by git.
+        "type": "text",
+        "label": "Bearer token (generated automatically - copy it into your MCP client config)",
+        "default": "",
     },
     # One checkbox per GATEABLE_FAMILIES member, default True so an existing user's tool surface is
     # unchanged until they opt out. shared_state.load_settings_init merge-adds these keys for users
@@ -134,6 +167,62 @@ def _execute_api_script_allowed() -> bool:
         return bool(settings.get(_ALLOW_EXECUTE_KEY, {}).get("default", False))
     except Exception:
         return False
+
+
+def _bind_all_interfaces() -> bool:
+    """Read the bind-to-all-interfaces setting.
+
+    Same defensive read style as _execute_api_script_allowed(): a missing file, a missing key, or a
+    read error all mean OFF, so no settings problem can ever widen the bind to the network.
+    """
+    try:
+        settings = shared_state.load_settings(SETTINGS_ID)
+        return bool(settings.get(_BIND_ALL_KEY, {}).get("default", False))
+    except Exception:
+        return False
+
+
+def _bind_host() -> str:
+    """The address to bind: every interface only on an explicit opt-in, else loopback."""
+    return mcp_server.select_bind_host(_bind_all_interfaces())
+
+
+def _bearer_token_required() -> bool:
+    """Read the require-bearer-token setting. Any read failure means OFF (the shipped default)."""
+    try:
+        settings = shared_state.load_settings(SETTINGS_ID)
+        return bool(settings.get(_REQUIRE_TOKEN_KEY, {}).get("default", False))
+    except Exception:
+        return False
+
+
+def _ensure_bearer_token():
+    """Return (token, was_generated) for the configured bearer token.
+
+    Off -> ('', False). On with a token already stored -> that token. On with none stored -> mint
+    one with mcp_server.generate_token() and SAVE it, so the user can copy it out of the settings
+    tab and the next reload keeps the same token. A token the add-in mints is 256 bits of entropy;
+    one a user invents to paste into two config files is not.
+
+    Returns ('', False) if the token cannot be read or persisted - start() treats that as a refusal
+    to start, never as a reason to serve unauthenticated.
+    """
+    if not _bearer_token_required():
+        return '', False
+    try:
+        settings = shared_state.load_settings(SETTINGS_ID)
+        stored = str((settings.get(_TOKEN_KEY) or {}).get("default", "") or "").strip()
+        if stored:
+            return stored, False
+        token = mcp_server.generate_token()
+        if not isinstance(settings.get(_TOKEN_KEY), dict):
+            settings[_TOKEN_KEY] = dict(DEFAULT_SETTINGS[_TOKEN_KEY])
+        settings[_TOKEN_KEY]["default"] = token
+        shared_state.save_settings(SETTINGS_ID, settings)
+        return token, True
+    except Exception:
+        futil.handle_error(f'{CMD_NAME}._ensure_bearer_token')
+        return '', False
 
 
 def _activity_interval_seconds() -> int:
@@ -272,7 +361,20 @@ def start():
         futil.add_handler(ui.commandTerminated, _on_command_terminated)
 
         items = _collect_items()
-        result = mcp_server.start_server(HOST, PORT, items=items)
+
+        auth_token, token_generated = _ensure_bearer_token()
+        if _bearer_token_required() and not auth_token:
+            # The user asked for authentication and we could not produce a token. Serving anyway
+            # would be a silent downgrade to no auth - refuse to start instead.
+            TaskManager.stop()
+            message = ('a bearer token is required but none could be generated or saved - '
+                       'refusing to start the server unauthenticated')
+            futil.log(f'{CMD_NAME}: {message}')
+            status_log.start_failed(message)
+            return
+
+        bind_host = _bind_host()
+        result = mcp_server.start_server(bind_host, PORT, items=items, auth_token=auth_token)
         status = result.get("status")
 
         if status == mcp_server.START_OK:
@@ -280,10 +382,18 @@ def start():
             _http_server = result["http_server"]
             _server_thread = result["thread"]
             futil.log(
-                f'{CMD_NAME}: running on http://{HOST}:{PORT}/mcp '
+                f'{CMD_NAME}: running on http://{bind_host}:{PORT}/mcp '
                 f'({len(items)} item(s) registered)'
             )
-            status_log.server_up(HOST, PORT, mcp_server.MCP_PATH, len(items))
+            status_log.server_up(bind_host, PORT, mcp_server.MCP_PATH, len(items))
+            if token_generated:
+                status_log.auth_token_generated(auth_token)
+            if auth_token:
+                status_log.auth_required(mcp_server.token_fingerprint(auth_token))
+            if bind_host != HOST:
+                futil.log(f'{CMD_NAME}: bound {bind_host} - reachable from the network'
+                          f'{"" if auth_token else " with NO AUTHENTICATION"}')
+                status_log.network_exposed(bind_host, PORT, len(items), bool(auth_token))
 
             # Layer-2 self-check: confirm WE are the server answering on the port.
             # If a foreign server replies, Autodesk's built-in server won the race
@@ -296,12 +406,11 @@ def start():
             _start_ownership_check()
 
         elif status == mcp_server.START_PORT_IN_USE:
-            # Autodesk's built-in MCP server already holds the port; our bind failed.
+            # Something holds the port; WHO decides what the user is told. Only a genuinely foreign
+            # server is a conflict worth a dialog - our own leftover listener is a reload artifact,
+            # and sending the user to a Preferences toggle for it is advice that cannot help.
             TaskManager.stop()
-            status_log.port_conflict(PORT, "likely Fusion's built-in MCP server")
-            _warn_port_conflict(
-                f'Fusion-Essentials MCP server could not start: port {PORT} is already in use.'
-            )
+            _report_port_in_use(result.get("holder", mcp_server.HOLDER_SILENT))
         else:
             # Some other startup failure; details already logged.
             TaskManager.stop()
@@ -335,6 +444,10 @@ def _start_ownership_check():
     Runs off the UI thread so the blocking HTTP probe never stalls Fusion startup.
     If a different MCP server answers, the warning touches the UI, so it is posted
     back to the main thread via TaskManager rather than shown from the worker thread.
+
+    The probe targets HOST (loopback) whatever the server bound: a 0.0.0.0 bind accepts loopback
+    connections too, and 0.0.0.0 is not an address to connect TO. /health carries no bearer-token
+    requirement, so the probe also works with authentication on.
     """
     import threading
 
@@ -364,6 +477,30 @@ def _start_ownership_check():
             futil.log(f'{CMD_NAME}: could not show port-conflict warning (TaskManager down)')
 
     threading.Thread(target=_probe, daemon=True, name='FE-MCP-OwnershipCheck').start()
+
+
+def _report_port_in_use(holder: str):
+    """Report a failed bind according to WHO holds the port. Main thread (start() calls it).
+
+    Only HOLDER_FOREIGN gets the dialog that opens Preferences: that advice is specific to
+    Autodesk's built-in MCP server, and it is actively misleading for every other holder. Our own
+    leftover listener, a second Fusion, and a silent holder each get their own Text Commands line
+    and no modal - a reload artifact must not interrupt the user with a dialog.
+    """
+    if holder == mcp_server.HOLDER_FOREIGN:
+        status_log.port_conflict(PORT, "likely Fusion's built-in MCP server")
+        _warn_port_conflict(
+            f'Fusion-Essentials MCP server could not start: port {PORT} is already in use.'
+        )
+        return
+
+    if holder == mcp_server.HOLDER_SELF_PROCESS:
+        status_log.port_busy_self(PORT, same_process=True)
+    elif holder == mcp_server.HOLDER_OTHER_FUSION:
+        status_log.port_busy_self(PORT, same_process=False)
+    else:
+        status_log.port_busy_unknown(PORT)
+    futil.log(f'{CMD_NAME}: port {PORT} in use (holder: {holder}) - server not started')
 
 
 def _warn_port_conflict(reason: str):
@@ -426,9 +563,15 @@ def stop():
         _mcp = None
         futil.log(f'{CMD_NAME}: stopped')
         if was_running:
-            status_log.server_down(
-                'cleanly' if joined else
-                f'but the serving thread did not exit in time - port {PORT} may still be held'
-            )
+            # Report the PORT, not just the thread: a joined thread with the port still taken is
+            # exactly the state that makes the next start look like a conflict, so say so here
+            # rather than leaving the user to read it as one a second later.
+            if not joined:
+                detail = f'but the serving thread did not exit in time - port {PORT} may still be held'
+            elif mcp_server.port_is_free(HOST, PORT):
+                detail = f'cleanly - port {PORT} released'
+            else:
+                detail = f'but port {PORT} is not free yet - a restart retries the bind'
+            status_log.server_down(detail)
     except Exception:
         futil.handle_error(f'{CMD_NAME}.stop')

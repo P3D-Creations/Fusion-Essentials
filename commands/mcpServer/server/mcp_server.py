@@ -19,13 +19,18 @@ Differences from the sample this was adapted from:
 
 import asyncio
 import errno
+import hmac
+import ipaddress
 import json
+import os
+import secrets
 import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
 from typing import Any, Dict, Optional
+from urllib.parse import urlsplit
 
 from ....lib import fusion360utils as futil
 from ..mcp_primitives.item import Item
@@ -77,11 +82,128 @@ START_OK = 'ok'
 START_PORT_IN_USE = 'port_in_use'
 START_ERROR = 'error'
 
+# Who holds the port when a bind fails. The distinction is the difference between a real collision
+# and a reload artifact, and the two need opposite advice - telling a user to go disable Autodesk's
+# built-in MCP server when the port is held by their own previous instance sends them to a
+# preference that is already off.
+HOLDER_SELF_PROCESS = 'self_process'    # our own server, in THIS process - a reload that overlapped
+HOLDER_OTHER_FUSION = 'other_fusion'    # a Fusion-Essentials server in ANOTHER process
+HOLDER_FOREIGN = 'foreign'              # a different MCP server (e.g. Fusion's built-in one)
+HOLDER_SILENT = 'silent'                # something holds the port but does not answer /health
+
+# Bind retries. A reload tears one server down and stands the next one up within the same call, so
+# a bind can land while the previous listener is still closing. The retry costs under a second and
+# converts that race into a normal start instead of a reported conflict.
+BIND_RETRIES = 4
+BIND_RETRY_DELAY_S = 0.25
+
+# The two bind addresses. Loopback is the shipped default (only this machine can reach the port);
+# HOST_ALL serves every interface, which is what makes one Fusion box an MCP server for a trusted
+# LAN. Nothing but an explicit opt-in setting selects HOST_ALL - see select_bind_host().
+HOST_LOOPBACK = '127.0.0.1'
+HOST_ALL = '0.0.0.0'
+
+# Bytes of entropy behind a generated bearer token (secrets.token_urlsafe renders about 43 chars).
+TOKEN_BYTES = 32
+
+# JSON-RPC error code returned with a 401. -32001 is in the implementation-defined server-error
+# range, so it cannot collide with a standard JSON-RPC code.
+UNAUTHORIZED_CODE = -32001
+
+
+def select_bind_host(bind_all: bool) -> str:
+    """The address to bind for a given bind-to-all-interfaces setting value.
+
+    Only the boolean True widens the bind. Any other value - False, None, or a string a hand-edited
+    settings file happens to hold - stays on loopback, so no odd settings value can expose the
+    server to the network by accident.
+    """
+    return HOST_ALL if bind_all is True else HOST_LOOPBACK
+
+
+# Loopback NAMES. Loopback ADDRESSES (the whole 127.0.0.0/8 block and ::1) are recognised by
+# ipaddress below, which is also what makes 'http://127.0.0.1.example.com' a plain hostname - it
+# fails to parse as an address and is not in this set, so it is refused.
+_LOOPBACK_HOSTNAMES = frozenset({'localhost'})
+
+
+def origin_is_loopback(origin: Optional[str]) -> bool:
+    """Whether an Origin header value names this machine (or is the opaque 'null' origin).
+
+    The origin is PARSED, not substring-matched: 'http://127.0.0.1.example.com' and
+    'http://localhost.example.com' both contain a loopback name while resolving to someone else's
+    host, and a substring test would accept both. An absent Origin is not this function's business -
+    local CLI clients and remote MCP clients send none, and MCPHandler._origin_ok allows that case.
+    """
+    if not origin:
+        return False
+    if origin == 'null':
+        return True
+    try:
+        hostname = urlsplit(origin).hostname
+    except ValueError:
+        return False
+    if not hostname:
+        return False
+    hostname = hostname.lower()
+    try:
+        return ipaddress.ip_address(hostname).is_loopback
+    except ValueError:
+        return hostname in _LOOPBACK_HOSTNAMES
+
+
+def generate_token() -> str:
+    """Mint a bearer token: secrets.token_urlsafe(TOKEN_BYTES), about 43 URL-safe characters.
+
+    Generating beats asking: a token the add-in mints carries 256 bits of entropy, where one a user
+    invents to paste into two config files does not.
+    """
+    return secrets.token_urlsafe(TOKEN_BYTES)
+
+
+def token_fingerprint(token: str) -> str:
+    """A short, non-secret identifier for a token, for status lines that must not print the token.
+
+    Shows the first 4 characters and the length - enough for a user to tell WHICH token the server
+    loaded, far too little to reconstruct it.
+    """
+    if not token:
+        return 'none'
+    return '{0}... ({1} chars)'.format(token[:4], len(token))
+
+
+def token_matches(expected: Optional[str], header_value: Optional[str]) -> bool:
+    """Whether an Authorization header carries the expected bearer token.
+
+    Compared with hmac.compare_digest, so the reply's timing does not leak how many leading
+    characters were right (a byte-at-a-time comparison is guessable over a LAN). An empty expected
+    token is never a wildcard: it returns False, so a caller that reaches here with auth misconfigured
+    is refused rather than waved through.
+    """
+    if not expected or not header_value:
+        return False
+    scheme, _, presented = header_value.partition(' ')
+    if scheme.strip().lower() != 'bearer':
+        return False
+    return hmac.compare_digest(presented.strip(), expected)
+
 
 class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
-    """HTTP server that handles each request on its own daemon thread."""
+    """HTTP server that handles each request on its own daemon thread.
+
+    SO_REUSEADDR is platform-split, because the flag means two different things:
+
+    * On POSIX it only lets a fresh listener bind a port whose OLD connections are still winding
+      down (TIME_WAIT). It does NOT let two live listeners share a port - a genuine second server
+      still fails EADDRINUSE. Without it, one MCP client holding a keep-alive connection is enough
+      to make the next bind after a reload fail, which reads to the user as a port conflict with
+      nobody on the other side. So: on.
+    * On Windows SO_REUSEADDR DOES let a second socket take over a port another process is actively
+      listening on. That would let us silently steal Fusion's built-in server's port (or it ours).
+      So: off, and a taken port fails loudly, which is the behaviour that matters there.
+    """
     daemon_threads = True
-    allow_reuse_address = False  # we WANT bind to fail loudly if 27182 is taken
+    allow_reuse_address = os.name != 'nt'
 
 
 # Handler kwargs DELIBERATELY absent from a tool's wire schema: the handler accepts the key and
@@ -414,20 +536,56 @@ class MCPHandler(BaseHTTPRequestHandler):
     """HTTP request handler bridging HTTP <-> the MCP JSON-RPC server."""
 
     mcp_server: Optional[SimpleMCPServer] = None  # set on the subclass per server
+    auth_token: Optional[str] = None              # set on the subclass; empty/None = auth off
 
     # ---- Streamable HTTP transport (MCP 2025-03-26) ----
 
     def _origin_ok(self) -> bool:
         """Reject cross-origin (DNS-rebinding) requests; allow no-Origin local tools.
 
-        Per the spec security note, validate Origin. Local CLI clients (and our own
-        probes) typically send no Origin header, which we allow; browsers send one,
-        which must be a loopback origin.
+        Per the spec security note, validate Origin. CLI and MCP clients (and our own probes) send
+        no Origin header, which we allow; a browser sends one, which must name this machine.
+
+        The rule is identical whether the server bound loopback or every interface. A remote MCP
+        client carries no Origin, so staying strict costs it nothing, while a page loaded in a
+        REMOTE browser still cannot drive Fusion through the user's network.
         """
         origin = self.headers.get('Origin')
         if not origin:
             return True
-        return ('127.0.0.1' in origin) or ('localhost' in origin) or origin == 'null'
+        return origin_is_loopback(origin)
+
+    def _auth_ok(self) -> bool:
+        """Whether this request carries the bearer token, when one is configured.
+
+        No configured token means bearer auth is off and every request passes - the loopback default
+        posture. With a token configured, EVERY endpoint except /health requires it.
+        """
+        if not self.auth_token:
+            return True
+        return token_matches(self.auth_token, self.headers.get('Authorization'))
+
+    def _send_unauthorized(self):
+        """401 + a JSON-RPC error body naming only that a token is required.
+
+        Deliberately says nothing about the tool surface, the server name, or the session: an
+        unauthenticated caller learns that this port wants a bearer token and nothing else.
+        """
+        body = json.dumps({
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {
+                "code": UNAUTHORIZED_CODE,
+                "message": ("Unauthorized: this MCP server requires an "
+                            "'Authorization: Bearer <token>' header."),
+            },
+        }).encode()
+        self.send_response(401)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('WWW-Authenticate', 'Bearer')
+        self.end_headers()
+        self.wfile.write(body)
 
     def do_POST(self):
         # MCP endpoint on /mcp (well-known) and "/" (convenience).
@@ -436,6 +594,9 @@ class MCPHandler(BaseHTTPRequestHandler):
             return
         if not self._origin_ok():
             self.send_error(403, "Origin not allowed")
+            return
+        if not self._auth_ok():
+            self._send_unauthorized()
             return
         try:
             content_length = int(self.headers.get('Content-Length', 0))
@@ -470,16 +631,28 @@ class MCPHandler(BaseHTTPRequestHandler):
             return
         # Convenience/diagnostic endpoints (not part of the MCP transport).
         if self.path == '/health':
+            # Liveness only - no tool surface, no document data - so it stays reachable WITHOUT the
+            # bearer token. That is what keeps the post-start ownership probe, and any external
+            # up/down poller, working when bearer auth is on.
+            #
             # Include the Fusion busy snapshot so a NON-MCP poller (a shell curl loop, a dashboard)
             # gets the same responsive/busy/stalled signal an agent gets from sys_get_status, without
             # speaking the MCP protocol. Read is pure (busy_tracker), so it never blocks.
+            # 'pid' is what lets a failed bind tell our OWN previous instance (same process, a
+            # reload that overlapped) apart from a Fusion-Essentials server in another process and
+            # from a genuinely foreign server - see classify_holder().
             body = {"status": "healthy", "server": self.mcp_server.name,
-                    "version": self.mcp_server.server_info["version"]}
+                    "version": self.mcp_server.server_info["version"],
+                    "pid": os.getpid()}
             try:
                 body["fusion"] = busy_tracker.snapshot(time.monotonic())
             except Exception:
                 pass
             self._send_json(body)
+            return
+        if not self._auth_ok():
+            # Everything past /health exposes the tool surface (/tools lists every registered tool).
+            self._send_unauthorized()
             return
         if self.path == '/tools':
             self._send_json(self.mcp_server._handle_tools_list(1))
@@ -494,6 +667,9 @@ class MCPHandler(BaseHTTPRequestHandler):
         self.send_error(404, "Not Found")
 
     def do_DELETE(self):
+        if not self._auth_ok():
+            self._send_unauthorized()
+            return
         # Client requesting explicit session termination; we don't support it -> 405.
         if self.path in ('/', MCP_PATH):
             self.send_response(405, "Method Not Allowed")
@@ -508,10 +684,10 @@ class MCPHandler(BaseHTTPRequestHandler):
         self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', str(len(body)))
         self.send_header(SESSION_HEADER, self.mcp_server.session_id)
-        # No permissive CORS header: this is a loopback-only server, not a browser
-        # API, and the Origin check already restricts who may call it. Echoing the
-        # caller's loopback Origin keeps legitimate same-machine browser clients
-        # working without opening it to arbitrary sites.
+        # No permissive CORS header: this is not a browser API, and the Origin check
+        # already restricts who may call it. Echoing the caller's loopback Origin keeps
+        # legitimate same-machine browser clients working without opening it to
+        # arbitrary sites - including when the server is bound to every interface.
         origin = self.headers.get('Origin')
         if origin and self._origin_ok():
             self.send_header('Access-Control-Allow-Origin', origin)
@@ -522,8 +698,12 @@ class MCPHandler(BaseHTTPRequestHandler):
         pass  # silence default stderr logging
 
 
-def start_server(host: str, port: int, items=None):
+def start_server(host: str, port: int, items=None, auth_token: Optional[str] = None):
     """Start the MCP HTTP server on host:port in a background thread.
+
+    `host` is HOST_LOOPBACK (this machine only) or HOST_ALL (every interface) - pick it with
+    select_bind_host(). `auth_token`, when non-empty, makes every endpoint except /health require
+    an 'Authorization: Bearer <token>' header.
 
     Returns a dict:
         {"status": START_OK, "mcp": ..., "http_server": ..., "thread": ...}
@@ -538,16 +718,32 @@ def start_server(host: str, port: int, items=None):
         for item in (items or []):
             mcp.register(item)
 
-        # Per-server handler subclass carrying its own mcp instance.
-        handler_cls = type('BoundMCPHandler', (MCPHandler,), {'mcp_server': mcp})
+        # Per-server handler subclass carrying its own mcp instance and its own token.
+        handler_cls = type('BoundMCPHandler', (MCPHandler,),
+                           {'mcp_server': mcp, 'auth_token': auth_token or None})
 
-        try:
-            http_server = ThreadedHTTPServer((host, port), handler_cls)
-        except OSError as e:
-            if e.errno in (errno.EADDRINUSE, errno.EACCES) or getattr(e, 'winerror', None) == 10048:
-                futil.log(f"MCP server: port {port} already in use (likely Fusion's built-in MCP server)")
-                return {"status": START_PORT_IN_USE, "port": port}
-            raise
+        http_server = None
+        for attempt in range(BIND_RETRIES):
+            try:
+                http_server = ThreadedHTTPServer((host, port), handler_cls)
+                break
+            except OSError as e:
+                if not (e.errno in (errno.EADDRINUSE, errno.EACCES)
+                        or getattr(e, 'winerror', None) == 10048):
+                    raise
+                if attempt < BIND_RETRIES - 1:
+                    # The common case is our own listener from the previous run still closing, which
+                    # clears in milliseconds. Retry before concluding anything about who holds it.
+                    time.sleep(BIND_RETRY_DELAY_S)
+
+        if http_server is None:
+            # Still taken after the retries: now it is worth a network round trip to say WHO has it,
+            # because that is what decides whether the user is told to change a Fusion preference or
+            # told their own previous instance has not let go. Probe loopback whatever we tried to
+            # bind - a 0.0.0.0 listener answers there too, and 0.0.0.0 is not a destination.
+            holder = identify_port_holder(HOST_LOOPBACK, port)
+            futil.log(f"MCP server: port {port} already in use (holder: {holder})")
+            return {"status": START_PORT_IN_USE, "port": port, "holder": holder}
 
         thread = threading.Thread(
             target=http_server.serve_forever,
@@ -575,6 +771,22 @@ def verify_ownership(host: str, port: int, timeout: float = 2.0):
     Runs from entry.start() on the main thread; our own server answers on its
     background thread, so this self-request does not deadlock. Kept short-timeout
     and fully defensive so it can never hang Fusion startup.
+
+    `host` is always HOST_LOOPBACK, including when the server bound HOST_ALL: a 0.0.0.0 bind accepts
+    connections on every interface, loopback among them, and 0.0.0.0 is not a valid destination
+    address to connect TO. /health needs no bearer token, so the probe works with auth on.
+    """
+    health = probe_health(host, port, timeout=timeout)
+    if health is None:
+        return "unreachable"
+    return "ours" if health.get("server") == SERVER_NAME else "foreign"
+
+
+def probe_health(host: str, port: int, timeout: float = 2.0):
+    """GET http://host:port/health and return the parsed body, or None if nothing usable answered.
+
+    The one network read behind both verify_ownership() and identify_port_holder(). Fully
+    defensive: any error (refused, timeout, non-JSON, a non-HTTP listener) is None, never a raise.
     """
     import json as _json
     import urllib.request
@@ -583,13 +795,49 @@ def verify_ownership(host: str, port: int, timeout: float = 2.0):
     try:
         with urllib.request.urlopen(url, timeout=timeout) as resp:
             data = _json.loads(resp.read().decode("utf-8"))
-        return "ours" if data.get("server") == SERVER_NAME else "foreign"
+        return data if isinstance(data, dict) else None
     except Exception:
-        return "unreachable"
+        return None
+
+
+def classify_holder(health, our_pid: int) -> str:
+    """Say WHO holds the port, from a /health body (or None) plus this process's pid.
+
+    Pure - no sockets - so the decision that drives what the user is told is testable on its own.
+
+    * a body naming our SERVER_NAME with OUR pid -> HOLDER_SELF_PROCESS: this Fusion's own
+      Fusion-Essentials server, i.e. a reload whose old listener has not finished closing. Not a
+      conflict, and emphatically not a reason to send the user to Preferences.
+    * our SERVER_NAME with a different (or unreadable) pid -> HOLDER_OTHER_FUSION: a second Fusion
+      running the add-in.
+    * any other server name -> HOLDER_FOREIGN: a real collision (Fusion's built-in MCP server).
+    * nothing answered -> HOLDER_SILENT: the port is held by something that does not speak our
+      /health - including sockets from a previous run still winding down.
+    """
+    if not isinstance(health, dict):
+        return HOLDER_SILENT
+    if health.get("server") != SERVER_NAME:
+        return HOLDER_FOREIGN
+    pid = health.get("pid")
+    if isinstance(pid, int) and pid == our_pid:
+        return HOLDER_SELF_PROCESS
+    return HOLDER_OTHER_FUSION
+
+
+def identify_port_holder(host: str, port: int, timeout: float = 2.0) -> str:
+    """Probe the port and classify whoever is answering. HOLDER_* constant; never raises."""
+    return classify_holder(probe_health(host, port, timeout=timeout), os.getpid())
 
 
 def stop_server(http_server, thread, timeout: float = 5) -> bool:
-    """Shut down the HTTP server and join its thread. Safe to call with None."""
+    """Shut down the HTTP server and join its thread. Safe to call with None.
+
+    shutdown() ends the serve_forever loop and server_close() closes the LISTENING socket, in that
+    order, so the port is given up here rather than whenever the object is collected. In-flight
+    handler threads are daemons and are not waited on - a wedged client must never be able to hang
+    Fusion's stop() - so a connection of theirs can still be winding down when the next bind runs.
+    That is what ThreadedHTTPServer's SO_REUSEADDR and start_server's bind retry exist to absorb.
+    """
     try:
         if http_server:
             http_server.shutdown()
@@ -601,3 +849,26 @@ def stop_server(http_server, thread, timeout: float = 5) -> bool:
     except Exception:
         futil.handle_error('mcp_server.stop_server')
         return False
+
+
+def port_is_free(host: str, port: int) -> bool:
+    """Whether a fresh listener could bind host:port right now - the honest post-stop check.
+
+    Binds a throwaway socket carrying the SAME reuse flag the real server uses, so the answer is
+    what start_server would actually get, not a stricter or looser probe.
+    """
+    import socket
+
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        if ThreadedHTTPServer.allow_reuse_address:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        probe.bind((host, port))
+        return True
+    except OSError:
+        return False
+    finally:
+        try:
+            probe.close()
+        except Exception:
+            pass
