@@ -5,6 +5,7 @@ from ...lib import fusion360utils as futil
 from ... import config
 from ... import shared_state
 from ..genPanels import entry as genPanels
+from . import icon_paths
 import time
 import random
 from typing import List
@@ -24,6 +25,12 @@ COMMAND_BESIDE_ID = ''
 
 ICON_FOLDER = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'resources', '')
 
+# This file is <addin_root>/commands/settings/entry.py, so the add-in root is three levels up. Every
+# stored img_path is repaired against it, because a settings file written before the add-in folder
+# moved still points at the OLD absolute location (see icon_paths).
+ADDIN_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+DEFAULT_ICON_FOLDER = os.path.join(ADDIN_ROOT, 'commands', 'resources', 'default', '')
+
 MODULE_PREFIX = f'{config.COMPANY_NAME}_{config.ADDIN_NAME}_'
 
 # Local list of event handlers used to maintain a reference so
@@ -41,8 +48,9 @@ def start(commands: List):
     feature_settings = shared_state.load_settings("FEATURE_ENABLEMENT")
     for command in commands:
         name = command.CMD_ID.replace(" ", "_")
-        if name in feature_settings:
-            if feature_settings[name]["default"]:
+        entry = feature_settings.get(name)
+        if isinstance(entry, dict):
+            if entry.get("default"):
                 try:
                     command.start()
                     running_commands.append(command)
@@ -65,9 +73,14 @@ def stop():
         command_definition.deleteMe()
 
 def correct_path_relative(path: str) -> str:
-    # we know that the last occurrence of the word commands is where we want to split, and replace everything before it with our current path
-    joined_first = os.path.join(os.path.dirname(os.path.abspath(__file__)))
-    return os.path.join(joined_first.split("commands")[0], "commands", path.split("commands\\")[-1])
+    """Rebase a stored icon folder onto THIS install, falling back to one that exists.
+
+    The last 'commands' segment is the split point, exactly as before - but on the path SEGMENT, so
+    a path stored with either separator repairs on either platform, and the result is verified on
+    disk. Handing Fusion a resource folder that does not exist is what makes the whole dialog fail
+    to open, so an unverifiable path becomes the add-in's own default icon instead.
+    """
+    return icon_paths.repair_icon_path(path, ADDIN_ROOT, DEFAULT_ICON_FOLDER)
 
 def command_created(args):
     try:
@@ -78,24 +91,47 @@ def command_created(args):
         # Load all module settings
         all_module_settings = shared_state.get_all_module_settings()
 
-        # make sure the "FEATURE_ENABLEMENT" settings are the first tab
-        feature_enablement = all_module_settings.pop("FEATURE_ENABLEMENT")
-        all_module_settings = {"FEATURE_ENABLEMENT": feature_enablement, **all_module_settings}
+        # make sure the "FEATURE_ENABLEMENT" settings are the first tab. It is written at import
+        # time by commands/__init__.py, but a settings file truncated by a crash can be missing it -
+        # that must cost the user that one tab, not the whole dialog.
+        feature_enablement = all_module_settings.pop("FEATURE_ENABLEMENT", None)
+        if feature_enablement is not None:
+            all_module_settings = {"FEATURE_ENABLEMENT": feature_enablement, **all_module_settings}
 
-        # Create a tab for each module
+        # Create a tab for each module. Each tab is built independently: one module whose stored
+        # block is malformed (no settings dict, a setting with no label/default) loses ITS tab and is
+        # logged, instead of raising out of the handler and leaving the user with a traceback box
+        # and no settings at all.
         for module_id, module_data in all_module_settings.items():
-            tabCmdInput = inputs.addTabCommandInput(module_id, module_data["name"], correct_path_relative(module_data["img_path"]))
+            try:
+                if not isinstance(module_data, dict) or not isinstance(module_data.get("settings"), dict):
+                    futil.log(f'{CMD_NAME}: skipping malformed settings block for {module_id!r}')
+                    continue
 
-            for setting_key, setting_metadata in module_data["settings"].items():
-                if setting_metadata["type"] == "button" or setting_metadata["type"] == "checkbox":
-                    tabCmdInput.children.addBoolValueInput(setting_key, setting_metadata["label"], setting_metadata["type"] == "checkbox", "", setting_metadata["default"])
+                tabCmdInput = inputs.addTabCommandInput(module_id, module_data.get("name", module_id), correct_path_relative(module_data.get("img_path", "")))
 
-                elif setting_metadata["type"] == "dropdown":
-                    dropdown = tabCmdInput.children.addDropDownCommandInput(setting_key, setting_metadata["label"], adsk.core.DropDownStyles.TextListDropDownStyle)
-                    for option in setting_metadata["options"]:
-                        dropdown.listItems.add(option, option == setting_metadata["default"])
+                for setting_key, setting_metadata in module_data["settings"].items():
+                    if not isinstance(setting_metadata, dict):
+                        continue
+                    setting_type = setting_metadata.get("type")
+                    label = setting_metadata.get("label", setting_key)
 
-                # You can add support for more types as needed
+                    if setting_type == "button" or setting_type == "checkbox":
+                        tabCmdInput.children.addBoolValueInput(setting_key, label, setting_type == "checkbox", "", bool(setting_metadata.get("default", False)))
+
+                    elif setting_type == "dropdown":
+                        dropdown = tabCmdInput.children.addDropDownCommandInput(setting_key, label, adsk.core.DropDownStyles.TextListDropDownStyle)
+                        for option in setting_metadata.get("options", []):
+                            dropdown.listItems.add(option, option == setting_metadata.get("default"))
+
+                    elif setting_type == "text":
+                        # A free-text value (e.g. the MCP server's bearer token): shown so the user can
+                        # copy it into a client config, and editable so they can paste their own.
+                        tabCmdInput.children.addStringValueInput(setting_key, label, str(setting_metadata.get("default", "")))
+
+                    # You can add support for more types as needed
+            except Exception:
+                futil.log(f'{CMD_NAME}: settings tab {module_id!r} failed to build\n' + traceback.format_exc())
 
         futil.add_handler(args.command.inputChanged, input_changed_handler, local_handlers=local_handlers)
 
@@ -122,6 +158,9 @@ def input_changed_handler(args: adsk.core.InputChangedEventArgs):
             selected_item = changed_input.selectedItem
             if selected_item:
                 module_settings[setting_key]["default"] = selected_item.name
+
+        elif isinstance(changed_input, adsk.core.StringValueCommandInput):
+            module_settings[setting_key]["default"] = changed_input.value
 
         elif isinstance(changed_input, adsk.core.BoolValueCommandInput):
             module_settings[setting_key]["default"] = changed_input.value

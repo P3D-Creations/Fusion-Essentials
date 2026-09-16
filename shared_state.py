@@ -33,11 +33,17 @@ SETTINGS_FILE = os.path.join(settings_dir, 'FusionEssentialsSettings.json')
 DEFAULT_ICON = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'commands', 'resources', 'default', '')
 
 def load_settings(module_name):
+    # A module absent from the settings file (never initialised, or lost to a truncated write)
+    # reads as "no settings", not a KeyError out of whatever command asked.
     all_settings = {}
     if os.path.exists(SETTINGS_FILE):
         with open(SETTINGS_FILE, 'r') as file:
             all_settings = json.load(file)
-    return all_settings.get(module_name, {})["settings"]
+    module = all_settings.get(module_name)
+    if not isinstance(module, dict):
+        return {}
+    settings = module.get("settings")
+    return settings if isinstance(settings, dict) else {}
 
 def load_settings_init(module_id, module_name, default_settings, img_path):
     all_settings = {}
@@ -62,6 +68,13 @@ def load_settings_init(module_id, module_name, default_settings, img_path):
                 all_settings[module_id]["img_path"] = img_path
             else:
                 all_settings[module_id]["img_path"] = DEFAULT_ICON
+        # img_path is stored ABSOLUTE, so a settings file outlives the folder it names: rename,
+        # move or re-clone the add-in and every stored path dangles. Refresh it whenever the stored
+        # folder is not there, so the file self-heals at the next start instead of feeding the
+        # Settings dialog resource folders that do not exist.
+        stored_img = all_settings[module_id].get("img_path")
+        if not isinstance(stored_img, str) or not os.path.isdir(stored_img):
+            all_settings[module_id]["img_path"] = img_path if img_path else DEFAULT_ICON
         merge_settings(default_settings, all_settings[module_id]["settings"])
 
     with open(SETTINGS_FILE, 'w') as file:
@@ -73,7 +86,13 @@ def save_settings(module_id, settings):
         with open(SETTINGS_FILE, 'r') as file:
             all_settings = json.load(file)
 
-    all_settings[module_id]["settings"] = settings
+    # A module the file has never seen (or lost) gets a block created rather than raising out of an
+    # inputChanged handler, which would surface as a traceback box mid-edit.
+    module = all_settings.get(module_id)
+    if not isinstance(module, dict):
+        module = {"name": module_id, "img_path": DEFAULT_ICON}
+        all_settings[module_id] = module
+    module["settings"] = settings
 
     with open(SETTINGS_FILE, 'w') as file:
         json.dump(all_settings, file, indent=4)
