@@ -49,7 +49,7 @@ CMD_Description = (
     'Back up Fusion preferences and CAM defaults, archive autosave recovery files, force periodic '
     'saves, and export local .f3d copies of your designs.'
 )
-IS_PROMOTED = False
+IS_PROMOTED = True
 
 WORKSPACE_ID = 'FusionSolidEnvironment'
 PANEL_ID = config.tools_panel_id
@@ -75,8 +75,34 @@ DEFAULT_SETTINGS = {
     'keep_versions': {
         'type': 'dropdown',
         'label': 'Archived autosave versions to keep per document',
-        'options': ['5', '10', '20', '50', 'all'],
-        'default': '10',
+        # 'auto' is the age-tiered policy tuned by the four 'Auto retention' knobs below; a number
+        # is a flat count; 'all' never prunes. See retention.py for what each one decides.
+        'options': ['auto', '5', '10', '20', '50', 'all'],
+        'default': 'auto',
+    },
+    'tier_keep_all_days': {
+        'type': 'dropdown',
+        'label': 'Auto retention: keep every copy for this many days',
+        'options': ['1', '3', '7', '14'],
+        'default': '3',
+    },
+    'tier_month_copies': {
+        'type': 'dropdown',
+        'label': 'Auto retention: copies kept from 3 days to 1 month old',
+        'options': ['4', '8', '12', '16'],
+        'default': '8',
+    },
+    'tier_year_copies': {
+        'type': 'dropdown',
+        'label': 'Auto retention: copies kept from 1 month to 1 year old',
+        'options': ['1', '2', '3', '4', '6'],
+        'default': '2',
+    },
+    'tier_forever_copies': {
+        'type': 'dropdown',
+        'label': 'Auto retention: copies kept forever (over 1 year old)',
+        'options': ['1', '2', '4', '8'],
+        'default': '4',
     },
     'force_save': {
         'type': 'checkbox',
@@ -147,6 +173,20 @@ def _choice(settings, key) -> str:
         return str(settings.get(key, {}).get('default', DEFAULT_SETTINGS[key]['default']))
     except Exception:
         return str(DEFAULT_SETTINGS[key]['default'])
+
+
+def _tiered_policy(settings):
+    """Build the tiered-retention policy from the four settings knobs.
+
+    Each value is handed over raw: retention.normalize_tiered_policy falls back per-knob, so one
+    unreadable dropdown cannot silently re-tune the other three.
+    """
+    return retention.normalize_tiered_policy({
+        'keep_all_days': _choice(settings, 'tier_keep_all_days'),
+        'month_copies': _choice(settings, 'tier_month_copies'),
+        'year_copies': _choice(settings, 'tier_year_copies'),
+        'forever_copies': _choice(settings, 'tier_forever_copies'),
+    })
 
 
 def _snapshot_categories(settings) -> list:
@@ -328,6 +368,8 @@ def _status_summary(cfg) -> str:
     lines.append('Autosave archiving: '
                  + ('ON, every ' + _choice(settings, 'archive_interval_min') + ' min'
                     if _flag(settings, 'archive_autosaves') else 'OFF'))
+    lines.append('Retention: ' + retention.plan_retention(
+        [], _choice(settings, 'keep_versions'), policy=_tiered_policy(settings)).reason)
     lines.append('Force save: '
                  + ('after ' + _choice(settings, 'force_save_after_min') + ' min'
                     if _flag(settings, 'force_save') else 'OFF'))
@@ -426,14 +468,28 @@ def _archive_one(entry, archive_root) -> bool:
 
 
 def _prune_autosaves(archive_root, settings) -> int:
-    """Apply the retention policy across archived autosaves; delete what the plan names. Count pruned."""
+    """Apply the retention policy across archived autosaves; delete what the plan names. Count pruned.
+
+    Every delete is logged with the plan's reason for it BEFORE the delete happens, so a prune that
+    later turns out to be wrong can be read back off the log rather than guessed at. Nothing outside
+    plan.prune is ever touched.
+    """
     import shutil
     try:
         entries = _scan_archived(archive_root)
-        plan = retention.plan_retention(entries, _choice(settings, 'keep_versions'))
+        plan = retention.plan_retention(
+            entries, _choice(settings, 'keep_versions'), policy=_tiered_policy(settings))
+        if not plan.prune:
+            return 0
+
+        reasons = {d.archive_path: d.reason for d in plan.decisions}
+        futil.log(f'{CMD_NAME}: prune policy - {plan.reason}', force_console=True)
         removed = 0
         for archived in plan.prune:
             folder = os.path.dirname(archived.archive_path)
+            why = reasons.get(archived.archive_path, 'no reason recorded')
+            futil.log(f'{CMD_NAME}: pruning {archived.document_name!r} {folder} - {why}',
+                      force_console=True)
             try:
                 shutil.rmtree(folder)
                 removed += 1
