@@ -677,6 +677,12 @@ def command_created(args: adsk.core.CommandCreatedEventArgs):
                 'resolution is written to the log either way.')
         except Exception:
             slog.log_exc('command_created auto_component tooltip')
+        # Captured-target confirmation. The un-highlight clear (v4) EMPTIES the
+        # selection input right after a successful pick, so the box shows
+        # "0 selected" and a canvas click looks like it did nothing -- the user
+        # kept re-clicking. This read-only line is the durable proof of capture.
+        ac.addTextBoxCommandInput('auto_captured', 'Target',
+                                  '(nothing captured yet)', 1, True)
 
         # v2 item 2: Automatic mode carries the GLOBAL coating for the whole
         # recognised model. Faces claimed by an explicit set are excluded from
@@ -1358,8 +1364,29 @@ def _capture_auto_component(inputs):
         after = face_sel.selectionCount if face_sel else 0
     except Exception:
         slog.log_exc('_capture_auto_component set_faces recount')
-    slog.log('auto_component: captured token=%s, viewport highlight cleared '
-             '(set_faces %d -> %d)' % ('yes' if token else 'no', before, after))
+    ent_type = '?'
+    try:
+        ent_type = ent.objectType.split('::')[-1]
+    except Exception:
+        pass
+    slog.log('auto_component: captured %s token=%s, viewport highlight cleared '
+             '(set_faces %d -> %d)' % (ent_type, 'yes' if token else 'no',
+                                       before, after))
+    # Durable UI confirmation (the cleared input reads "0 selected" -- without
+    # this line a successful canvas pick is indistinguishable from a dead click).
+    try:
+        name = ''
+        try:
+            name = ent.name
+        except Exception:
+            pass
+        scope = _auto_component_pick.get('scope', '') or 'component'
+        box = inputs.itemById('auto_captured')
+        if box is not None:
+            box.text = 'CAPTURED: %s (%s, %s)' % (name or '<unnamed>',
+                                                  ent_type, scope)
+    except Exception:
+        slog.log_exc('_capture_auto_component captured-box')
 
 
 def _coating_name(key):
