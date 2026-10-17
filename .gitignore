@@ -178,3 +178,6 @@ tests/live/results/
 # Working plans / open findings / audit notes: owner-visible, never shipped. Squashed before
 # publish; durable outcomes land as code, lints, or tracked ledgers - never as tracked prose plans.
 /plans/
+
+# macOS Finder metadata
+.DS_Store
