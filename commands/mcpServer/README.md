@@ -5,7 +5,8 @@ lets an AI agent (Claude, or any MCP client) interact with your live Fusion sess
 read what's in your projects, open files, screenshot the viewport, and (optionally)
 run Fusion API scripts.
 
-It is **off by default** and runs only on your own machine (loopback).
+It is **off by default** and, out of the box, runs only on your own machine (loopback).
+Two opt-in settings change that posture — see [Headless / network binding](#headless--network-binding).
 
 ## Enabling it
 
@@ -51,6 +52,95 @@ HTTP transport can connect directly — no `mcp-remote`/Node bridge needed.
 
 Approve the server when your client prompts you. (A `.mcp.json` is included in this
 repo.)
+
+## Headless / network binding
+
+By default the server binds `127.0.0.1`, so only clients on the same machine can reach it. Two
+independent settings under **Settings → MCP Server** let one Fusion box serve MCP to a trusted LAN.
+Both are **off by default** and both take effect on reload.
+
+| Setting | Effect |
+|---|---|
+| **Bind to all interfaces (0.0.0.0)** | The server binds every interface instead of loopback, so any host that can route to this machine's port 27182 can connect. |
+| **Require bearer token** | Every request except `GET /health` must carry `Authorization: Bearer <token>`; a missing or wrong token gets `401` and no tool list. |
+
+### It is not actually headless
+
+The server drives a **live Fusion session**. Fusion must be running, signed in, with the add-in
+started and a document open for the tools to act on — an agent's calls execute on that session's
+main thread and its writes land in that session's documents. "Headless" here means *nobody sits at
+that machine*, not that Fusion is absent. If Fusion is closed, restarted, or shows a modal dialog,
+the server goes with it.
+
+### The risk, stated plainly
+
+**There is no authentication unless you turn the bearer token on.** With the bind widened and no
+token, every host on the network can call every enabled tool family — open and modify your designs,
+export geometry, delete CAM data, and (if you also enabled it) run arbitrary Fusion Python via
+`sys_execute_script`. Nothing about a request identifies who sent it. Treat 0.0.0.0 without a token
+as equivalent to leaving the machine unlocked with an operator sitting at it.
+
+The server says so at startup: the Text Commands palette gets `[FE-MCP] WARNING - bound
+0.0.0.0:27182 ...` lines naming the exposure and what to change, every time it starts non-loopback.
+
+Recommended when you enable either setting:
+
+- Turn the **bearer token on** as well — loopback + token is also worth it on a shared or
+  multi-user machine, where any local process can otherwise reach the port.
+- **Scope the port with a firewall rule** to the specific hosts that need it (Windows Defender
+  Firewall inbound rule on TCP 27182, scoped to a remote-address list). A token is not a substitute
+  for this: it is a shared secret with no expiry and no revocation beyond changing it.
+- Use it on a **trusted LAN only**. Traffic is plain HTTP — the token and everything an agent reads
+  or writes cross the network unencrypted. Do not port-forward it to the internet; tunnel it (SSH,
+  WireGuard, Tailscale) if you need it off-LAN.
+- Turn both back off when you no longer need them.
+
+### The token
+
+Tick **Require bearer token** and reload. The server generates one for you
+(`secrets.token_urlsafe(32)`, ~43 characters), stores it, and prints it once in Text Commands:
+
+```
+[FE-MCP] AUTH - generated a new bearer token: <token>
+```
+
+Later starts print only a fingerprint (`abcd... (43 chars)`). The full value is always visible in
+the **Bearer token** field on the **Settings → MCP Server** tab, where you can also paste one of
+your own. It is stored in the same per-user settings file as every other Fusion-Essentials
+setting — `%APPDATA%\Roaming\<Company>_<AddIn>\FusionEssentialsSettings.json` on Windows,
+`~/Library/Application Support/...` on macOS — which is **outside this repository** and never
+committed. Do not paste a real token into a tracked file.
+
+If the setting is on but no token can be generated or saved, the server **refuses to start** rather
+than serving unauthenticated; the reason appears as a `[FE-MCP] DOWN - failed to start` line.
+
+### Client configuration
+
+Point the client at the serving machine's address and send the header. Replace the address and the
+placeholder token:
+
+```json
+{
+  "mcpServers": {
+    "fusion-essentials": {
+      "type": "http",
+      "url": "http://192.168.1.50:27182/mcp",
+      "headers": {
+        "Authorization": "Bearer PASTE_YOUR_TOKEN_HERE"
+      }
+    }
+  }
+}
+```
+
+Check reachability from the client machine with `curl http://192.168.1.50:27182/health` — `/health`
+is liveness only (no tool surface, no document data) and stays unauthenticated on purpose, so
+up/down monitoring and the add-in's own post-start ownership probe keep working.
+
+Browser-based clients are a separate case: requests carrying a **non-loopback `Origin` header are
+rejected** regardless of these settings. That check is the DNS-rebinding defense and it does not
+weaken when the bind widens — CLI and MCP clients send no `Origin` at all, so only a remote *page*
+is refused.
 
 ## How to drive Fusion well (read this first)
 
@@ -183,8 +273,12 @@ self-audit of the guidance strings). Authoring conventions live in
 
 ## Security
 
-- **Loopback only.** The server binds `127.0.0.1`; it is not reachable from other
-  machines. Requests from non-loopback web origins are rejected.
+- **Loopback by default.** The server binds `127.0.0.1`, so it is not reachable from other
+  machines unless you opt in to **Bind to all interfaces (0.0.0.0)** — read
+  [Headless / network binding](#headless--network-binding) before you do, because there is no
+  authentication unless you also turn on **Require bearer token**.
+- **Requests from non-loopback web origins are rejected**, whatever the bind. The `Origin` value is
+  parsed, not substring-matched, so `http://localhost.example.com` does not pass.
 - **Off by default**, and only runs while the add-in is running.
 - **`sys_execute_script` is separately gated.** It lets a connected agent run
   arbitrary Python in your active Fusion session — including modifying or deleting
