@@ -7,6 +7,13 @@ Fusion-side wiring only; the classification of each entry (and what removing it 
 to the pure, tested classify module, and the reload sequence to reload.py. The list is read live
 from app.scripts, so what the dialog shows is always the real state, never a cached file.
 
+TWO BUTTONS, ONE MACHINE
+    The manager button opens the dialog. Beside it sits a second command definition, Reload All
+    Add-ins, which is the dialog's reload action with the dialog taken away: it defines no command
+    inputs, so Fusion auto-executes it (Command.isAutoExecute defaults true when a command declares
+    no inputs) and the reload happens on the single click. Both routes call the same
+    reload.reload_all, so there is one reload sequence to be right, not two.
+
 WHAT THE DIALOG OFFERS, AND THE HONESTY BEHIND EACH CONTROL
     - Reload all running add-ins: stop/purge/run each, Fusion-Essentials deferred to last.
     - Disable at startup (per add-in): sets Script.isRunOnStartup = False. Works for every kind, and
@@ -37,7 +44,7 @@ CMD_Description = (
     'Reload all running add-ins to pick up code changes, and clean up the Scripts and Add-Ins list '
     '- disable add-ins at startup or remove stale user-added entries.'
 )
-IS_PROMOTED = False
+IS_PROMOTED = True
 
 WORKSPACE_ID = 'FusionSolidEnvironment'
 PANEL_ID = config.tools_panel_id
@@ -45,7 +52,21 @@ COMMAND_BESIDE_ID = ''
 
 ICON_FOLDER = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'resources', '')
 
+# The one-click sibling: same reload machinery, no dialog. Its own definition (not a second control
+# on the same one) so it can carry its own icon, tooltip, and place in the toolbar.
+RELOAD_CMD_ID = f'{config.COMPANY_NAME}_{config.ADDIN_NAME}_addinManagerReloadAll'
+RELOAD_CMD_NAME = 'Reload All Add-ins'
+RELOAD_CMD_Description = (
+    'Reload every running add-in in one click - stop, purge its cached Python modules, and run it '
+    'again - so code changes take effect without restarting Fusion. Fusion-Essentials reloads last. '
+    'The result is reported on the status bar; per-add-in detail goes to the Text Commands log.'
+)
+RELOAD_IS_PROMOTED = True
+RELOAD_ICON_FOLDER = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                  'resources', 'reloadAll', '')
+
 local_handlers = []
+reload_handlers = []
 
 #: Display-ordered live Script objects, built when the dialog opens; row index -> Script. Held for
 #: the dialog's lifetime so execute() can act on the same objects the user saw.
@@ -58,12 +79,19 @@ def start():
     # Add-in Manager is workspace-agnostic: place it in Design AND Manufacture.
     genPanels.add_command_control(cmd_def, is_promoted=IS_PROMOTED, cam=True)
 
+    reload_def = ui.commandDefinitions.addButtonDefinition(
+        RELOAD_CMD_ID, RELOAD_CMD_NAME, RELOAD_CMD_Description, RELOAD_ICON_FOLDER)
+    futil.add_handler(reload_def.commandCreated, reload_all_created)
+    genPanels.add_command_control(reload_def, is_promoted=RELOAD_IS_PROMOTED, cam=True,
+                                  beside=CMD_ID)
+
 
 def stop():
-    genPanels.remove_command_control(CMD_ID, cam=True)
-    command_definition = ui.commandDefinitions.itemById(CMD_ID)
-    if command_definition:
-        command_definition.deleteMe()
+    for cmd_id in (RELOAD_CMD_ID, CMD_ID):
+        genPanels.remove_command_control(cmd_id, cam=True)
+        command_definition = ui.commandDefinitions.itemById(cmd_id)
+        if command_definition:
+            command_definition.deleteMe()
 
 
 # ---------------------------------------------------------------------------
@@ -209,10 +237,14 @@ def command_destroy(args: adsk.core.CommandEventArgs):
 # ---------------------------------------------------------------------------
 # Actions
 # ---------------------------------------------------------------------------
-def _do_reload_all(inputs):
-    self_folder = _fusion_essentials_folder()
-    scripts = _all_scripts()
-    result = _reload.reload_all(scripts, self_folder, include_self=True)
+def _reload_all_now() -> str:
+    """Run the reload over every running add-in and return a one-line summary.
+
+    The single place the reload is driven from - the dialog button and the toolbar button both come
+    here, so there is one sequence to get right. Every per-add-in failure is logged individually;
+    the returned line is the headline only.
+    """
+    result = _reload.reload_all(_all_scripts(), _fusion_essentials_folder(), include_self=True)
 
     parts = []
     if result['reloaded']:
@@ -222,13 +254,54 @@ def _do_reload_all(inputs):
     if result['self_deferred']:
         parts.append('Fusion-Essentials reloading last (~1s)')
     summary = 'Reload all: ' + (', '.join(parts) if parts else 'nothing running to reload')
+
     futil.log(f'{CMD_NAME}: {summary}', force_console=True)
+    for message in result['reloaded']:
+        futil.log(f'{CMD_NAME}: {message}')
     for message in result['failed']:
         futil.log(f'{CMD_NAME}: reload failed - {message}')
+    return summary
 
+
+def _do_reload_all(inputs):
+    summary = _reload_all_now()
     box = inputs.itemById(_INPUT_STATUS)
     if box:
         box.text = summary
+
+
+# ---------------------------------------------------------------------------
+# Reload All Add-ins (the one-click toolbar button)
+# ---------------------------------------------------------------------------
+def reload_all_created(args: adsk.core.CommandCreatedEventArgs):
+    """No command inputs are added, so Fusion auto-executes: one click, no dialog."""
+    try:
+        cmd = args.command
+        cmd.isAutoExecute = True
+        futil.add_handler(cmd.execute, reload_all_execute, local_handlers=reload_handlers)
+        futil.add_handler(cmd.destroy, reload_all_destroy, local_handlers=reload_handlers)
+    except Exception:
+        futil.handle_error(f'{RELOAD_CMD_NAME}.commandCreated')
+
+
+def reload_all_execute(args: adsk.core.CommandEventArgs):
+    try:
+        summary = _reload_all_now()
+    except Exception:
+        futil.handle_error(f'{RELOAD_CMD_NAME}.execute')
+        summary = 'Reload all: FAILED - see the Text Commands log'
+    # The status bar is the only feedback a no-dialog command has; doEvents forces it to paint
+    # before the reload's own work blocks the UI thread again.
+    try:
+        ui.statusMessage = f'{RELOAD_CMD_NAME}: {summary}'
+        adsk.doEvents()
+    except Exception:
+        futil.log(f'{RELOAD_CMD_NAME}: could not update the status bar - {summary}')
+
+
+def reload_all_destroy(args: adsk.core.CommandEventArgs):
+    global reload_handlers
+    reload_handlers = []
 
 
 def _report_apply(disabled, removed, refused):
