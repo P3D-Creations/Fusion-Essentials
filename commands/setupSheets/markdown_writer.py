@@ -18,6 +18,7 @@ import re
 from typing import TYPE_CHECKING
 
 from . import formatters as _fmt
+from .tool_renderer import zone_legend_html
 detect_units = _fmt.detect_units
 resolve_units = _fmt.resolve_units
 format_dim = _fmt.format_dim
@@ -271,17 +272,20 @@ def _single_tool_block(
     lines.append(f"> - [ ] Tool checked and loaded")
     lines.append(">")
 
-    # SVG graphic floated right — read the file and embed inline.
+    # Tool graphic, read from its file and embedded inline.  A milling
+    # tool's side profile floats right of the table with a colour key; a
+    # turning tool's three-image package (insert / holder + insert /
+    # holder + insert + block) is too wide for that and goes underneath.
+    is_turning = getattr(t, "is_turning_tool", False)
     uid = t.uid or f"T{t.tool_number}"
     svg_path = svg_map.get(uid)
-    if svg_path:
-        svg_inline = _read_svg_inline(svg_path)
-        if svg_inline:
-            lines.append(
-                f'> <div style="float:right;margin:0 0 4px 12px;">'
-                f'{svg_inline}</div>'
-            )
-            lines.append(">")
+    svg_inline = _read_svg_inline(svg_path) if svg_path else ""
+    if svg_inline and not is_turning:
+        lines.append(
+            f'> <div style="float:right;margin:0 0 4px 12px;text-align:center;">'
+            f'{svg_inline}{zone_legend_html()}</div>'
+        )
+        lines.append(">")
 
     # Build rows — pair up the properties two-at-a-time.
     offsets = _offsets_str(t)
@@ -338,8 +342,11 @@ def _single_tool_block(
         right = props[i + 1] if i + 1 < len(props) else ("", "")
         lines.append(f"> | {left[0]} | {left[1]} | {right[0]} | {right[1]} |")
 
-    # Clear the float after the table.
-    if svg_path:
+    if svg_inline and is_turning:
+        lines.append(">")
+        lines.append(f'> <div style="margin-top:6px;">{svg_inline}</div>')
+    elif svg_inline:
+        # Clear the float after the table.
         lines.append(">")
         lines.append("> <div style=\"clear:both\"></div>")
 
@@ -375,8 +382,11 @@ def _milling_props(t: "ToolInfo", units: str, offsets: str) -> list:
 
 def _turning_props(t: "ToolInfo", units: str, offsets: str) -> list:
     """Property rows for turning / lathe tools."""
+    insert = getattr(t, "insert_type", None) or "—"
+    if getattr(t, "is_solid_tool", False):
+        insert = "Solid tool (no insert)"
     props = [
-        ("**Insert**", getattr(t, "insert_type", None) or "—"),
+        ("**Insert**", insert),
         ("**Hand**", getattr(t, "hand", None) or "—"),
     ]
 

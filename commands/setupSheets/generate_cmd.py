@@ -142,8 +142,11 @@ def _run_pipeline() -> None:
             seen_uids.add(uid)
             unique_tools.append(t)
 
+    from .formatters import detect_units, resolve_units
+    tool_units = resolve_units(settings.get("tool_units", "document"),
+                               detect_units(cam_product))
     tool_svg_paths = tool_renderer.save_all_tool_svgs(
-        unique_tools, svg_dir, doc_name,
+        unique_tools, svg_dir, doc_name, units=tool_units,
     )
 
     # 3. Clipboard -------------------------------------------------------

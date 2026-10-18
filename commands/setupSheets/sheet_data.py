@@ -39,8 +39,17 @@ class ToolInfo:
     shoulder_diameter: float = 0.0  # cm
     shoulder_length: float = 0.0  # cm
     tip_diameter: float = 0.0  # cm — non-zero for dovetail, lollipop, thread mill tip
+    tip_length: float = 0.0  # cm — pilot length of a center drill / counterbore
+    max_diameter: float = 0.0  # cm — DCX, the widest cutting diameter of a face mill
+    thread_profile_angle: float = 0.0  # degrees — included angle of a thread form
+    # Segments run bottom-to-top: index 0 sits nearest the tip.  Shaft
+    # segments stack upward from the top of the shoulder (shoulder_length).
     shaft_sections: list = field(default_factory=list)  # [(h_mm, lower_d_mm, upper_d_mm), ...]
     holder_segments: list = field(default_factory=list)  # [(h_mm, lower_d_mm, upper_d_mm), ...]
+    # Form-mill outline from toolJson ``geometry.profile``: [(z_mm, r_mm), ...]
+    # measured up from the tip, arcs already tessellated.
+    form_profile: list = field(default_factory=list)
+    comment: str = ""  # toolJson post-process comment (tool_comment)
     max_rpm: float = 0.0
     max_feedrate: float = 0.0
     cycle_time_seconds: float = 0.0
@@ -59,6 +68,25 @@ class ToolInfo:
     thread_pitch: float = 0.0    # cm — pitch for threading inserts
     compensation_mode: str = ""   # "Insert center", "Tip", "Tip center", "Tip tangent"
     compensation_offset: int = 0  # turning tool compensation register
+    insert_shape: str = ""        # raw toolJson SC code: "C", "V", "groove round", "thread iso double"
+    insert_thickness: float = 0.0  # cm — S
+    insert_width: float = 0.0     # cm — blade / threading insert width
+    insert_length: float = 0.0    # cm — toolJson geometry OAL (grooving blade length)
+    holder_style: str = ""        # raw toolJson THSC: "J", "L", "groove external", "custom"
+    holder_shank_width: float = 0.0   # cm — W (diameter for a round-shank bar)
+    holder_shank_height: float = 0.0  # cm — H
+    holder_length: float = 0.0        # cm — holder OAL
+    holder_head_length: float = 0.0   # cm — LH
+    holder_cutting_width: float = 0.0  # cm — CW, back of shank (or bar axis) to the tip
+    holder_round_shank: bool = False
+    mount_angle: float = 0.0      # degrees — toolJson setup.angle (90 for a boring bar on Z)
+    # Solid tool ground from one piece (no indexable insert).  Fusion has no
+    # such flag, so it is read from a tag: see tool_json.SOLID_TAG_HELP.
+    is_solid_tool: bool = False
+    # Raster thumbnail (file path or data: URI) for the third slot of the
+    # turning image package: holder + insert + tool block.  Fusion exposes
+    # the 3-D block only as opaque geometry, so this is captured Fusion-side.
+    block_image: str = ""
     # --- Turning feed/speed properties ---
     surface_speed: float = 0.0    # mm/min (or in/min) — CSS surface speed
     feed_per_rev: float = 0.0     # mm/rev (or in/rev) — feed per revolution
