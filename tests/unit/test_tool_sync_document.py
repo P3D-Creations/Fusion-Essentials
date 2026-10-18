@@ -14,6 +14,7 @@ import copy
 import importlib
 import json
 import os
+import re
 import sys
 import types
 
@@ -236,6 +237,23 @@ class TestPlanDedupe:
         assert [m['guid'] for m in rows[1]['members']] == ['b', 'c']
         assert not [r for r in rows[1]['resolutions'] if r['action'] == 'renumber']
 
+    def test_a_fusion_clone_is_collapsed_into_its_original_even_with_more_uses(self):
+        # Live: selecting a preset cloned 'a' to a brace-guid entry and moved the operation there,
+        # leaving the original with 0 uses - 'more operations wins' alone would keep the clone.
+        clone = tool('{c94afbd9-1111-4222-8333-444455556666}')
+        rows = self._rows([(0, tool('a')), (1, clone)], {0: [], 1: ['Bore1 (2)']})
+        (row,) = rows
+        assert row['enabled'] and row['keep']['guid'] == 'a' and not row['keep']['clone']
+        assert row['replace'][0]['clone'] is True and row['replace'][0]['clone_of'] == [0]
+        assert [(r['operation'], r['to_guid']) for r in row['relink']] == [('Bore1 (2)', 'a')]
+        assert any("is Fusion's clone of" in n for n in row['notes'])
+
+    def test_a_brace_guid_is_a_clone_only_of_an_entry_with_the_same_json(self):
+        brace = '{c94afbd9-1111-4222-8333-444455556666}'
+        assert document_tools.is_brace_guid(brace) and not document_tools.is_brace_guid('g-1')
+        assert document_tools.clones_in([0, 1], {0: tool('a'), 1: tool(brace)}) == {1: [0]}
+        assert document_tools.clones_in([0, 1], {0: tool('a', number=7), 1: tool(brace)}) == {}
+
     def test_next_free_number(self):
         assert document_tools.next_free_number([1, 2, 4]) == 3
         assert document_tools.next_free_number([]) == 1
@@ -325,6 +343,12 @@ class TestPresetSave:
         assert rows['f_z']['after_text'] == '0.005 in' and rows['v_f']['unit'] == 'in/min'
         assert rows['v_c']['before_text'].endswith(' fpm')
 
+    def test_ramp_angle_is_degrees_as_the_operation_reads_it(self):
+        # Live: tool_rampAngle reads expression '2.', value 2.0 - degrees, no conversion.
+        p = presets.plan_preset_save(tool(), 'Slotting', {'tool_rampAngle': 2.0}, {})
+        row = _by_key(p)['ramp-angle']
+        assert (row['after'], row['after_text'], row['unit']) == (2.0, '2 deg', 'deg')
+
     def test_a_new_name_adds_a_preset_without_the_base_preset_id(self):
         p = presets.plan_preset_save(tool(), 'Slotting', {'tool_feedCutting': 900.0}, {},
                                      new_name='  Finishing ')
@@ -381,19 +405,36 @@ class TestPresetSave:
 # ---------------------------------------------------------------------------------------------
 # The Fusion side, on doubles built from the shared CAM fakes
 # ---------------------------------------------------------------------------------------------
-def _evaluate(expression):
+_FORMULA = re.compile(r'^(tool_\w+)\s*\*\s*([\d.]+)$')
+
+
+def _evaluate(expression, siblings=None):
     text = str(expression).strip()
     if text.startswith("'"):
         return text.strip("'")
+    formula = _FORMULA.match(text)
+    if formula:
+        return siblings.itemByName(formula.group(1)).value.value * float(formula.group(2))
     return float(text.split()[0])
 
 
 class _Knob(FakeCAMParameter):
-    """A cutting parameter whose value follows its expression; stuck=True drops writes silently
-    (Fusion answering success without a change), raises=True makes a write throw."""
+    """A cutting parameter whose value always follows its expression - a literal ('38000.') or a
+    formula on another parameter ('tool_feedCutting*.3', re-evaluated on every read, as live).
+    stuck=True drops writes silently (Fusion answering success without a change), raises=True
+    makes a write throw."""
     def __init__(self, name, expression, stuck=False, raises=False):
-        super().__init__(name, expression=expression, value=_evaluate(expression))
+        self.siblings = None
+        super().__init__(name, expression=expression)
         self.stuck, self.raises = stuck, raises
+
+    @property
+    def value(self):
+        return types.SimpleNamespace(value=_evaluate(self._expression, self.siblings))
+
+    @value.setter
+    def value(self, _ignored):
+        pass                                  # the value is always the expression's
 
     @FakeCAMParameter.expression.setter
     def expression(self, value):
@@ -401,11 +442,9 @@ class _Knob(FakeCAMParameter):
             raise RuntimeError('parameter is read-only')
         if not self.stuck:
             self._expression = value
-            self.value.value = _evaluate(value)
 
     def reset(self, expression):
         self._expression = expression
-        self.value.value = _evaluate(expression)
 
 
 class _PresetShelf(_NamedCollection):
@@ -424,17 +463,50 @@ class _Cutter(FakeTool):
         return json.dumps(self.data)
 
 
+class _TransientTool:
+    """What live op.tool answers: a TRANSIENT copy - toJson() reads, presets raise (measured)."""
+    def __init__(self, held):
+        self._held = held
+
+    def toJson(self):
+        return self._held.toJson()
+
+    @property
+    def presets(self):
+        raise RuntimeError('3 : Invalid transient tool.')
+
+
 class _Job(FakeOperation):
-    """An operation whose cutting parameters reset to `resets` whenever its tool changes."""
+    """An operation whose literal cutting parameters reset to `resets` whenever its tool changes
+    (live: Fusion selects a preset of the new tool and writes its literals; formulas keep their
+    text and re-evaluate). `tool` reads back a transient tool; `_tool` is the library object."""
     def __init__(self, name, op_id, knobs, shelf, tool_=None, preset='Slotting', resets=None):
-        self._tool, self._shelf, self._resets = None, shelf, resets or {}
+        self._tool, self._shelf, self._resets, self._preset = None, shelf, resets or {}, None
         super().__init__(name, parameters=FakeCAMParameters(knobs), tool=tool_)
+        for knob in knobs:
+            knob.siblings = self.parameters
         self.operationId = op_id
-        self.toolPreset = types.SimpleNamespace(name=preset) if preset else None
+        self._preset = types.SimpleNamespace(name=preset) if preset else None
 
     @property
     def tool(self):
-        return self._tool
+        return _TransientTool(self._tool) if self._tool is not None else None
+
+    @property
+    def toolPreset(self):
+        return self._preset
+
+    @toolPreset.setter
+    def toolPreset(self, value):
+        """Live: assigning the preset already shown is a no-op; any other preset makes Fusion
+        CLONE the tool (brace guid) and move the operation onto the clone."""
+        if value is not None and self._tool is not None and (
+                self._preset is None or value.name != self._preset.name):
+            clone = _Cutter(dict(copy.deepcopy(self._tool.data),
+                                 guid='{c94afbd9-0000-4000-8000-%012d}' % len(self._shelf.tools)))
+            self._shelf.tools.append(clone)
+            self._tool = clone
+        self._preset = value
 
     @tool.setter
     def tool(self, value):
@@ -445,6 +517,9 @@ class _Job(FakeOperation):
             self._shelf.tools.append(value)
         self._tool = value
         if changed:
+            # Fusion auto-selects a preset of the new tool (its first here) and writes its literals.
+            first = toolrecord.presets(value.data)[:1]
+            self._preset = types.SimpleNamespace(name=first[0]['name']) if first else None
             for name, expression in self._resets.items():
                 self.parameters.itemByName(name).reset(expression)
 
@@ -458,16 +533,49 @@ class _CopyingJob(_Job):
         _Job.tool.fset(self, value)
 
 
+class _OpVector:
+    """What live operationsByTool answers: an OperationVector - len() / [i] / iteration, and NO
+    .count or .item() (measured on the Vacuum Chuck document)."""
+    def __init__(self, ops):
+        self._ops = list(ops)
+
+    def __len__(self):
+        return len(self._ops)
+
+    def __getitem__(self, i):
+        return self._ops[i]
+
+
+class _OpCollection:
+    """The collection shape (.count / .item(i)) - accepted too."""
+    def __init__(self, ops):
+        self._ops = list(ops)
+
+    @property
+    def count(self):
+        return len(self._ops)
+
+    def item(self, i):
+        return self._ops[i]
+
+
 class _ToolShelf:
-    """The document tool library: count/item/remove/operationsByTool/updateTool."""
-    def __init__(self, tools):
+    """The document tool library: count/item/remove/operationsByTool/update/updateTool.
+
+    update(tool, keep_feeds=False) with update_resets=True stands for Fusion overriding the
+    operations' feeds and speeds anyway - what relink_preserving's restore must undo."""
+    def __init__(self, tools, shape=_OpVector):
         self.tools = [_Cutter(t) for t in tools]
         self.ops = []
         self.removed = []
         self.remove_noop = False
         self.remove_also = None
         self.unreadable = set()
+        self.shape = shape
+        self.update_calls = []
         self.update_raises = False
+        self.update_resets = False
+        self.update_tool_raises = False
 
     @property
     def count(self):
@@ -491,26 +599,48 @@ class _ToolShelf:
             raise RuntimeError('the tool is not in the document')
         if tool_.data['guid'] in self.unreadable:
             raise RuntimeError('operationsByTool failed')
-        return [op for op in self.ops if op.tool is tool_]
+        return self.shape([op for op in self.ops if op._tool is tool_])
 
-    def updateTool(self, tool_):
-        if self.update_raises:
-            raise RuntimeError('updateTool needs a library URL')
+    def _replace(self, tool_):
         for held in self.tools:
             if held.data['guid'] == tool_.data['guid']:
                 held.data = tool_.data
-                return True
-        return False
+                return held
+        return None
+
+    def update(self, tool_, update_feed_and_speed):
+        self.update_calls.append(update_feed_and_speed)
+        if self.update_raises:
+            raise RuntimeError('update failed')
+        held = self._replace(tool_)
+        if held is not None and self.update_resets:
+            for op in self.ops:
+                if op._tool is held:
+                    for name, expression in _RESETS.items():
+                        op.parameters.itemByName(name).reset(expression)
+        return held is not None
+
+    def updateTool(self, tool_):
+        if self.update_tool_raises:
+            raise RuntimeError('updateTool needs a library URL')
+        return self._replace(tool_) is not None
 
 
 def _cutting_knobs(spindle='12000', feed='1500', coolant="'flood'", **flags):
     return [_Knob('tool_spindleSpeed', spindle, **flags.get('tool_spindleSpeed', {})),
             _Knob('tool_feedCutting', feed, **flags.get('tool_feedCutting', {})),
+            _Knob('tool_feedPlunge', 'tool_feedCutting*.3', **flags.get('tool_feedPlunge', {})),
+            _Knob('tool_stepdown', '0.2', **flags.get('tool_stepdown', {})),
             _Knob('tool_coolant', coolant, **flags.get('tool_coolant', {})),
             _Knob('tool_diameter', '0.6')]
 
 
-_RESETS = {'tool_spindleSpeed': '8000', 'tool_feedCutting': '900', 'tool_coolant': "'mist'"}
+#: The literals of the new tool's preset Fusion writes on a tool change; the plunge formula keeps
+#: its text and re-evaluates against the new cutting feed.
+_RESETS = {'tool_spindleSpeed': '8000', 'tool_feedCutting': '900', 'tool_stepdown': '0.1',
+           'tool_coolant': "'mist'"}
+_ALL_RESTORED = {'tool_spindleSpeed', 'tool_feedCutting', 'tool_feedPlunge', 'tool_stepdown',
+                 'tool_coolant'}
 
 
 def _world(tools, users):
@@ -526,6 +656,11 @@ def _world(tools, users):
 def from_json(monkeypatch):
     monkeypatch.setattr(library.adsk.cam, 'Tool',
                         types.SimpleNamespace(createFromJson=lambda text: _Cutter(json.loads(text))))
+
+
+def _auto_first(*names):
+    """Presets in the order Fusion would auto-select them (the fake picks the first)."""
+    return {'start-values': {'presets': [dict(PRESET, name=n, guid=f'p-{n}') for n in names]}}
 
 
 class TestUsageAndRemoval:
@@ -576,16 +711,20 @@ class TestRelinkPreserving:
     def test_values_fusion_resets_on_a_tool_change_are_written_back(self):
         cam, shelf = _world([tool('a'), tool('b')], [('Face', 0)])
         op = shelf.ops[0]
-        assert library.capture_cutting(op) == {'tool_spindleSpeed': '12000',
-                                               'tool_feedCutting': '1500',
-                                               'tool_coolant': "'flood'"}
+        before = library.capture_cutting(op)
+        assert before == {'tool_spindleSpeed': '12000', 'tool_feedCutting': '1500',
+                          'tool_feedPlunge': 'tool_feedCutting*.3', 'tool_stepdown': '0.2',
+                          'tool_coolant': "'flood'"}
         ok, why, restored = library.relink_preserving(op, 1, 'Slotting', cam=cam)
         assert ok and why == ''
-        assert op.tool is shelf.tools[1] and op.toolPreset.name == 'Slotting'
+        assert op._tool is shelf.tools[1] and op.toolPreset.name == 'Slotting'
+        assert library.capture_cutting(op) == before          # literals written back exactly
         assert library.operation_cutting_values(op)[0] == {
-            'tool_spindleSpeed': 12000.0, 'tool_feedCutting': 1500.0, 'tool_coolant': 'flood'}
+            'tool_spindleSpeed': 12000.0, 'tool_feedCutting': 1500.0, 'tool_feedPlunge': 450.0,
+            'tool_stepdown': 0.2, 'tool_coolant': 'flood'}
         assert {r['param']: (r['reset_to'], r['after']) for r in restored} == {
             'tool_spindleSpeed': (8000.0, 12000.0), 'tool_feedCutting': (900.0, 1500.0),
+            'tool_feedPlunge': (270.0, 450.0), 'tool_stepdown': (0.1, 0.2),
             'tool_coolant': ('mist', 'flood')}
 
     def test_a_parameter_that_will_not_take_its_value_back_fails_by_name(self):
@@ -608,11 +747,11 @@ class TestRelinkPreserving:
             documentToolLibrary=shelf))
         assert not ok and "tool_coolant was 'flood', now 'mist'" in why and 'read-only' in why
 
-    def test_a_missing_preset_is_a_note_not_a_failure(self):
+    def test_a_tool_without_the_preset_keeps_the_values_and_says_which_preset_shows(self):
         cam, shelf = _world([tool('a'), tool('b', **{'start-values': {'presets': []}})],
                             [('Face', 0)])
         ok, why, _ = library.relink_preserving(shelf.ops[0], 1, 'Slotting', cam=cam)
-        assert ok and "no preset 'Slotting'" in why
+        assert ok and "values preserved; preset shown as '(none)' instead of 'Slotting'" in why
 
     def test_fusion_adding_a_copy_instead_of_linking_is_a_failure(self):
         shelf = _ToolShelf([tool('a'), tool('b')])
@@ -622,11 +761,72 @@ class TestRelinkPreserving:
             documentToolLibrary=shelf))
         assert not ok and 'added a document tool instead of linking' in why
 
+    def test_the_fake_clones_like_fusion_when_another_preset_is_assigned(self):
+        # The premise every no-clone test below stands on (measured live on 'Bore1 (2)').
+        cam, shelf = _world([tool('a', **_auto_first('Aluminum Full Cut', 'Slotting'))],
+                            [('Face', 0)])
+        op = shelf.ops[0]
+        op.toolPreset = types.SimpleNamespace(name='Slotting')       # the one shown: no-op
+        assert len(shelf.tools) == 1
+        op.toolPreset = types.SimpleNamespace(name='Aluminum Full Cut')
+        assert len(shelf.tools) == 2 and document_tools.is_brace_guid(op._tool.data['guid'])
+        with pytest.raises(RuntimeError, match='transient'):
+            op.tool.presets
+
+    def test_no_preset_is_assigned_so_fusion_never_clones(self):
+        cam, shelf = _world([tool('a'), tool('b', **_auto_first('Aluminum Full Cut', 'Slotting'))],
+                            [('Face', 0)])
+        op = shelf.ops[0]
+        ok, why, _ = library.relink_preserving(op, 1, 'Slotting', cam=cam)
+        assert ok
+        assert why == ("values preserved; preset shown as 'Aluminum Full Cut' instead of "
+                       "'Slotting' - selecting it would make Fusion clone the tool")
+        assert len(shelf.tools) == 2 and op._tool is shelf.tools[1]      # no clone
+        assert op.toolPreset.name == 'Aluminum Full Cut'
+        assert library.operation_cutting_values(op)[0] == {
+            'tool_spindleSpeed': 12000.0, 'tool_feedCutting': 1500.0, 'tool_feedPlunge': 450.0,
+            'tool_stepdown': 0.2, 'tool_coolant': 'flood'}
+
+    def test_the_json_path_files_one_tool_and_no_clone(self, from_json):
+        cam, shelf = _world([tool('a')], [('Face', 0)])
+        op = shelf.ops[0]
+        ok, why, _ = library.relink_preserving(op, tool('a', number=8), 'Slotting', cam=cam)
+        assert ok and why == ''
+        assert len(shelf.tools) == 2 and op._tool is shelf.tools[1]
+        assert not any(document_tools.is_brace_guid(t.data['guid']) for t in shelf.tools)
+        assert library.operation_cutting_values(op)[0]['tool_feedCutting'] == 1500.0
+
+    def test_a_json_relink_that_files_a_clone_too_is_a_failure(self, from_json):
+        shelf = _ToolShelf([tool('a')])
+
+        class _CloningJob(_Job):
+            @_Job.tool.setter
+            def tool(self, value):
+                _Job.tool.fset(self, value)
+                if len(self._shelf.tools) > 1:          # the relink, not the construction
+                    self._shelf.tools.append(_Cutter(dict(
+                        value.data, guid='{c94afbd9-0000-4000-8000-000000000009}')))
+        op = _CloningJob('Face', 7, _cutting_knobs(), shelf, tool_=shelf.tools[0])
+        shelf.ops.append(op)
+        ok, why, _ = library.relink_preserving(op, tool('a', number=8), '', cam=types.SimpleNamespace(
+            documentToolLibrary=shelf))
+        assert not ok and 'filed 2 document tools for one relink (a clone)' in why
+
+    def test_relink_operation_keeps_values_and_never_clones(self, from_json, monkeypatch):
+        cam, shelf = _world([tool('a')], [('Face', 0)])
+        monkeypatch.setattr(library, 'get_cam', lambda: cam)
+        op = shelf.ops[0]
+        ok, why = library.relink_operation(op, tool('a', number=8, **_auto_first('Alu', 'Slotting')),
+                                           'Slotting')
+        assert ok and "preset shown as 'Alu' instead of 'Slotting'" in why
+        assert len(shelf.tools) == 2
+        assert library.operation_cutting_values(op)[0]['tool_spindleSpeed'] == 12000.0
+
     def test_a_bad_index_is_refused_before_anything_changes(self):
         cam, shelf = _world([tool('a')], [('Face', 0)])
         ok, why, restored = library.relink_preserving(shelf.ops[0], 3, 'Slotting', cam=cam)
         assert not ok and 'index 3 does not exist' in why and restored == []
-        assert shelf.ops[0].tool is shelf.tools[0]
+        assert shelf.ops[0]._tool is shelf.tools[0]
 
 
 class TestApplyDedupe:
@@ -642,8 +842,24 @@ class TestApplyDedupe:
         assert [(o['operation'], o['ok']) for o in merge['operations']] == [('Face', True)]
         assert [t.data['guid'] for t in shelf.tools] == ['b']
         face = shelf.ops[0]
-        assert face.tool is shelf.tools[0]
+        assert face._tool is shelf.tools[0]
         assert library.operation_cutting_values(face)[0]['tool_feedCutting'] == 1500.0
+
+    def test_a_fusion_clone_is_collapsed_back_into_the_original(self):
+        cam, shelf = _world([tool('a', **_auto_first('Aluminum Full Cut', 'Slotting'))],
+                            [('Bore1 (2)', 0)])
+        op = shelf.ops[0]
+        op._preset = types.SimpleNamespace(name='Aluminum Full Cut')
+        op.toolPreset = types.SimpleNamespace(name='Slotting')        # Fusion clones here
+        assert len(shelf.tools) == 2 and op._tool is shelf.tools[1]
+        rows = document_tools.plan_dedupe(document_tools.find_duplicates(
+            library.read_document_tools(cam)), library.document_tool_usage(cam), [])
+        report = library.apply_dedupe(cam, rows, {})
+        assert report['ok'], report
+        assert [t.data['guid'] for t in shelf.tools] == ['a'] and op._tool is shelf.tools[0]
+        assert library.operation_cutting_values(op)[0]['tool_feedCutting'] == 1500.0
+        assert "preset shown as 'Aluminum Full Cut' instead of 'Slotting'" in \
+            report['merges'][0]['operations'][0]['why']
 
     def test_a_failed_relink_keeps_the_copy_and_reports_it(self):
         shelf = _ToolShelf([tool('a'), tool('b')])
@@ -670,29 +886,253 @@ class TestApplyDedupe:
         assert len(shelf.tools) == 2
 
 
-class TestRenumber:
-    def test_update_tool_path_renumbers_in_place(self, from_json):
+class TestResultShapes:
+    """operationsByTool answers a SWIG vector live (no .count / .item); collections stay accepted."""
+    @pytest.mark.parametrize('shape', [_OpVector, _OpCollection])
+    def test_usage_reads_both_shapes(self, shape):
+        cam, shelf = _world([tool('a'), tool('b')], [('Face', 0), ('Pocket', 0)])
+        shelf.shape = shape
+        assert library.document_tool_usage(cam) == {0: ['Face', 'Pocket'], 1: []}
+
+    @pytest.mark.parametrize('shape', [_OpVector, _OpCollection])
+    def test_removal_refuses_a_used_tool_in_both_shapes(self, shape):
+        cam, shelf = _world([tool('a'), tool('b')], [('Face', 0)])
+        shelf.shape = shape
+        removed, failed = library.remove_document_tools(cam, [0, 1])
+        assert [r['guid'] for r in removed] == ['b']
+        assert failed[0]['why'] == 'used by 1 operation(s): Face'
+
+    def test_as_list(self):
+        ops = ['x', 'y']
+        assert library.as_list(_OpVector(ops)) == ops
+        assert library.as_list(_OpCollection(ops)) == ops
+        assert library.as_list(iter(ops)) == ops
+        assert library.as_list(None) == []
+
+
+class TestWriteDocumentTool:
+    def test_update_keeping_feeds_is_the_first_path(self, from_json):
         cam, shelf = _world([tool('a', number=5)], [('Face', 0)])
         ok, why, detail = library.renumber_document_tool(cam, 0, 12)
         assert ok, why
-        assert detail['path'] == 'updateTool'
+        assert detail['path'] == 'update' and shelf.update_calls == [False]
         assert shelf.tools[0].data['post-process']['number'] == 12
         assert shelf.tools[0].data['post-process']['length-offset'] == 12
+        assert shelf.ops[0]._tool is shelf.tools[0]
 
-    def test_relink_path_when_update_tool_is_refused(self, from_json):
-        cam, shelf = _world([tool('a', number=5)], [('Face', 0), ('Pocket', 0)])
+    def test_feeds_an_update_overrides_anyway_are_restored(self, from_json):
+        cam, shelf = _world([tool('a', number=5)], [('Face', 0)])
+        shelf.update_resets = True
+        ok, why, detail = library.renumber_document_tool(cam, 0, 12)
+        assert ok, why
+        assert detail['path'] == 'update'
+        assert {r['param'] for r in detail['operations'][0]['restored']} == _ALL_RESTORED
+        assert library.operation_cutting_values(shelf.ops[0])[0]['tool_feedCutting'] == 1500.0
+
+    def test_feeds_that_cannot_be_restored_fail_the_update_path_by_name(self, from_json):
+        shelf = _ToolShelf([tool('a')])
+        op = _Job('Face', 1, _cutting_knobs(**{'tool_feedCutting': {'stuck': True}}), shelf,
+                  tool_=shelf.tools[0])
+        shelf.ops.append(op)
+        shelf.update_resets = True
+        shelf.update_tool_raises = True
+        ok, why, detail = library.renumber_document_tool(
+            types.SimpleNamespace(documentToolLibrary=shelf), 0, 12)
+        assert not ok
+        assert 'tool_feedCutting was 1500.0, now 900.0' in detail['operations'][0]['why']
+        assert 'not every operation followed' in detail['attempts'][0]
+
+    def test_update_tool_is_the_second_path(self, from_json):
+        cam, shelf = _world([tool('a', number=5)], [('Face', 0)])
         shelf.update_raises = True
         ok, why, detail = library.renumber_document_tool(cam, 0, 12)
         assert ok, why
-        assert detail['path'] == 'relink' and 'updateTool raised' in detail['attempts'][0]
+        assert detail['path'] == 'updateTool' and 'update raised' in detail['attempts'][0]
+
+    def test_relink_path_when_both_updates_are_refused(self, from_json):
+        cam, shelf = _world([tool('a', number=5)], [('Face', 0), ('Pocket', 0)])
+        shelf.update_raises = shelf.update_tool_raises = True
+        ok, why, detail = library.renumber_document_tool(cam, 0, 12)
+        assert ok, why
+        assert detail['path'] == 'relink' and 'updateTool raised' in detail['attempts'][1]
         assert detail['removed_old'] is True and len(shelf.tools) == 1   # one copy, not one per op
-        assert all(op.tool is shelf.tools[0] for op in shelf.ops)
+        assert all(op._tool is shelf.tools[0] for op in shelf.ops)
         assert shelf.tools[0].data['post-process']['number'] == 12
         assert library.operation_cutting_values(shelf.ops[0])[0]['tool_spindleSpeed'] == 12000.0
 
     def test_an_unused_tool_with_no_update_path_fails_honestly(self, from_json):
         cam, shelf = _world([tool('a', number=5)], [])
-        shelf.update_raises = True
+        shelf.update_raises = shelf.update_tool_raises = True
         ok, why, _detail = library.renumber_document_tool(cam, 0, 12)
-        assert not ok and 'updateTool raised' in why
+        assert not ok and 'update raised' in why and 'updateTool raised' in why
         assert shelf.tools[0].data['post-process']['number'] == 5
+
+    def test_a_saved_preset_is_written_into_the_operations_document_tool(self, from_json):
+        cam, shelf = _world([tool('x'), tool('a')], [('Face', 1)])
+        op = shelf.ops[0]
+        values, expressions = library.operation_cutting_values(op)
+        plan_ = presets.plan_preset_save(json.loads(op.tool.toJson()), op.toolPreset.name,
+                                         values, expressions)
+        new_json = presets.apply_preset_save(json.loads(op.tool.toJson()), plan_)
+        ok, why, detail = library.write_operation_tool(cam, op, new_json)
+        assert ok, why
+        assert detail['path'] == 'update' and shelf.update_calls == [False]
+        (written,) = toolrecord.presets(shelf.tools[1].data)
+        assert written['n'] == 12000.0 and written['v_f'] == 1500.0 and written['guid'] == 'p-1'
+        assert shelf.tools[0].data == tool('x')
+
+    def test_saving_a_new_preset_does_not_select_it_and_says_so(self, from_json):
+        cam, shelf = _world([tool('a')], [('Face', 0)])
+        op = shelf.ops[0]
+        values, expressions = library.operation_cutting_values(op)
+        doc_json = json.loads(op.tool.toJson())
+        plan_ = presets.plan_preset_save(doc_json, 'Slotting', values, expressions,
+                                         new_name='Bore finish')
+        ok, why, detail = library.write_operation_tool(
+            cam, op, presets.apply_preset_save(doc_json, plan_), preset_name=plan_['name'])
+        assert ok and detail['path'] == 'update'
+        assert why == ("values preserved; the operation shows preset 'Slotting', not the saved "
+                       "'Bore finish' - selecting it would make Fusion clone the tool")
+        assert len(shelf.tools) == 1 and op.toolPreset.name == 'Slotting'
+        assert [p['name'] for p in toolrecord.presets(shelf.tools[0].data)] == ['Slotting',
+                                                                                'Bore finish']
+
+    def test_update_document_tool_writes_in_place_without_a_clone(self, from_json, monkeypatch):
+        cam, shelf = _world([tool('a')], [('Face', 0)])
+        monkeypatch.setattr(library, 'get_cam', lambda: cam)
+        op = shelf.ops[0]
+        edited = tool('a', **{'start-values': {'presets': [dict(PRESET, v_f=1500.0)]}})
+        assert library.update_document_tool(op, edited) == (True, '')
+        assert shelf.update_calls == [False] and len(shelf.tools) == 1
+        assert toolrecord.presets(shelf.tools[0].data)[0]['v_f'] == 1500.0
+
+    def test_an_operation_without_a_tool_is_refused(self):
+        cam, shelf = _world([tool('a')], [])
+        bare = _Job('Probe', 9, _cutting_knobs(), shelf)
+        ok, why, _ = library.write_operation_tool(cam, bare, tool('a'))
+        assert not ok and "'Probe' has no tool" in why
+
+
+# ---------------------------------------------------------------------------------------------
+# Saving a library: hub libraries are replaced (delete + import), cloud / local updated
+# ---------------------------------------------------------------------------------------------
+class _Address:
+    def __init__(self, text):
+        self.text = text
+
+    def toString(self):
+        return self.text
+
+
+class _StoredLibrary:
+    def __init__(self, data):
+        self.data = data
+
+    def toJson(self):
+        return json.dumps(self.data)
+
+
+class _Libraries:
+    """ToolLibraries as measured live: updateToolLibrary answers True on a hub url and changes
+    nothing; deleteAsset + importToolLibrary(lib, parent folder, name) re-create a hub library at
+    the same url. Every delete / import is recorded in calls."""
+    def __init__(self, store):
+        self.store = {url: copy.deepcopy(data) for url, data in store.items()}
+        self.calls = []
+        self.import_failures = 0          # how many imports raise before one succeeds
+        self.import_corrupts = False      # the first import lands different content
+        self.delete_refuses = False
+
+    def toolLibraryAtURL(self, address):
+        data = self.store.get(address.toString())
+        return _StoredLibrary(copy.deepcopy(data)) if data is not None else None
+
+    def updateToolLibrary(self, address, lib):
+        url = address.toString()
+        self.calls.append(('update', url))
+        if not url.startswith('hub://'):
+            self.store[url] = json.loads(lib.text)
+        return True
+
+    def deleteAsset(self, address):
+        url = address.toString()
+        self.calls.append(('delete', url))
+        if self.delete_refuses:
+            return False
+        return self.store.pop(url, None) is not None
+
+    def importToolLibrary(self, lib, folder, name):
+        self.calls.append(('import', folder.toString(), name))
+        if self.import_failures:
+            self.import_failures -= 1
+            raise RuntimeError('import failed')
+        url = f'{folder.toString()}/{name}.hub'
+        data = json.loads(lib.text)
+        if self.import_corrupts:
+            self.import_corrupts = False
+            data = {'data': data['data'][:1]}
+        self.store[url] = data
+        return _Address(url)
+
+
+HUB = 'hub://P3D Creations/zDev/FE Test Datron.hub'
+OLD = {'data': [tool('a'), tool('b')]}
+NEW = {'data': [tool('a'), tool('b', **{'start-values': {'presets': [dict(PRESET, v_f=3333.0)]}})]}
+
+
+@pytest.fixture
+def libraries(monkeypatch):
+    fake = _Libraries({HUB: OLD, 'cloud://Scratch.tools': OLD})
+    monkeypatch.setattr(library, 'tool_libraries', lambda: fake)
+    monkeypatch.setattr(library.adsk.core, 'URL', types.SimpleNamespace(create=_Address))
+    monkeypatch.setattr(library.adsk.cam, 'ToolLibrary', types.SimpleNamespace(
+        createFromJson=lambda text: types.SimpleNamespace(text=text)))
+    return fake
+
+
+class TestSaveLibrary:
+    def test_hub_location_is_the_parent_folder_and_the_name_without_hub(self):
+        assert library.hub_location(HUB) == ('hub://P3D Creations/zDev', 'FE Test Datron')
+        assert library.write_note(HUB) == library.HUB_REPLACE_NOTE
+        assert library.write_note('cloud://Scratch.tools') == ''
+
+    def test_cloud_and_local_libraries_are_updated_in_place(self, libraries):
+        assert library.save_library('cloud://Scratch.tools', NEW, [1]) == (True, '')
+        assert libraries.calls == [('update', 'cloud://Scratch.tools')]
+        assert libraries.store['cloud://Scratch.tools'] == NEW
+
+    def test_a_hub_library_is_deleted_and_re_imported_at_the_same_url(self, libraries):
+        assert library.save_library(HUB, NEW, [1]) == (True, '')
+        assert libraries.calls == [('delete', HUB),
+                                   ('import', 'hub://P3D Creations/zDev', 'FE Test Datron')]
+        assert libraries.store[HUB] == NEW
+
+    def test_a_failed_import_restores_the_snapshot_and_says_so(self, libraries):
+        libraries.import_failures = 1
+        ok, why = library.save_library(HUB, NEW, [1])
+        assert not ok and 'import failed' in why and 'was restored' in why
+        assert [c[0] for c in libraries.calls] == ['delete', 'import', 'import']
+        assert libraries.store[HUB] == OLD
+
+    def test_a_write_that_lands_wrong_is_replaced_by_the_snapshot(self, libraries):
+        libraries.import_corrupts = True
+        ok, why = library.save_library(HUB, NEW, [1])
+        assert not ok and 'holds 1 tools, expected 2' in why and 'was restored' in why
+        assert [c[0] for c in libraries.calls] == ['delete', 'import', 'delete', 'import']
+        assert libraries.store[HUB] == OLD
+
+    def test_a_library_deleted_and_not_restored_is_said_in_so_many_words(self, libraries):
+        libraries.import_failures = 2
+        ok, why = library.save_library(HUB, NEW, [1])
+        assert not ok and 'WAS DELETED AND IS NOT RESTORED' in why and HUB in why
+        assert HUB not in libraries.store
+
+    def test_a_refused_delete_changes_nothing(self, libraries):
+        libraries.delete_refuses = True
+        ok, why = library.save_library(HUB, NEW, [1])
+        assert not ok and 'nothing was changed' in why and 'deleteAsset returned False' in why
+        assert libraries.calls == [('delete', HUB)] and libraries.store[HUB] == OLD
+
+    def test_an_unreadable_hub_library_is_never_deleted(self, libraries):
+        ok, why = library.save_library('hub://P3D Creations/zDev/Missing.hub', NEW, [1])
+        assert not ok and 'could not be read before replacing' in why and libraries.calls == []

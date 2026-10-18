@@ -10,8 +10,9 @@ diff the compare window shows. apply_preset_save writes the plan's preset into t
 sync.merge_presets - the same by-name merge every other path uses, so an update keeps the preset's
 guid and the operations that point at it stay linked.
 
-The document write goes through library.update_document_tool; pushing the changed tool on to the
-libraries is plan.plan_push. Neither is repeated here.
+The document write is library.write_operation_tool (DocumentToolLibrary.update with feeds and
+speeds kept, verified, with fallbacks); pushing the changed tool on to the libraries is
+plan.plan_push. Neither is repeated here.
 
 MODE
     new_name empty            update the operation's preset (refused when it has none: a new
@@ -83,6 +84,8 @@ def _unit_of(key, u):
         return u['feed']
     if key in ('f_z', 'f_n', 'stepdown', 'stepover'):
         return u['length']
+    if key == 'ramp-angle':
+        return 'deg'          # live: tool_rampAngle reads expression '2.', value 2.0 - degrees
     return ''
 
 
