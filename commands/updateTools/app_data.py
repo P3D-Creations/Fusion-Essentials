@@ -6,7 +6,10 @@
 entry.py reads Fusion (operations, libraries, settings) and writes it; this module only shapes:
     document_facts      operations / setups / machines for the scope and filter controls
     choose_operations   the operations a plan covers (scope + setup/machine filters)
-    library_tree        the hub / cloud / local folder tree with machine badges and rpm caps
+    library_tree        the hub / cloud / local folder tree with machine badges and rpm caps, and
+                        the libraries Settings excludes from matching or names as masters
+    match_prefs, pull_options, split_excluded, master_urls
+                        the Tool Sync settings that steer matching, read for one plan
     machine_suggestions, scope_suggestion, suggestion_notes
                         the machine folder(s) a setup's machine suggests, for pre-selecting
     dialog_route        what an operation-dialog button or a right-click entry opens directly
@@ -344,6 +347,102 @@ def choose_operations(op_rows, scope, operation_ids=(), setup_ids=(), machine_ke
 
 
 # ---------------------------------------------------------------------------------------------
+# Matching settings: auto-select, exclusions, master libraries
+# ---------------------------------------------------------------------------------------------
+AUTO_SELECT_KEY = 'auto_select'
+THRESHOLD_KEY = 'auto_select_threshold'
+EXCLUDED_KEY = 'excluded_libraries'
+MASTER_KEY = 'master_libraries'
+#: A matching tier as the page and Settings name it.
+TIER_LABELS = {'certain': 'Best', 'likely': 'Likely', 'possible': 'Possible', 'low': 'Low'}
+TIER_TIPS = {
+    'certain': 'Product ID and geometry agree.',
+    'likely': 'Product ID, or geometry and description, agree.',
+    'possible': 'Only one kind of evidence agrees. Select it to use it.',
+    'low': 'The vendors differ. Select it only when it is the same tool.',
+}
+_SCOPE_WORDS = ('hub', 'cloud', 'local', 'hub libraries')
+
+
+def _setting(settings, key, default=None):
+    row = (settings or {}).get(key)
+    return row.get('default', default) if isinstance(row, dict) else default
+
+
+def match_prefs(settings):
+    """{'auto_select': bool, 'threshold': 'certain'|'likely'} for matching.choose."""
+    by_label = {label: tier for tier, label in TIER_LABELS.items()}
+    threshold = by_label.get(_setting(settings, THRESHOLD_KEY), 'certain')
+    return {'auto_select': _setting(settings, AUTO_SELECT_KEY, True) is not False,
+            'threshold': threshold if threshold in ('certain', 'likely') else 'certain'}
+
+
+def _path_parts(text):
+    parts = [p.strip().casefold() for p in str(text or '').split('/') if p.strip()]
+    parts = [p[:-4] if p.endswith('.hub') else p for p in parts]
+    return parts[1:] if parts and parts[0] in _SCOPE_WORDS else parts
+
+
+def path_terms(text):
+    """The comma-separated library or folder paths of a Settings row, each as its parts."""
+    return [t for t in (_path_parts(part) for part in str(text or '').split(',')) if t]
+
+
+def path_listed(display, terms):
+    """True when a library's display path contains one of the terms as whole parts
+    ('Shop Hub/Archive' lists every library in that folder; 'Archive' every folder of that name)."""
+    parts = _path_parts(display)
+    return any(parts[i:i + len(t)] == t for t in terms for i in range(len(parts) - len(t) + 1))
+
+
+def split_excluded(urls, labels, settings):
+    """(urls matching may use, urls Settings > Tool Sync excludes), in the given order."""
+    terms = path_terms(_setting(settings, EXCLUDED_KEY, ''))
+    kept, excluded = [], []
+    for url in urls:
+        (excluded if terms and path_listed(library_label(labels, url), terms) else kept).append(url)
+    return kept, excluded
+
+
+def excluded_note(excluded, labels):
+    """The plan note for the selected libraries Preview skipped ([] when none)."""
+    if not excluded:
+        return []
+    names = ', '.join(library_label(labels, u) for u in excluded)
+    verb = 'is' if len(excluded) == 1 else 'are'
+    return [f"{plural(len(excluded), 'selected library', 'selected libraries')} {verb} excluded "
+            f'from matching in Settings > Tool Sync and {verb} skipped: {names}.']
+
+
+def master_urls(pairs, settings):
+    """The urls of the libraries Settings > Tool Sync names as master libraries, in walk order."""
+    terms = path_terms(_setting(settings, MASTER_KEY, ''))
+    return [url for url, display in pairs or () if terms and path_listed(display, terms)]
+
+
+def short_path(url):
+    """A library's path below its hub, without the extension: 'Kern/Fraisa'."""
+    scheme, sep, rest = str(url or '').partition('://')
+    parts = [unquote(p) for p in (rest if sep else scheme).split('/') if p]
+    if scheme == 'hub' and len(parts) > 1:
+        parts = parts[1:]
+    if parts and parts[-1].lower().endswith('.hub'):
+        parts[-1] = parts[-1][:-4]
+    return '/'.join(parts)
+
+
+def pull_options(settings, url, suggestion, rpm_cap, masters):
+    """plan.plan_pull's options for one library: the auto-select preferences, whether the
+    library sits in the machine folder the setups suggest (the tool number then counts), the
+    master libraries (loaded, without the chosen one) and the library's rpm cap."""
+    machine = machines.machine_of(url)
+    same = bool(suggestion and machine and machine[0] in (suggestion.get('folders') or ()))
+    return {'prefs': match_prefs(settings), 'ctx': {'same_machine': same},
+            'masters': [m for m in masters or () if m['url'] != url], 'rpm_cap': rpm_cap,
+            'library_url': url}
+
+
+# ---------------------------------------------------------------------------------------------
 # The library tree
 # ---------------------------------------------------------------------------------------------
 def _machine_badge(machine, settings):
@@ -355,12 +454,17 @@ def _machine_badge(machine, settings):
 def library_tree(pairs, settings):
     """[root node] from list_libraries' [(url, display)].
 
-    folder:  {'id', 'kind': 'folder', 'name', 'machine': badge or None, 'children': [...]}
-    library: {'id': url, 'kind': 'library', 'name', 'url', 'path': display, 'machine': badge}
+    folder:  {'id', 'kind': 'folder', 'name', 'machine': badge or None, 'children': [...],
+              'excluded': every library below it is excluded}
+    library: {'id': url, 'kind': 'library', 'name', 'url', 'path': display, 'machine': badge,
+              'excluded', 'master'}
     Roots are the walk's scopes (hub / cloud / local); below them the folders come from the url's
     own path, so a machine folder is exactly the url prefix machines.machine_of names, and only
-    that folder carries the machine badge (with its rpm cap, None = no cap).
+    that folder carries the machine badge (with its rpm cap, None = no cap). 'excluded' and
+    'master' follow the Settings > Tool Sync rows of those names.
     """
+    excluded_terms = path_terms(_setting(settings, EXCLUDED_KEY, ''))
+    master_terms = path_terms(_setting(settings, MASTER_KEY, ''))
     roots, nodes = [], {}
 
     def node(node_id, name, siblings, machine=None):
@@ -388,7 +492,19 @@ def library_tree(pairs, settings):
             siblings = folder['children']
         leaf = display_parts[-1] if display_parts else (unquote(parts[-1]) if parts else url)
         siblings.append({'id': url, 'kind': 'library', 'name': leaf, 'url': url,
-                         'path': display, 'machine': _machine_badge(machine, settings)})
+                         'path': display, 'machine': _machine_badge(machine, settings),
+                         'excluded': path_listed(display, excluded_terms),
+                         'master': path_listed(display, master_terms)})
+
+    def mark(node):
+        if node['kind'] == 'library':
+            return node['excluded']
+        flags = [mark(child) for child in node['children']]
+        node['excluded'] = bool(flags) and all(flags)
+        return node['excluded']
+
+    for root in roots:
+        mark(root)
     return roots
 
 
@@ -564,17 +680,125 @@ def _op_line(op):
             'setup': op.get('setup', '')}
 
 
-def pull_plan(op_rows, all_op_rows, library_tools, method, svg_fn=None):
+#: The candidate table's columns, labelled from the field tables above.
+CANDIDATE_COLUMNS = (('number', TOOL_FIELDS['number']), ('description', TOOL_FIELDS['description']),
+                     ('vendor', TOOL_FIELDS['vendor']), ('product_id', TOOL_FIELDS['product-id']),
+                     ('diameter', GEOMETRY_LABELS['DC']), ('flute_length', GEOMETRY_LABELS['LCF']),
+                     ('lbh', GEOMETRY_LABELS['LB']), ('holder', TOOL_FIELDS['holder']),
+                     ('library', 'Library'))
+
+
+def columns(summary, library=''):
+    """{column key: text} of one candidate row, lengths in the tool's own unit."""
+    inch = _inch(summary)
+    number = summary.get('number')
+    return {'number': '' if number is None else f'T{number}',
+            'description': summary.get('name') or '', 'vendor': summary.get('vendor') or '',
+            'product_id': summary.get('product_id') or '',
+            'diameter': _length(summary, 'diameter_mm', inch) or '',
+            'flute_length': _length(summary, 'flute_length_mm', inch) or '',
+            'lbh': _length(summary, 'lbh_mm', inch) or '', 'holder': summary.get('holder') or '',
+            'library': library}
+
+
+def _mm(value, inch):
+    return f'{value / toolrecord.INCH:.6g} in' if inch else f'{value:.6g} mm'
+
+
+def _pair(args, inch, label=''):
+    a, b = args.get('a'), args.get('b')
+    if label and _is_number(a) and _is_number(b):
+        a, b = _mm(a, inch), _mm(b, inch)
+    elif isinstance(a, list):
+        a, b = ', '.join(map(str, a)).upper(), ', '.join(map(str, b)).upper()
+    return f'{a} and {b}'
+
+
+def reason_text(reason, inch=False):
+    """One matching reason as the page shows it ('Same Product ID X6564100')."""
+    code, args = reason['code'], reason.get('args') or {}
+    field = args.get('field', '')
+    texts = {
+        'product_id_equal': lambda: f"Same {TOOL_FIELDS['product-id']} {args.get('value', '')}",
+        'product_id_related': lambda: f"Related {TOOL_FIELDS['product-id']}s {_pair(args, inch)}",
+        'product_id_differs': lambda: f"{TOOL_FIELDS['product-id']} differs: {_pair(args, inch)}",
+        'product_id_missing': lambda: f"{TOOL_FIELDS['product-id']} not set",
+        'vendor_equal': lambda: 'Same vendor' + (f" ({_pair(args, inch)})"
+                                                 if args.get('a') != args.get('b') else ''),
+        'vendor_similar': lambda: f'Similar vendor names: {_pair(args, inch)}',
+        'vendor_different': lambda: f'Vendor differs: {_pair(args, inch)}',
+        'vendor_missing': lambda: 'Vendor not set',
+        'geometry_equal': lambda: 'Same geometry' + (' (inch and mm)' if args.get('mixed_units')
+                                                     else ''),
+        'geometry_partial': lambda: 'Geometry partly set',
+        'geometry_only': lambda: 'Matched on geometry only',
+        'type_differs': lambda: f"{TOOL_FIELDS['type']} differs: {_pair(args, inch)}",
+        'diameter_differs': lambda: f"{GEOMETRY_LABELS['DC']} differs: "
+                                    f"{_pair(args, inch, 'DC')}",
+        'field_differs': lambda: f"{GEOMETRY_LABELS.get(field, field)} differs: "
+                                 f"{_pair(args, inch, field if field in toolrecord.LENGTH_KEYS else '')}",
+        'name_equal': lambda: f"Same {TOOL_FIELDS['description'].lower()}",
+        'name_contains': lambda: f"Similar {TOOL_FIELDS['description'].lower()}",
+        'name_differs': lambda: f"{TOOL_FIELDS['description']} differs",
+        'coating_differs': lambda: f'Coating differs: {_pair(args, inch)}',
+        'name_size_differs': lambda: f"Sizes in the {TOOL_FIELDS['description'].lower()}s differ",
+        'holder_equal': lambda: f"Same {TOOL_FIELDS['holder'].lower()} {args.get('value', '')}",
+        'holder_differs': lambda: f"{TOOL_FIELDS['holder']} differs",
+        'taper_equal': lambda: f"Same spindle taper {str(args.get('a', '')).upper()}",
+        'taper_differs': lambda: (f"Spindle taper differs: {str(args.get('a', '')).upper()} and "
+                                  f"{str(args.get('b', '')).upper()}"),
+        'number_equal': lambda: f"Same {TOOL_FIELDS['number'].lower()} T{args.get('value', '')}",
+        'preset_shared': lambda: 'Same preset names',
+        'same_library_copy': lambda: f"Same {matching.METHOD_LABELS['guid']}",
+    }
+    return texts[code]() if code in texts else code
+
+
+_SIGN_ORDER = {'+': 0, '-': 1, '~': 2, '.': 3}
+
+
+def rank_view(ranked, inch=False):
+    """{'tier', 'label', 'tip', 'score', 'signals': [sentence]} of one ranked candidate: the
+    reasons for, then against, then the differences and the missing fields."""
+    reasons = sorted(ranked.get('reasons') or (), key=lambda r: _SIGN_ORDER.get(r['sign'], 9))
+    return {'tier': ranked['tier'], 'label': TIER_LABELS.get(ranked['tier'], ''),
+            'tip': TIER_TIPS.get(ranked['tier'], ''), 'score': ranked['score'],
+            'signals': [sentence(reason_text(r, inch)) for r in reasons]}
+
+
+def _master_view(master, library_url, rpm_cap, inch):
+    """The master chain lines of a pull candidate, and the master option's changes."""
+    copy_line = f'Machine copy: {short_path(library_url)}'
+    if rpm_cap:
+        copy_line += f', limited to {rpm_cap:.0f} rpm'
+    if not master.get('found'):
+        return {'lines': ['No master copy found in the master libraries.', copy_line + '.'],
+                'available': False}
+    lines = [f"Master: {short_path(master['url'])}.", copy_line + '.']
+    if master.get('why'):
+        lines.append(sentence(master['why']))
+    return {'lines': lines, 'available': bool(master.get('json')), 'cap': rpm_cap,
+            'changes': change_rows([c for g in sync.GROUPS
+                                    for c in (master.get('changes') or {}).get(g, [])], inch),
+            'refused': _refused(master.get('refused')),
+            'clamps': clamp_rows(master.get('clamps') or (), inch)}
+
+
+def pull_plan(op_rows, all_op_rows, library_tools, method, svg_fn=None, options=None):
     """(page rows, state) for pulling one library's tools into the document.
 
     op_rows:       the operations in scope; all_op_rows: every operation in the document, so the
                    page can offer "replace in every operation using this tool"
     library_tools: [(index, tool_json)] of the chosen library
+    options:       pull_options output (plan.plan_pull's options plus 'library_url')
+    A candidate card adds 'rank' (rank_view), 'cols' (columns) and 'master' (the chain, or None).
     """
     if method not in matching.METHODS:
         raise PageError(f'unknown match method {method!r}; expected one of {matching.METHODS}')
+    opts = options or {}
     thumbs = _thumbs(svg_fn)
-    engine_rows = plan.plan_pull([dict(r) for r in op_rows], library_tools, method)
+    engine_rows = plan.plan_pull([dict(r) for r in op_rows], library_tools, method, opts)
+    library_text = short_path(opts.get('library_url')) if opts.get('library_url') else ''
     by_guid = {}
     for r in all_op_rows:
         if r.get('tool') and r['tool'].get('guid'):
@@ -598,12 +822,21 @@ def pull_plan(op_rows, all_op_rows, library_tools, method, svg_fn=None):
                 notes.append(f"The library tool has no {'preset' if len(missing) == 1 else 'presets'} "
                              + ', '.join(missing) + ". The document tool's preset of that name "
                              'is kept.')
+            inch = _inch(row['tool'])
             card.update({'ref': str(cand['ref']), 'changes': change_rows(
-                [c for g in sync.GROUPS for c in cand['changes'].get(g, [])], _inch(row['tool'])),
-                'refused': _refused(cand['refused']), 'notes': notes})
+                [c for g in sync.GROUPS for c in cand['changes'].get(g, [])], inch),
+                'refused': _refused(cand['refused']), 'notes': notes,
+                'rank': rank_view(cand, inch), 'cols': columns(cand['summary'], library_text),
+                'master': None if cand.get('master') is None else _master_view(
+                    cand['master'], opts.get('library_url'), opts.get('rpm_cap'), inch)})
             candidates.append(card)
+        notes = []
+        if row['status'] == 'conflict':
+            notes.append(f"Another document tool, {', '.join(row['conflict_with'])}, matches the "
+                         'same library tool. Select the match for each tool.')
         page.append({'id': row_id, 'status': row['status'], 'left': left,
                      'chosen': None if row['chosen'] is None else str(row['chosen']),
+                     'best_tier': row.get('best_tier', 'no'), 'notes': notes,
                      'candidates': candidates})
     return page, state
 
@@ -630,7 +863,7 @@ def pull_writes(payload, state):
     """(writes, results) from the page's Apply.
 
     payload: {'replace_in': 'all'|'selected', 'rows': [{'id', 'chosen': ref|'none'|None,
-              'groups': [...]}]}
+              'groups': [...], 'presets_from': 'copy'|'master' (default 'copy')}]}
     writes:  [{'row', 'ref', 'tool': document tool JSON, 'before': the tool JSON the preview
               showed, 'operations': [{'id', 'name', 'preset'}]}]
     results: one line for each row decided before any write (skipped / failed)
@@ -658,7 +891,12 @@ def pull_writes(payload, state):
         if not groups:
             results.append(result_line(row_id, 'skipped', 'No fields are selected.', chosen))
             continue
-        after, why = plan.resolve_pull(row, chosen, groups)
+        presets_from = decision.get('presets_from') or 'copy'
+        if presets_from not in ('copy', 'master'):
+            results.append(result_line(row_id, 'failed', f'Unknown preset source {presets_from!r}.',
+                                       chosen))
+            continue
+        after, why = plan.resolve_pull(row, chosen, groups, presets_from)
         if after is None:
             results.append(result_line(row_id, 'failed', why, chosen))
             continue
@@ -742,21 +980,26 @@ def push_sources(entries, use_operation_values):
     return out
 
 
-def push_plan(sources, libraries, method, settings, library_labels, svg_fn=None, note_fn=None):
+def push_plan(sources, libraries, method, settings, library_labels, svg_fn=None, note_fn=None,
+              options=None):
     """(page rows, state) for pushing document tools into the picked libraries.
 
     libraries:      [{'url', 'tools': [(index, tool_json)]}] freshly loaded
     library_labels: {url: display path}
     note_fn:        url -> the note a write to that library carries (library.write_note: the hub
                     replace warning), shown on the candidate
+    options:        {'prefs', 'ctx'} for plan.plan_push (default: match_prefs(settings))
+    A library tool two source tools would both update is checked for neither (matching.shared).
     """
+    opts = options or {'prefs': match_prefs(settings)}
     if method not in matching.METHODS:
         raise PageError(f'unknown match method {method!r}; expected one of {matching.METHODS}')
     thumbs = _thumbs(svg_fn)
     page, state = [], {'mode': 'push', 'rows': {}, 'labels': dict(library_labels or {})}
     for n, src in enumerate(sources):
         row_id = f's{n}'
-        engine = plan.plan_push(src['tool'], libraries, method, settings, src['presets_refused'])
+        engine = plan.plan_push(src['tool'], libraries, method, settings, src['presets_refused'],
+                                opts)
         state['rows'][row_id] = {'source': src, 'candidates': engine}
         summary = toolrecord.summarize(src['tool'])
         left = _card(src['tool'], summary, thumbs)
@@ -782,11 +1025,32 @@ def push_plan(sources, libraries, method, settings, library_labels, svg_fn=None,
                 'clamps': {'with_presets': clamp_rows(cand['rpm_changes']['with_presets'], inch),
                            'without_presets': clamp_rows(cand['rpm_changes']['without_presets'],
                                                          inch)},
-                'enabled': True, 'notes': _write_notes(note_fn, cand['url'])})
+                'enabled': cand['enabled'], 'notes': _write_notes(note_fn, cand['url']),
+                'rank': rank_view(cand, inch),
+                'cols': columns(cand['summary'], short_path(cand['url']))})
             candidates.append(card)
         page.append({'id': row_id, 'status': 'match' if engine else 'none', 'left': left,
                      'candidates': candidates})
+    _revoke_shared(page, state)
     return page, state
+
+
+def _revoke_shared(page, state):
+    """Clear the check of every library tool two source rows would both update, with a note."""
+    names = {row['id']: row['left']['title'] for row in page}
+    picks = [(row['id'], (state['rows'][row['id']]['candidates'][int(c['ref'])]['url'],
+                          state['rows'][row['id']]['candidates'][int(c['ref'])]['index']))
+             for row in page for c in row['candidates'] if c['enabled']]
+    clashes = matching.shared(picks)
+    for row in page:
+        for card in row['candidates']:
+            engine = state['rows'][row['id']]['candidates'][int(card['ref'])]
+            owners = clashes.get((engine['url'], engine['index']))
+            if card['enabled'] and owners:
+                card['enabled'] = engine['enabled'] = False
+                others = ', '.join(names[o] for o in owners if o != row['id'])
+                card['notes'].append(f'Document tool {others} also matches this library tool. '
+                                     'Check it for one of them.')
 
 
 def _write_notes(note_fn, url):

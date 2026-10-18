@@ -1407,6 +1407,27 @@ class TestEntry:
         entry._from_palette(args)
         assert json.loads(args.returnData)['rid'] == 3 and sent == []
 
+    def test_a_method_row_stored_before_automatic_moves_to_it_once(self):
+        legacy = ['Product ID', 'Description', 'Geometry', 'Tool number', 'Library ID']
+        stored = {'match_method': {'type': 'dropdown', 'options': legacy, 'default': 'Product ID'}}
+        assert entry._current_wording(stored)
+        assert stored['match_method']['default'] == 'Automatic'
+        assert stored['match_method']['options'][0] == 'Automatic'
+        chosen = {'match_method': {'type': 'dropdown', 'options': legacy, 'default': 'Geometry'}}
+        entry._current_wording(chosen)
+        assert chosen['match_method']['default'] == 'Geometry'
+        current = {'match_method': {'options': stored['match_method']['options'],
+                                    'default': 'Product ID'}}
+        assert not entry._current_wording(current) and current['match_method']['default'] == 'Product ID'
+
+    def test_a_pull_from_an_excluded_library_is_refused_before_any_read(self, monkeypatch):
+        url = 'hub://Shop/Archive/Old.hub'
+        monkeypatch.setattr(entry, '_library_pairs', [(url, 'hub/Shop/Archive/Old.hub')])
+        monkeypatch.setattr(entry, '_scoped_ops', lambda _d: pytest.fail('operations were read'))
+        settings = {'excluded_libraries': {'default': 'Archive'}}
+        with pytest.raises(app_data.PageError, match='excluded from matching'):
+            entry._plan_pull({'library': url}, settings, dict(entry._library_pairs), 'auto', None)
+
     def test_start_does_not_walk_the_libraries(self, monkeypatch):
         walks = []
         monkeypatch.setattr(library, 'list_libraries', lambda *_a: walks.append(1) or ([], []))
