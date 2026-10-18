@@ -12,10 +12,12 @@ WHAT THE API IS
     call is guarded: if it is missing, one line is logged and Tool Sync works without the buttons.
 
 WHAT WE CLAIM
-    Only for an Operation dialog, two slots: "Select tool assembly" opens Tool Sync in Pull mode for
-    that operation, "Get cutting data" opens it in Push mode. We only ever SET our two flags to True
-    and never write False, so another add-in on this API keeps the flags it set. The palette is
-    modeless and nothing is written until the user presses Apply on the page.
+    Only for an Operation dialog, two slots. Fusion draws them as "Select Assembly..." and "Get
+    Cutting Data", each under "Powered by CoroPlus" - its fixed text, which an add-in cannot change.
+    Select Assembly... opens Update tool from library (Pull) for that operation; Get Cutting Data
+    opens Save preset (the operation's cutting values into its tool's preset). We only ever SET our
+    two flags to True and never write False, so another add-in on this API keeps the flags it set.
+    The palette is modeless and nothing is written until the user selects Apply on the page.
 
 The pure decisions (which flags, which mode) are module functions and are unit-tested.
 """
@@ -25,9 +27,10 @@ import adsk.cam
 #: The five flags SandvikPreIntegrationEventArgs carries, in the stubs' order.
 SLOT_FLAGS = ('showSetMaterial', 'showSelectToolAssembly', 'showEditToolAssembly',
               'showGetToolRecommendation', 'showGetCuttingData')
-#: The slots Tool Sync uses, and the Tool Sync mode each click opens.
+#: The slots Tool Sync uses, and the Tool Sync mode each click opens (Select Assembly... ->
+#: Update tool from library, Get Cutting Data -> Save preset).
 CLAIMED_FLAGS = ('showSelectToolAssembly', 'showGetCuttingData')
-ACTION_MODES = {'selectAssembly': 'pull', 'getCuttingData': 'push'}
+ACTION_MODES = {'selectAssembly': 'pull', 'getCuttingData': 'preset'}
 OPERATION_TYPE = 'adsk::cam::Operation'
 
 _handlers = []          # [(event, handler)] - the callbacks die if these are not referenced
@@ -54,7 +57,7 @@ def flags_to_set(context_type, enabled):
 
 
 def mode_for(action):
-    """'pull' / 'push' for a click on one of our buttons; None for any other action."""
+    """'pull' / 'preset' for a click on one of our buttons; None for any other action."""
     return ACTION_MODES.get(str(action or ''))
 
 
