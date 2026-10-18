@@ -3,7 +3,7 @@
 
 """Save an operation's edited feeds and speeds as a preset of its document tool. Pure - no adsk.
 
-The user is in an operation dialog, has changed the cutting values, and presses "save preset".
+The user is in an operation dialog, has changed the cutting values, and selects Save Preset.
 plan_preset_save builds the candidate preset (plan.preset_from_operation, based on the operation's
 current preset), decides whether it UPDATES an existing preset or adds a NEW one, and returns the
 diff the compare window shows. apply_preset_save writes the plan's preset into the tool JSON with
@@ -22,26 +22,18 @@ MODE
     new_name is new           add a preset of that name
 
 THE DIFF IS THE WRITE
-    Every key of the preset that changes is listed (the familiar ones first), formatted in the
-    tool's units, so the compare window cannot hide a change apply_preset_save makes.
+    Every key of the preset that changes is listed (the familiar ones first), labelled and in the
+    tool's units from app_data.PRESET_FIELDS (the one label table), so the compare window cannot
+    hide a change apply_preset_save makes.
 """
 
 import copy
 
-from . import plan, sync, toolrecord
+from . import app_data, plan, sync, toolrecord
 
 #: The order the compare window lists keys in; any other changed key follows, alphabetically.
 DIFF_KEYS = ('n', 'v_c', 'v_f', 'v_f_plunge', 'v_f_ramp', 'f_z', 'f_n', 'stepdown', 'stepover',
              'tool-coolant', 'ramp-angle')
-KEY_LABELS = {
-    'n': 'Spindle speed', 'n_ramp': 'Ramp spindle speed', 'v_c': 'Surface speed',
-    'v_f': 'Cutting feed', 'v_f_plunge': 'Plunge feed', 'v_f_ramp': 'Ramp feed',
-    'v_f_leadIn': 'Lead-in feed', 'v_f_leadOut': 'Lead-out feed',
-    'v_f_transition': 'Transition feed', 'v_f_retract': 'Retract feed',
-    'f_z': 'Feed per tooth', 'f_n': 'Feed per revolution',
-    'stepdown': 'Stepdown', 'stepover': 'Stepover', 'tool-coolant': 'Coolant',
-    'ramp-angle': 'Ramp angle',
-}
 _IGNORED_KEYS = ('guid', 'name', 'expressions')
 
 
@@ -72,22 +64,13 @@ def free_name(name, existing_names):
 def units(tool_json):
     """{'n', 'v_c', 'feed', 'length'} display units of a tool's preset numbers."""
     inch = toolrecord.unit_factor(tool_json) != 1.0
-    return {'n': 'rpm', 'v_c': 'fpm' if inch else 'm/min', 'feed': 'in/min' if inch else 'mm/min',
-            'length': 'in' if inch else 'mm'}
+    return {name: app_data.preset_field(key, inch)[1]
+            for name, key in (('n', 'n'), ('v_c', 'v_c'), ('feed', 'v_f'), ('length', 'f_z'))}
 
 
 def _unit_of(key, u):
-    if key in ('n', 'n_ramp'):
-        return u['n']
-    if key == 'v_c':
-        return u['v_c']
-    if key.startswith('v_f'):
-        return u['feed']
-    if key in ('f_z', 'f_n', 'stepdown', 'stepover'):
-        return u['length']
-    if key == 'ramp-angle':
-        return 'deg'          # live: tool_rampAngle reads expression '2.', value 2.0 - degrees
-    return ''
+    """key's unit (app_data.PRESET_FIELDS) for the tool whose units() u is; ramp-angle is deg."""
+    return app_data.preset_field(key, u.get('length') == 'in')[1]
 
 
 def format_value(key, value, u):
@@ -120,7 +103,8 @@ def preset_diff(before, after, tool_json):
     rows = []
     for key in keys + extra:
         old, new = before.get(key), after.get(key)
-        rows.append({'key': key, 'label': KEY_LABELS.get(key, key), 'before': old, 'after': new,
+        rows.append({'key': key, 'label': app_data.preset_field(key, u.get('length') == 'in')[0],
+                     'before': old, 'after': new,
                      'before_text': format_value(key, old, u),
                      'after_text': format_value(key, new, u), 'unit': _unit_of(key, u),
                      'changed': not sync.same_value(old, new)})
@@ -128,7 +112,8 @@ def preset_diff(before, after, tool_json):
     new_e = after.get('expressions') if isinstance(after.get('expressions'), dict) else {}
     for param in list(old_e) + [p for p in new_e if p not in old_e]:
         old, new = old_e.get(param), new_e.get(param)
-        rows.append({'key': f'expressions.{param}', 'label': f'Typed {param}', 'before': old,
+        rows.append({'key': f'expressions.{param}',
+                     'label': app_data.preset_field(f'expressions.{param}', False)[0], 'before': old,
                      'after': new, 'before_text': '-' if old is None else str(old),
                      'after_text': '-' if new is None else str(new), 'unit': '',
                      'changed': old != new})
@@ -140,7 +125,8 @@ def _find_preset(presets, name):
     wanted = _norm(name)
     hits = [p for p in presets if _norm(p.get('name')) == wanted]
     if len(hits) > 1:
-        return None, f'the tool has {len(hits)} presets named {name!r} - rename one first'
+        return None, (f'The tool has {len(hits)} presets named {name}. Rename one in the Tool '
+                      'Library and try again.')
     return (hits[0], '') if hits else (None, '')
 
 
@@ -163,7 +149,7 @@ def plan_preset_save(doc_tool_json, op_preset_name, op_values, op_expressions, n
            'unchanged': False, 'units': units(tool_json), 'notes': [], 'error': '',
            'tool_guid': tool_json.get('guid', '')}
     if not tool_json:
-        out['error'] = 'the operation has no tool'
+        out['error'] = 'The operation has no tool.'
         return out
     base, why = (None, '')
     if _norm(op_preset_name):
@@ -172,13 +158,13 @@ def plan_preset_save(doc_tool_json, op_preset_name, op_values, op_expressions, n
             out['error'] = why
             return out
         if base is None:
-            out['notes'].append(f"the operation's preset {op_preset_name!r} is not on its tool")
+            out['notes'].append(f"The operation's preset {op_preset_name} is not on its tool.")
     out['base'] = base
     wanted = ' '.join(str(new_name or '').split())
     if not wanted:
         if base is None:
-            out['error'] = ('the operation uses no preset of this tool - give the new preset a '
-                            'name')
+            out['error'] = ('The operation uses no preset of this tool. Select Save as new '
+                            'preset and enter a name.')
             return out
         target, mode, name = base, 'update', base.get('name', '')
     else:
@@ -189,8 +175,8 @@ def plan_preset_save(doc_tool_json, op_preset_name, op_values, op_expressions, n
         if target is not None:
             mode, name = 'update', target.get('name', '')
             if base is not None and target is not base:
-                out['notes'].append(f"overwrites preset {name!r}, not the operation's own preset "
-                                    f"{base.get('name', '')!r}")
+                out['notes'].append(f"Preset {name} is overwritten, not the operation's preset "
+                                    f"{base.get('name', '')}.")
         else:
             mode, name = 'new', wanted
     candidate = plan.preset_from_operation(base, op_values or {}, op_expressions or {},
@@ -212,14 +198,13 @@ def apply_preset_save(doc_tool_json, plan_):
     if plan_.get('error'):
         raise ValueError(plan_['error'])
     if not plan_.get('preset'):
-        raise ValueError('the plan has no preset to write')
+        raise ValueError('There is no preset to save. Select Preview again.')
     if plan_.get('tool_guid') and plan_['tool_guid'] != (doc_tool_json or {}).get('guid', ''):
-        raise ValueError(f"the plan was made for tool {plan_['tool_guid']!r}, not "
-                         f"{(doc_tool_json or {}).get('guid', '')!r}")
+        raise ValueError('The preview was made for another tool. Select Preview again.')
     out = copy.deepcopy(doc_tool_json)
     merged, _changes = sync.merge_presets(toolrecord.presets(out), [plan_['preset']])
     out.setdefault('start-values', {})['presets'] = merged
     written, why = _find_preset(merged, plan_['name'])
     if written is None:
-        raise ValueError(why or f"preset {plan_['name']!r} is missing after the merge")
+        raise ValueError(why or f"Preset {plan_['name']} could not be saved to the tool.")
     return out

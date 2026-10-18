@@ -135,7 +135,8 @@ class TestClassification:
         assert document_tools.compare(tool(), blank)['relation'] == 'identical'
         other = tool('o', **{'product-id': 'AC-601'})
         result = document_tools.compare(tool(), other)
-        assert result['relation'] == 'different' and 'product-id' in result['reasons'][0]
+        assert result['relation'] == 'different'
+        assert result['reasons'] == ['Product ID AC-600 vs AC-601']
 
     def test_a_cutter_geometry_difference_is_a_different_tool(self):
         assert document_tools.compare(tool(), tool('x', geometry=geo(RE=0.5)))['relation'] == \
@@ -171,7 +172,8 @@ class TestClassification:
 
     def test_a_preset_value_reports_which_key_differs(self):
         other = tool('x', **{'start-values': {'presets': [dict(PRESET, f_z=0.05)]}})
-        assert document_tools.compare(tool(), other)['reasons'] == ['presets: Slotting / f_z']
+        assert document_tools.compare(tool(), other)['reasons'] == [
+            'preset Slotting: Feed per tooth']
 
 
 class TestFindDuplicates:
@@ -206,7 +208,7 @@ class TestPlanDedupe:
         assert row['keep']['guid'] == 'b' and [m['guid'] for m in row['replace']] == ['a']
         assert [(r['operation'], r['from_guid'], r['to_guid']) for r in row['relink']] == \
             [('Face', 'a', 'b')]
-        assert any('will post as T7 instead of T5' in n for n in row['notes'])
+        assert '1 operation of T5 6mm 3FL will post as T7.' in row['notes']
 
     def test_a_tie_goes_to_the_lower_number_then_the_lower_index(self):
         rows = self._rows([(0, tool('a', number=9)), (1, tool('b', number=4))],
@@ -217,7 +219,8 @@ class TestPlanDedupe:
 
     def test_unknown_usage_disables_the_merge(self):
         rows = self._rows([(0, tool('a')), (1, tool('b'))], {0: []})
-        assert rows[0]['enabled'] is False and 'not merged by default' in rows[0]['notes'][-1]
+        assert rows[0]['enabled'] is False and rows[0]['notes'][-1] == (
+            'Which operations use T5 6mm 3FL could not be read, so the tools are not merged.')
 
     def test_near_group_offers_merge_and_renumber_and_selects_nothing(self):
         tools = [(0, tool('a', number=5)), (1, tool('b', number=5, geometry=geo(LB=35.0)))]
@@ -247,7 +250,7 @@ class TestPlanDedupe:
         assert row['enabled'] and row['keep']['guid'] == 'a' and not row['keep']['clone']
         assert row['replace'][0]['clone'] is True and row['replace'][0]['clone_of'] == [0]
         assert [(r['operation'], r['to_guid']) for r in row['relink']] == [('Bore1 (2)', 'a')]
-        assert any("is Fusion's clone of" in n for n in row['notes'])
+        assert any('is a copy Fusion made of' in n for n in row['notes'])
 
     def test_a_brace_guid_is_a_clone_only_of_an_entry_with_the_same_json(self):
         brace = '{c94afbd9-1111-4222-8333-444455556666}'
@@ -280,7 +283,8 @@ class TestResolveDedupe:
         assert out['renumbers'] == [{'row': 'near-0', 'guid': 'c', 'number': 11}]
         out = document_tools.resolve_dedupe(self._rows(), {
             'dup-0-0': {'enabled': False}, 'near-0': {'action': 'merge', 'keep_guid': 'zz'}})
-        assert out['skipped'] == ['dup-0-0'] and "'zz' is not in this group" in out['errors'][0]['why']
+        assert out['skipped'] == ['dup-0-0'] and 'not in this group' in out['errors'][0]['why']
+        assert 'zz' not in out['errors'][0]['why']
 
     def test_check_merge_refuses_a_pair_that_drifted(self):
         assert document_tools.check_merge('identical', tool(), tool('b')) == ''
@@ -339,10 +343,12 @@ class TestPresetSave:
 
     def test_inch_tool_units(self):
         p = presets.plan_preset_save(inch_twin(), 'Slotting', {'tool_feedPerTooth': 0.0127}, {})
-        assert p['units'] == {'n': 'rpm', 'v_c': 'fpm', 'feed': 'in/min', 'length': 'in'}
+        assert p['units'] == {'n': 'rpm', 'v_c': 'ft/min', 'feed': 'in/min', 'length': 'in'}
         rows = _by_key(p)
         assert rows['f_z']['after_text'] == '0.005 in' and rows['v_f']['unit'] == 'in/min'
-        assert rows['v_c']['before_text'].endswith(' fpm')
+        assert rows['v_c']['before_text'].endswith(' ft/min')
+        assert (rows['v_f']['label'], rows['f_z']['label']) == ('Cutting feedrate', 'Feed per tooth')
+        assert rows['expressions.tool_surfaceSpeed']['label'] == 'Surface speed (expression)'
 
     def test_ramp_angle_is_degrees_as_the_operation_reads_it(self):
         # Live: tool_rampAngle reads expression '2.', value 2.0 - degrees, no conversion.
@@ -367,14 +373,14 @@ class TestPresetSave:
         p = presets.plan_preset_save(t, 'Slotting', {'tool_feedCutting': 800.0}, {},
                                      new_name='finish')
         assert p['mode'] == 'update' and p['preset']['guid'] == 'p-2'
-        assert "overwrites preset 'Finish'" in p['notes'][0]
+        assert p['notes'] == ["Preset Finish is overwritten, not the operation's preset Slotting."]
         out = presets.apply_preset_save(t, p)
         by_name = {x['name']: x for x in toolrecord.presets(out)}
         assert by_name['Finish']['v_f'] == 800.0 and by_name['Slotting']['v_f'] == 1200.0
 
     def test_an_operation_without_a_preset_needs_a_name(self):
         p = presets.plan_preset_save(tool(), '', {'tool_feedCutting': 800.0}, {})
-        assert p['mode'] is None and 'give the new preset a name' in p['error']
+        assert p['mode'] is None and 'Select Save as new preset and enter a name.' in p['error']
         with pytest.raises(ValueError):
             presets.apply_preset_save(tool(), p)
         p = presets.plan_preset_save(tool(), '', {'tool_feedCutting': 800.0}, {}, new_name='Mine')
@@ -391,7 +397,7 @@ class TestPresetSave:
         (written,) = toolrecord.presets(out)
         assert written['guid'] == 'p-1' and written['n'] == 7000.0
         assert TOOL['start-values']['presets'][0]['n'] == 9000.0
-        with pytest.raises(ValueError, match='made for tool'):
+        with pytest.raises(ValueError, match='made for another tool'):
             presets.apply_preset_save(tool('other'), p)
 
     def test_rename_collision_and_free_name(self):
@@ -681,14 +687,14 @@ class TestUsageAndRemoval:
         cam, shelf = _world([tool('a'), tool('b')], [('Face', 0)])
         removed, failed = library.remove_document_tools(cam, [0])
         assert removed == [] and shelf.removed == []
-        assert failed[0]['why'] == 'used by 1 operation(s): Face'
+        assert failed[0]['why'] == 'Used by 1 operation: Face. Not removed.'
 
     def test_a_remove_that_reports_success_but_changes_nothing_is_a_failure(self):
         cam, shelf = _world([tool('a'), tool('b')], [])
         shelf.remove_noop = True
         removed, failed = library.remove_document_tools(cam, [1])
         assert removed == []
-        assert failed[0]['guid'] == 'b' and 'still in the library' in failed[0]['why']
+        assert failed[0]['guid'] == 'b' and 'still in the document' in failed[0]['why']
 
     def test_a_tool_that_vanishes_without_being_asked_for_is_reported_lost(self):
         cam, shelf = _world([tool('a'), tool('b'), tool('c')], [('Face', 0)])
@@ -700,7 +706,8 @@ class TestUsageAndRemoval:
     def test_an_index_outside_the_library_is_refused(self):
         cam, _shelf = _world([tool('a')], [])
         removed, failed = library.remove_document_tools(cam, [4])
-        assert removed == [] and 'index 4 is not in the document tool library' in failed[0]['why']
+        assert removed == [] and failed[0]['why'] == (
+            'The tool is no longer in the document tool library. Select Preview again.')
 
 
 class TestRelinkPreserving:
@@ -731,8 +738,8 @@ class TestRelinkPreserving:
         ok, why, _restored = library.relink_preserving(
             op, 1, 'Slotting', cam=types.SimpleNamespace(documentToolLibrary=shelf))
         assert not ok
-        assert 'tool_feedCutting was 1500.0, now 900.0' in why
-        assert 'tool_spindleSpeed' not in why
+        assert 'Cutting feedrate was 1500, now 900' in why
+        assert 'Spindle speed' not in why
 
     def test_a_write_that_raises_is_named_with_the_error(self):
         shelf = _ToolShelf([tool('a'), tool('b')])
@@ -741,13 +748,13 @@ class TestRelinkPreserving:
         shelf.ops.append(op)
         ok, why, _ = library.relink_preserving(op, 1, '', cam=types.SimpleNamespace(
             documentToolLibrary=shelf))
-        assert not ok and "tool_coolant was 'flood', now 'mist'" in why and 'read-only' in why
+        assert not ok and 'Coolant was flood, now mist' in why and 'read-only' in why
 
     def test_a_tool_without_the_preset_keeps_the_values_and_says_which_preset_shows(self):
         cam, shelf = _world([tool('a'), tool('b', **{'start-values': {'presets': []}})],
                             [('Face', 0)])
         ok, why, _ = library.relink_preserving(shelf.ops[0], 1, 'Slotting', cam=cam)
-        assert ok and "values preserved; preset shown as '(none)' instead of 'Slotting'" in why
+        assert ok and 'Cutting values kept. The operation shows preset None, not Slotting.' in why
 
     def test_fusion_adding_a_copy_instead_of_linking_is_a_failure(self):
         shelf = _ToolShelf([tool('a'), tool('b')])
@@ -755,7 +762,7 @@ class TestRelinkPreserving:
         shelf.ops.append(op)
         ok, why, _ = library.relink_preserving(op, 1, 'Slotting', cam=types.SimpleNamespace(
             documentToolLibrary=shelf))
-        assert not ok and 'added a document tool instead of linking' in why
+        assert not ok and 'added a document tool instead of using the existing one' in why
 
     def test_the_fake_clones_like_fusion_when_another_preset_is_assigned(self):
         # The premise every no-clone test below stands on (measured live on 'Bore1 (2)').
@@ -775,8 +782,8 @@ class TestRelinkPreserving:
         op = shelf.ops[0]
         ok, why, _ = library.relink_preserving(op, 1, 'Slotting', cam=cam)
         assert ok
-        assert why == ("values preserved; preset shown as 'Aluminum Full Cut' instead of "
-                       "'Slotting' - selecting it would make Fusion clone the tool")
+        assert why == ('Cutting values kept. The operation shows preset Aluminum Full Cut, not '
+                       'Slotting. Selecting Slotting in the operation makes Fusion copy the tool.')
         assert len(shelf.tools) == 2 and op._tool is shelf.tools[1]      # no clone
         assert op.toolPreset.name == 'Aluminum Full Cut'
         assert library.operation_cutting_values(op)[0] == {
@@ -806,7 +813,7 @@ class TestRelinkPreserving:
         shelf.ops.append(op)
         ok, why, _ = library.relink_preserving(op, tool('a', number=8), '', cam=types.SimpleNamespace(
             documentToolLibrary=shelf))
-        assert not ok and 'filed 2 document tools for one relink (a clone)' in why
+        assert not ok and 'added 2 document tools for one operation' in why
 
     def test_relink_operation_keeps_values_and_never_clones(self, from_json, monkeypatch):
         cam, shelf = _world([tool('a')], [('Face', 0)])
@@ -814,14 +821,14 @@ class TestRelinkPreserving:
         op = shelf.ops[0]
         ok, why = library.relink_operation(op, tool('a', number=8, **_auto_first('Alu', 'Slotting')),
                                            'Slotting')
-        assert ok and "preset shown as 'Alu' instead of 'Slotting'" in why
+        assert ok and 'shows preset Alu, not Slotting' in why
         assert len(shelf.tools) == 2
         assert library.operation_cutting_values(op)[0]['tool_spindleSpeed'] == 12000.0
 
     def test_a_bad_index_is_refused_before_anything_changes(self):
         cam, shelf = _world([tool('a')], [('Face', 0)])
         ok, why, restored = library.relink_preserving(shelf.ops[0], 3, 'Slotting', cam=cam)
-        assert not ok and 'index 3 does not exist' in why and restored == []
+        assert not ok and 'no longer in the document' in why and restored == []
         assert shelf.ops[0]._tool is shelf.tools[0]
 
 
@@ -854,7 +861,7 @@ class TestApplyDedupe:
         assert report['ok'], report
         assert [t.data['guid'] for t in shelf.tools] == ['a'] and op._tool is shelf.tools[0]
         assert library.operation_cutting_values(op)[0]['tool_feedCutting'] == 1500.0
-        assert "preset shown as 'Aluminum Full Cut' instead of 'Slotting'" in \
+        assert 'shows preset Aluminum Full Cut, not Slotting' in \
             report['merges'][0]['operations'][0]['why']
 
     def test_a_failed_relink_keeps_the_copy_and_reports_it(self):
@@ -869,7 +876,7 @@ class TestApplyDedupe:
         assert not report['ok']
         (merge,) = report['merges']
         assert merge['removed'] == [] and [t.data['guid'] for t in shelf.tools] == ['a', 'b']
-        assert 'tool_spindleSpeed was 12000.0, now 8000.0' in merge['operations'][0]['why']
+        assert 'Spindle speed was 12000, now 8000' in merge['operations'][0]['why']
         assert 'not every operation' in merge['failed'][0]['why']
 
     def test_a_pair_that_drifted_since_the_plan_is_refused(self):
@@ -896,7 +903,7 @@ class TestResultShapes:
         shelf.shape = shape
         removed, failed = library.remove_document_tools(cam, [0, 1])
         assert [r['guid'] for r in removed] == ['b']
-        assert failed[0]['why'] == 'used by 1 operation(s): Face'
+        assert failed[0]['why'] == 'Used by 1 operation: Face. Not removed.'
 
     def test_as_list(self):
         ops = ['x', 'y']
@@ -955,10 +962,11 @@ class TestWriteDocumentTool:
                                    resets=_RESETS))
         ok, why, detail = library.renumber_document_tool(
             types.SimpleNamespace(documentToolLibrary=shelf), 0, 12)
-        assert not ok and 'a clone' in why
+        assert not ok and 'document tools for one operation' in why
         assert detail['strays_removed'] == ['stray']
         assert 'stray' not in [t.data['description'] for t in shelf.tools]
-        assert any(n.startswith('Removed 1 unused document tool(s)') for n in detail['notes'])
+        assert 'Removed 1 unused document tool Fusion added during the update: stray.' in \
+            detail['notes']
         assert 'The replaced document tool was kept, as the write did not complete.' in detail['notes']
 
     def test_a_new_tool_filed_under_a_brace_guid_is_used_so_it_stays(self, from_json):
@@ -981,15 +989,15 @@ class TestWriteDocumentTool:
         shelf.ops += [stuck, other]
         ok, why, detail = library.renumber_document_tool(
             types.SimpleNamespace(documentToolLibrary=shelf), 0, 12)
-        assert not ok and 'tool_feedCutting was 1500.0, now 900.0' in why
+        assert not ok and 'Cutting feedrate was 1500, now 900' in why
         assert [r['ok'] for r in detail['operations']] == [False, False]
-        assert 'not changed' in detail['operations'][1]['why']
+        assert 'Not changed' in detail['operations'][1]['why']
         assert other._tool is shelf.tools[0] and detail['removed_old'] is False
 
     def test_an_unused_tool_is_refused_and_unchanged(self, from_json):
         cam, shelf = _world([tool('a', number=5)], [])
         ok, why, _detail = library.renumber_document_tool(cam, 0, 12)
-        assert not ok and 'no operation uses this document tool' in why
+        assert not ok and 'No operation uses this document tool' in why
         assert shelf.tools[0].data['post-process']['number'] == 5 and from_json == []
 
     def test_a_saved_preset_is_written_into_the_operations_document_tool(self, from_json):
@@ -1016,8 +1024,9 @@ class TestWriteDocumentTool:
         ok, why, _detail = library.write_operation_tool(
             cam, op, presets.apply_preset_save(doc_json, plan_), preset_name=plan_['name'])
         assert ok
-        assert why == ("values preserved; the operation shows preset 'Slotting', not the saved "
-                       "'Bore finish' - selecting it would make Fusion clone the tool")
+        assert why == ('Cutting values kept. The operation shows preset Slotting, not Bore '
+                       'finish. Selecting Bore finish in the operation makes Fusion copy the '
+                       'tool.')
         assert len(shelf.tools) == 1 and op.toolPreset.name == 'Slotting'
         assert [p['name'] for p in toolrecord.presets(shelf.tools[0].data)] == ['Slotting',
                                                                                 'Bore finish']
@@ -1026,7 +1035,7 @@ class TestWriteDocumentTool:
         cam, shelf = _world([tool('a')], [])
         bare = _Job('Probe', 9, _cutting_knobs(), shelf)
         ok, why, _ = library.write_operation_tool(cam, bare, tool('a'))
-        assert not ok and "'Probe' has no tool" in why
+        assert not ok and why == 'Operation Probe has no tool.'
 
 
 class TestPullAndPushDocument:
@@ -1049,7 +1058,7 @@ class TestPullAndPushDocument:
                                                self._before(shelf))
         assert ok, why
         assert len(shelf.tools) == 2 and shelf.ops[1]._tool is shelf.tools[0]
-        assert detail['notes'] == ['The replaced document tool was kept: 1 other operation(s) use it.']
+        assert detail['notes'] == ['The replaced document tool was kept: 1 other operation uses it.']
 
     def test_a_tool_edited_after_the_preview_is_refused_and_nothing_changes(self, from_json):
         cam, shelf = _world([tool('a')], [('Face', 0)])
@@ -1194,7 +1203,7 @@ class TestSaveLibrary:
     def test_a_save_that_loses_a_preset_value_is_a_failure(self, libraries):
         libraries.drop = ('v_c',)
         ok, why = library.save_library('cloud://Scratch.tools', NEW, [1])
-        assert not ok and "tool 1 ('6mm 3FL') re-read differently" in why
+        assert not ok and why == '6mm 3FL reads back differently from what was written.'
 
     def test_fields_a_save_fills_in_are_not_differences(self, libraries):
         libraries.fill = True
@@ -1217,7 +1226,7 @@ class TestSaveLibrary:
             return real(*args)
         monkeypatch.setattr(library, '_verify_saved', verify)
         ok, why = library.save_library(HUB, NEW, [1])
-        assert not ok and 'raised RuntimeError: verify blew up' in why and 'was restored' in why
+        assert not ok and '(RuntimeError: verify blew up)' in why and 'was restored' in why
         assert libraries.store[HUB] == OLD
 
     def test_a_failed_import_restores_the_snapshot_and_says_so(self, libraries):
@@ -1230,25 +1239,28 @@ class TestSaveLibrary:
     def test_a_write_that_lands_wrong_is_replaced_by_the_snapshot(self, libraries):
         libraries.import_corrupts = True
         ok, why = library.save_library(HUB, NEW, [1])
-        assert not ok and 'holds 1 tools, expected 2' in why and 'was restored' in why
+        assert not ok and 'holds 1 tools after the write; 2 were expected' in why
+        assert 'was restored' in why
         assert [c[0] for c in libraries.calls] == ['delete', 'import', 'delete', 'import']
         assert libraries.store[HUB] == OLD
 
     def test_a_library_deleted_and_not_restored_is_said_in_so_many_words(self, libraries):
         libraries.import_failures = 2
         ok, why = library.save_library(HUB, NEW, [1])
-        assert not ok and 'WAS DELETED AND IS NOT RESTORED' in why and HUB in why
+        assert not ok and 'was deleted and is not in the hub' in why and 'could not be restored' in why
+        assert app_data.library_label({}, HUB) in why and 'hub://' not in why
         assert HUB not in libraries.store
 
     def test_a_refused_delete_changes_nothing(self, libraries):
         libraries.delete_refuses = True
         ok, why = library.save_library(HUB, NEW, [1])
-        assert not ok and 'nothing was changed' in why and 'deleteAsset returned False' in why
+        assert not ok and 'Nothing was changed.' in why and 'Fusion did not delete the library.' in why
         assert libraries.calls == [('delete', HUB)] and libraries.store[HUB] == OLD
 
     def test_an_unreadable_hub_library_is_never_deleted(self, libraries):
         ok, why = library.save_library('hub://P3D Creations/zDev/Missing.hub', NEW, [1])
-        assert not ok and 'could not be read before replacing' in why and libraries.calls == []
+        assert not ok and 'could not be read before it was replaced' in why
+        assert libraries.calls == []
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1280,7 +1292,7 @@ class TestEnginesThroughTheirAdapters:
         shelf.remove_noop = True
         _page, results = self._clean(cam)
         assert [(r['row'], r['status']) for r in results] == [('c0', 'failed')]
-        assert results[0]['message'] == 'Fusion reported success but the tool is still in the library.'
+        assert results[0]['message'] == 'The tool is still in the document after the removal.'
 
     def test_dedupe_merges_into_the_kept_tool_chosen_and_renumbers(self, from_json):
         cam, shelf = _world([tool('a', number=5), tool('b', number=7),
@@ -1303,7 +1315,7 @@ class TestEnginesThroughTheirAdapters:
         lines = app_data.dedupe_results(report, state, list(decisions))
         assert report['ok'], report
         assert [(line['status'], line['message']) for line in lines] == [
-            ('done', 'Relinked to T5 6mm 3FL.'), ('done', 'Relinked to T5 6mm 3FL.'),
+            ('done', 'Moved to T5 6mm 3FL.'), ('done', 'Moved to T5 6mm 3FL.'),
             ('done', 'Removed from the document.'),
             ('done', 'Renumbered to T9. The replaced document tool was removed.')]
         guids = [t.data['guid'] for t in shelf.tools]

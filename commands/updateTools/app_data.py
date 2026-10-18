@@ -18,7 +18,7 @@ entry.py reads Fusion (operations, libraries, settings) and writes it; this modu
                         result line for every row that is skipped or refused before writing
     clean_view / clean_writes, dedupe_view / dedupe_decisions, preset_view / preset_check
                         the document-library views (Clean Unused Tools, Deduplicate Tools, Save
-                        preset) around the document_tools / presets engine rows
+                        Preset) around the document_tools / presets engine rows
 Values reach the page already formatted (fmt), so the page never re-derives a number. A card's
 'svg' is a key into the reply's 'svgs' map (Thumbs), so a drawing crosses to the page once.
 """
@@ -32,7 +32,7 @@ from . import machines, matching, plan, sync, toolrecord
 
 MODES = ('pull', 'push', 'audit', 'clean', 'dedupe', 'preset')
 SCOPES = ('document', 'selected', 'active')
-SCOPE_ROOT_LABELS = {'hub': 'Hub', 'cloud': 'Cloud', 'local': 'Local'}
+SCOPE_ROOT_LABELS = {'hub': 'Hub Libraries', 'cloud': 'Cloud', 'local': 'Local'}
 NO_MACHINE_KEY = ''
 NO_MACHINE_LABEL = 'No machine'
 
@@ -45,71 +45,166 @@ class PageError(ValueError):
 # Formatting
 # ---------------------------------------------------------------------------------------------
 def fmt(value):
-    """A value as the page shows it: floats to 6 significant digits, nothing as '(none)'."""
+    """A value as the page shows it: numbers to 6 significant digits, nothing as 'None'."""
     if value is None or value == '':
-        return '(none)'
+        return 'None'
     if isinstance(value, bool):
-        return 'yes' if value else 'no'
+        return 'Yes' if value else 'No'
     if isinstance(value, float):
         return f'{value:.6g}'
     if isinstance(value, (dict, list)):
-        return json.dumps(value, sort_keys=True)
+        return 'Set'
     return str(value)
+
+
+def _is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _with_unit(value, unit):
+    """fmt(value) followed by its unit when the value is a number: '6 mm', '9000 rpm'."""
+    return f'{fmt(value)} {unit}' if unit and _is_number(value) else fmt(value)
+
+
+def plural(n, one, many=None):
+    """'1 operation' / '2 operations'."""
+    return f"{n} {one if n == 1 else (many or one + 's')}"
+
+
+def _inch(tool_or_summary):
+    return str((tool_or_summary or {}).get('unit', '')).lower().startswith('inch')
 
 
 def _length(summary, key, unit_inch):
     value = summary.get(key)
-    if not isinstance(value, (int, float)) or isinstance(value, bool):
+    if not _is_number(value):
         return None
-    return f'{value / toolrecord.INCH:.4f} in' if unit_inch else f'{value:.3f} mm'
+    return f'{value / toolrecord.INCH:.6g} in' if unit_inch else f'{value:.6g} mm'
+
+
+#: summarize() length keys -> the label a tool card shows them under, in card order.
+FACT_LENGTHS = (('Diameter', 'diameter_mm'), ('Flute length', 'flute_length_mm'),
+                ('Length below holder', 'lbh_mm'), ('Overall length', 'overall_length_mm'),
+                ('Corner radius', 'corner_radius_mm'))
 
 
 def facts(summary):
-    """Short fact strings for a tool card, lengths in the tool's own unit."""
+    """Short fact strings for a tool card ('Diameter 6 mm', '3 flutes'), in the tool's own unit."""
     if not summary:
         return []
-    inch = str(summary.get('unit', '')).lower().startswith('inch')
+    inch = _inch(summary)
     out = []
     if summary.get('type'):
-        out.append(summary['type'])
-    for label, key in (('D', 'diameter_mm'), ('LOC', 'flute_length_mm'), ('LBH', 'lbh_mm'),
-                       ('OAL', 'overall_length_mm'), ('RE', 'corner_radius_mm')):
+        out.append(summary['type'][:1].upper() + summary['type'][1:])
+    for label, key in FACT_LENGTHS:
         text = _length(summary, key, inch)
         if text is not None and not (key == 'corner_radius_mm' and summary.get(key) == 0):
             out.append(f'{label} {text}')
-    if summary.get('flutes'):
-        out.append(f"{summary['flutes']} fl")
+    flutes = summary.get('flutes')
+    if _is_number(flutes) and flutes:
+        out.append(f"{flutes:g} {'flute' if flutes == 1 else 'flutes'}")
     if summary.get('number') is not None:
         out.append(f"T{summary['number']}")
     if summary.get('product_id'):
-        out.append(f"PID {summary['product_id']}")
+        out.append(f"Product ID {summary['product_id']}")
     if summary.get('vendor'):
         out.append(summary['vendor'])
     if summary.get('holder'):
-        out.append(f"holder {summary['holder']}")
+        out.append(f"Holder {summary['holder']}")
     if summary.get('presets'):
-        out.append('presets: ' + ', '.join(summary['presets']))
+        out.append('Presets: ' + ', '.join(summary['presets']))
     return out
 
 
-def change_rows(changes):
-    """Engine changes -> [{'group', 'label', 'field', 'before', 'after'}] with formatted values."""
-    return [{'group': c['group'], 'label': sync.GROUP_LABELS.get(c['group'], c['group']),
-             'field': c['field'], 'before': fmt(c['before']), 'after': fmt(c['after'])}
-            for c in changes]
+#: Tool JSON geometry key -> Fusion's field label. A key in toolrecord.LENGTH_KEYS is a length in
+#: the tool's unit; a key in ANGLE_KEYS is in degrees; any other is a count.
+GEOMETRY_LABELS = {
+    'DC': 'Diameter', 'LCF': 'Flute length', 'OAL': 'Overall length',
+    'LB': 'Length below holder', 'RE': 'Corner radius', 'NOF': 'Number of flutes',
+    'SFDM': 'Shaft diameter', 'TA': 'Taper angle', 'SIG': 'Tip angle', 'NT': 'Number of teeth',
+    'TP': 'Thread pitch', 'shoulder-length': 'Shoulder length',
+    'shoulder-diameter': 'Shoulder diameter', 'tip-diameter': 'Tip diameter',
+    'tip-length': 'Tip length', 'tip-offset': 'Tip offset',
+    'assemblyGaugeLength': 'Assembly gauge length', 'upper-radius': 'Upper radius',
+    'lower-radius': 'Lower radius', 'profile-radius': 'Profile radius',
+    'axial-distance': 'Axial distance', 'chamfer-width': 'Chamfer width',
+    'thread-tip-width': 'Thread tip width', 'thread-tip-radius': 'Thread tip radius',
+    'kerf-width': 'Kerf width', 'nozzle-diameter': 'Nozzle diameter',
+    'head-clearance': 'Head clearance',
+}
+ANGLE_KEYS = frozenset({'TA', 'SIG'})
+#: The other tool fields sync.apply records a change for -> Fusion's field label.
+TOOL_FIELDS = {
+    'type': 'Type', 'shaft': 'Shaft', 'BMC': 'Material', 'GRADE': 'Grade', 'holder': 'Holder',
+    'description': 'Description', 'comment': 'Comment', 'vendor': 'Vendor',
+    'product-id': 'Product ID', 'product-link': 'Product link', 'number': 'Number',
+    'length-offset': 'Length offset', 'diameter-offset': 'Diameter offset',
+}
 
 
-def clamp_rows(clamps):
-    """rpm.clamp_tool changes -> [{'name', 'line', 'expressions': [[field, before, after]]}]."""
+def field_label(field, inch):
+    """(label, unit) for a sync change field: 'geometry.DC' -> ('Diameter', 'mm'), 'comment',
+    'preset Slotting' (a preset added: its name), 'preset Slotting / v_f' -> ('Slotting: Cutting
+    feedrate', 'mm/min'), 'preset Slotting / expression tool_feedPlunge'. Unknown keys read as is."""
+    text = str(field or '')
+    if text.startswith('geometry.'):
+        key = text[len('geometry.'):]
+        if key in toolrecord.LENGTH_KEYS:
+            unit = 'in' if inch else 'mm'
+        else:
+            unit = 'deg' if key in ANGLE_KEYS else ''
+        return GEOMETRY_LABELS.get(key, key), unit
+    if text.startswith('preset '):
+        name, sep, key = text[len('preset '):].rpartition(' / ')
+        if not sep:
+            return key, ''
+        label, unit = preset_field(key, inch)
+        return f'{name}: {label}', unit
+    return TOOL_FIELDS.get(text, text), ''
+
+
+def change_rows(changes, inch=False):
+    """Engine changes -> [{'group', 'label', 'key', 'field', 'before', 'after'}]: 'field' is the
+    Fusion label (field_label), values formatted with the target tool's units ('inch'); a
+    structured value (the shaft profile) reads 'Changed'."""
+    out = []
+    for c in changes:
+        label, unit = field_label(c['field'], inch)
+        before, after = c['before'], c['after']
+        if isinstance(before, (dict, list)) or isinstance(after, (dict, list)):
+            before_text, after_text = ('None' if before is None else ''), 'Changed'
+        else:
+            before_text, after_text = _with_unit(before, unit), _with_unit(after, unit)
+        out.append({'group': c['group'], 'label': sync.GROUP_LABELS.get(c['group'], c['group']),
+                    'key': c['field'], 'field': label, 'before': before_text,
+                    'after': after_text})
+    return out
+
+
+def clamp_rows(clamps, inch=False):
+    """rpm.clamp_tool changes -> [{'name', 'line', 'expressions': [[label, before, after]]}]:
+    'Spindle speed 30000 -> 24000 rpm, Cutting feedrate 1200 -> 960 mm/min'."""
+    feed_label, feed_unit = preset_field('v_f', inch)
     out = []
     for c in clamps:
-        line = (f"{c['rpm_before']:.0f} -> {c['rpm_after']:.0f} rpm, feed "
-                f"{fmt(c['feed_before'])} -> {fmt(c['feed_after'])} "
-                f"(x{c['scale']:.3f}, chip load held)")
+        line = f"Spindle speed {c['rpm_before']:.0f} -> {c['rpm_after']:.0f} rpm"
+        if _is_number(c.get('feed_before')) and _is_number(c.get('feed_after')):
+            line += (f", {feed_label} {fmt(float(c['feed_before']))} -> "
+                     f"{fmt(float(c['feed_after']))} {feed_unit}")
         out.append({'name': c['name'], 'line': line,
-                    'expressions': [[f, fmt(b), fmt(a)] for f, (b, a) in
-                                    (c.get('expressions') or {}).items()]})
+                    'expressions': [[preset_field(f'expressions.{f}', inch)[0], fmt(b), fmt(a)]
+                                    for f, (b, a) in (c.get('expressions') or {}).items()]})
     return out
+
+
+def library_label(labels, url):
+    """A library's display path ({url: display}), else its url's path %-decoded: a result line
+    never shows a raw hub:// url."""
+    found = (labels or {}).get(url)
+    if found:
+        return found
+    scheme, sep, rest = str(url or '').partition('://')
+    return unquote(rest if sep else scheme)
 
 
 class Thumbs:
@@ -144,7 +239,7 @@ def _thumbs(svg_fn):
 
 def sentence(text):
     """An engine message as a sentence for the page: first letter upper case, a final period."""
-    text = fusion_words(str(text or '').strip())
+    text = str(text or '').strip()
     if not text:
         return ''
     text = text[0].upper() + text[1:]
@@ -223,7 +318,7 @@ def choose_operations(op_rows, scope, operation_ids=(), setup_ids=(), machine_ke
     document is noted, never guessed at.
     """
     if scope not in SCOPES:
-        raise PageError(f'unknown scope {scope!r}; expected one of {SCOPES}')
+        raise PageError(f'Unknown scope {scope!r}; expected one of {SCOPES}.')
     notes = []
     if scope == 'document':
         setups = {str(s) for s in setup_ids or ()}
@@ -236,8 +331,9 @@ def choose_operations(op_rows, scope, operation_ids=(), setup_ids=(), machine_ke
     by_id = {str(r['ref']): r for r in op_rows}
     missing = [i for i in wanted if i not in by_id]
     if missing:
-        notes.append(f"{len(missing)} selected operation(s) are no longer in the document "
-                     f"(id {', '.join(missing)})")
+        notes.append(f"{plural(len(missing), 'selected operation')} "
+                     f"{'is' if len(missing) == 1 else 'are'} no longer in the document. "
+                     'Select Refresh.')
     seen = set()
     rows = []
     for i in wanted:
@@ -316,8 +412,8 @@ def machine_suggestions(op_rows, pairs, settings):
     suggestion: {'key', 'label', 'folders': [{'id', 'name', 'score', 'reason'}], 'line',
                  'text'}
     'folders' is the confident top (machines.confident; several on a tie, [] when nothing is
-    confident). 'text' is the line the page shows above the tree ('Suggested: Datron - name
-    matches the vendor'); 'line' names the machine instead, for one line per machine.
+    confident). 'text' is the line the page shows above the tree ('Suggested folder: Datron
+    (folder name matches the machine vendor).'); 'line' names the machine, one line per machine.
     A setup without a machine has no entry: there is nothing to match it by.
     """
     folders = machine_folders(pairs)
@@ -333,15 +429,17 @@ def machine_suggestions(op_rows, pairs, settings):
         best = [{'id': m, 'name': names[m], 'score': score, 'reason': why}
                 for m, score, why in machines.confident(ranked)]
         if best:
-            found = '; '.join(f"{f['name']} - {f['reason']}" for f in best)
+            found = '; '.join(f"{f['name']} ({f['reason']})" for f in best)
             if len(best) > 1:
-                found += ' (equal match)'
-            text, line = f'Suggested: {found}', f'{label}: {found}'
+                text = f'Suggested folders, an equal match: {found}.'
+                line = f'{label}: {found}, an equal match.'
+            else:
+                text, line = f'Suggested folder: {found}.', f'{label}: {found}.'
         else:
-            line = f'No machine folder matches {label}'
+            line = f'No machine folder matches {label}.'
             if ranked:
-                line += f'. Closest: {names[ranked[0][0]]} - {ranked[0][2]}'
-            text = line + '. Select a library, or set match terms in Settings > Tool Sync.'
+                line += f' Closest: {names[ranked[0][0]]} ({ranked[0][2]}).'
+            text = line + ' Select a library, or set match terms in Settings > Tool Sync.'
         out[key] = {'key': key, 'label': label, 'folders': best, 'line': line, 'text': text}
     return out
 
@@ -375,18 +473,19 @@ def suggestion_notes(suggestion, urls, library_labels):
     if not outside:
         return []
     folders = ', '.join(machines.folder_name(m) for m in suggestion['folders'])
-    picked = ', '.join(library_labels.get(u, u) for u in outside)
-    return [f'{len(outside)} selected library(ies) are outside the suggested machine folder '
-            f'({folders}): {picked}']
+    picked = ', '.join(library_label(library_labels, u) for u in outside)
+    verb = 'is' if len(outside) == 1 else 'are'
+    return [f"{plural(len(outside), 'selected library', 'selected libraries')} {verb} outside "
+            f'the suggested machine folder {folders}: {picked}.']
 
 
 # ---------------------------------------------------------------------------------------------
 # Operation-dialog buttons and right-click entries: what opens directly
 # ---------------------------------------------------------------------------------------------
 #: Fusion's fixed operation-dialog labels and what Tool Sync does for each.
-DIALOG_BUTTONS = (('Select Assembly...', 'Update tool from library'),
-                  ('Get Cutting Data', 'Save preset'))
-ROUTE_TITLES = {'pull': 'Update tool from library', 'preset': 'Save preset'}
+DIALOG_BUTTONS = (('Select Assembly...', 'Update Tool from Library'),
+                  ('Get Cutting Data', 'Save Preset'))
+ROUTE_TITLES = {'pull': 'Update Tool from Library', 'preset': 'Save Preset'}
 
 
 def _tree_libraries(nodes, machine_ids=None):
@@ -432,7 +531,7 @@ def dialog_route(preselect, facts_out, suggestions, tree, remembered=None):
         if len(ops) == 1:
             route.update(view='preset', auto_plan=True)
         else:
-            route['note'] = f'{len(ops)} operations are selected. Save preset works on one operation.'
+            route['note'] = f'{len(ops)} operations are selected. Save Preset works on one operation.'
         return route
     keys = []
     for o in ops:
@@ -494,12 +593,13 @@ def pull_plan(op_rows, all_op_rows, library_tools, method, svg_fn=None):
         for cand in row['candidates']:
             card = _card(cand['json'], cand['summary'], thumbs)
             notes = []
-            if cand['presets_missing']:
-                notes.append('The library tool has no preset ' + ', '.join(
-                    repr(p) for p in cand['presets_missing']) + ". The document tool's preset of "
-                    'that name is kept.')
+            missing = cand['presets_missing']
+            if missing:
+                notes.append(f"The library tool has no {'preset' if len(missing) == 1 else 'presets'} "
+                             + ', '.join(missing) + ". The document tool's preset of that name "
+                             'is kept.')
             card.update({'ref': str(cand['ref']), 'changes': change_rows(
-                [c for g in sync.GROUPS for c in cand['changes'].get(g, [])]),
+                [c for g in sync.GROUPS for c in cand['changes'].get(g, [])], _inch(row['tool'])),
                 'refused': _refused(cand['refused']), 'notes': notes})
             candidates.append(card)
         page.append({'id': row_id, 'status': row['status'], 'left': left,
@@ -515,24 +615,12 @@ def _groups(raw):
 
 
 def result_line(row_id, status, message, ref=None, target=''):
-    return {'row': row_id, 'ref': ref, 'status': status, 'message': fusion_words(message),
+    return {'row': row_id, 'ref': ref, 'status': status, 'message': str(message or ''),
             'target': target}
 
 
-#: Engine refusals (sync / plan) still say 'untick'; the page uses Fusion's wording.
-_WORDING = (('untick ', 'clear '), ('Untick ', 'Clear '), (' ticked', ' selected'))
-
-
-def fusion_words(text):
-    """An engine message in the page's wording ('untick Presets' -> 'clear Presets')."""
-    text = str(text or '')
-    for old, new in _WORDING:
-        text = text.replace(old, new)
-    return text
-
-
 def _refused(refused):
-    return {group: fusion_words(why) for group, why in (refused or {}).items()}
+    return {group: str(why) for group, why in (refused or {}).items()}
 
 
 NOT_IN_PLAN = 'Not in the current preview. Select Preview again.'
@@ -548,7 +636,7 @@ def pull_writes(payload, state):
     results: one line for each row decided before any write (skipped / failed)
     """
     if state.get('mode') != 'pull':
-        raise PageError('The preview is not a Pull. Select Preview again.')
+        raise PageError('The preview is not Update from Library. Select Preview again.')
     replace_in = payload.get('replace_in') or 'selected'
     if replace_in not in ('all', 'selected'):
         raise PageError(f"unknown replace_in {replace_in!r}; expected 'all' or 'selected'")
@@ -565,10 +653,10 @@ def pull_writes(payload, state):
             continue
         groups, unknown = _groups(decision.get('groups'))
         if unknown:
-            results.append(result_line(row_id, 'failed', f'Unknown group(s) {unknown}.', chosen))
+            results.append(result_line(row_id, 'failed', f'Unknown fields {unknown}.', chosen))
             continue
         if not groups:
-            results.append(result_line(row_id, 'skipped', 'Nothing selected to sync.', chosen))
+            results.append(result_line(row_id, 'skipped', 'No fields are selected.', chosen))
             continue
         after, why = plan.resolve_pull(row, chosen, groups)
         if after is None:
@@ -616,8 +704,8 @@ def push_sources(entries, use_operation_values):
             continue
         preset_name = entry.get('preset') or ''
         if not preset_name:
-            src['notes'].append(f"Operation '{entry.get('name', '')}' uses no preset. Its "
-                                'cutting values are not pushed.')
+            src['notes'].append(f"Operation {entry.get('name', '')} uses no preset, so its cutting "
+                                'values are not copied to the library.')
             continue
         key = sync.preset_key(preset_name)
         base = next((p for p in toolrecord.presets(tool)
@@ -630,12 +718,13 @@ def push_sources(entries, use_operation_values):
             src['edited'][key] = (entry.get('name', ''), edited)
         elif not sync.same_value(_comparable_preset(held[1]), _comparable_preset(edited)):
             src['presets_refused'] = (
-                f"Operations '{held[0]}' and '{entry.get('name', '')}' give preset "
-                f"'{preset_name}' different cutting values. Push from one operation, or clear "
-                'Presets.')
+                f"Operations {held[0]} and {entry.get('name', '')} have different cutting values "
+                f'for preset {preset_name}, so the preset is not copied to the library. Update '
+                'the library from one operation, or clear Presets.')
     out = []
     for src in sources.values():
         tool = copy.deepcopy(src['original'])
+        src['inch'] = _inch(tool)
         changes = []
         if src['edited']:
             merged, changes = sync.merge_presets(toolrecord.presets(tool),
@@ -643,10 +732,13 @@ def push_sources(entries, use_operation_values):
             tool.setdefault('start-values', {})['presets'] = merged
         out.append({'guid': src['guid'], 'tool': tool, 'original': src['original'],
                     'operations': src['operations'], 'preset_changes': changes,
+                    'inch': src['inch'],
                     'presets_refused': src['presets_refused'], 'notes': src['notes']})
     if notes_without_tool and out:
-        out[0]['notes'].append(f"{len(notes_without_tool)} operation(s) without a tool were skipped: "
-                               + ', '.join(notes_without_tool))
+        n = len(notes_without_tool)
+        out[0]['notes'].append(f"{plural(n, 'operation')} without a tool "
+                               f"{'was' if n == 1 else 'were'} skipped: "
+                               + ', '.join(notes_without_tool) + '.')
     return out
 
 
@@ -661,7 +753,7 @@ def push_plan(sources, libraries, method, settings, library_labels, svg_fn=None,
     if method not in matching.METHODS:
         raise PageError(f'unknown match method {method!r}; expected one of {matching.METHODS}')
     thumbs = _thumbs(svg_fn)
-    page, state = [], {'mode': 'push', 'rows': {}}
+    page, state = [], {'mode': 'push', 'rows': {}, 'labels': dict(library_labels or {})}
     for n, src in enumerate(sources):
         row_id = f's{n}'
         engine = plan.plan_push(src['tool'], libraries, method, settings, src['presets_refused'])
@@ -670,22 +762,26 @@ def push_plan(sources, libraries, method, settings, library_labels, svg_fn=None,
         left = _card(src['tool'], summary, thumbs)
         notes = list(src['notes'])
         if src['presets_refused']:
-            notes.append(fusion_words(src['presets_refused']))
+            notes.append(src['presets_refused'])
         left.update({'operations': [o['name'] for o in src['operations']],
-                     'preset_changes': change_rows(src['preset_changes']), 'notes': notes,
+                     'preset_changes': change_rows(src['preset_changes'],
+                                                   src.get('inch', _inch(src['original']))),
+                     'notes': notes,
                      'can_update_document': bool(src['preset_changes'])
                      and not src['presets_refused']})
         candidates = []
         for k, cand in enumerate(engine):
             card = _card(cand['before'], cand['summary'], thumbs)
+            inch = _inch(cand['before'])
             card.update({
-                'ref': str(k), 'library': library_labels.get(cand['url'], cand['url']),
+                'ref': str(k), 'library': library_label(library_labels, cand['url']),
                 'machine': cand['machine'], 'cap': cand['rpm_cap'],
                 'changes': change_rows([c for g in sync.GROUPS
-                                        for c in cand['changes'].get(g, [])]),
+                                        for c in cand['changes'].get(g, [])], inch),
                 'refused': _refused(cand['refused']),
-                'clamps': {'with_presets': clamp_rows(cand['rpm_changes']['with_presets']),
-                           'without_presets': clamp_rows(cand['rpm_changes']['without_presets'])},
+                'clamps': {'with_presets': clamp_rows(cand['rpm_changes']['with_presets'], inch),
+                           'without_presets': clamp_rows(cand['rpm_changes']['without_presets'],
+                                                         inch)},
                 'enabled': True, 'notes': _write_notes(note_fn, cand['url'])})
             candidates.append(card)
         page.append({'id': row_id, 'status': 'match' if engine else 'none', 'left': left,
@@ -698,9 +794,14 @@ def _write_notes(note_fn, url):
     return [sentence(note)] if note else []
 
 
-def _library_write(row_id, ref, url, index, before, after, name):
+def _library_write(row_id, ref, url, index, before, after, name, target):
     return {'row': row_id, 'ref': ref, 'url': url, 'index': index, 'before': before,
-            'after': after, 'name': name}
+            'after': after, 'name': name, 'target': target}
+
+
+def _target(name, labels, url):
+    """A library write's result-line target: 'tool in <library display path>'."""
+    return f'{name} in {library_label(labels, url)}'
 
 
 def push_writes(payload, state):
@@ -711,10 +812,11 @@ def push_writes(payload, state):
     document_writes: [{'row', 'tool', 'before': the document tool JSON the preview showed,
                       'operations'}] - one per source tool (guid), never one per operation.
     A library tool targeted by two rows in one Apply is written once; the second is refused,
-    because the two pushes would overwrite each other.
+    because the two updates would overwrite each other.
     """
     if state.get('mode') != 'push':
-        raise PageError('The preview is not a Push. Select Preview again.')
+        raise PageError('The preview is not Update Library. Select Preview again.')
+    labels = state.get('labels') or {}
     by_url, documents, results, targeted = {}, [], [], {}
     for decision in payload.get('rows') or []:
         row_id = str(decision.get('id'))
@@ -733,17 +835,18 @@ def push_writes(payload, state):
             ref = str(pick.get('ref'))
             k = _as_int(ref)
             if k is None or not 0 <= k < len(held['candidates']):
-                results.append(result_line(row_id, 'failed', f'Candidate {ref!r} is not in the preview.',
-                                       ref))
+                results.append(result_line(row_id, 'failed', 'The library tool is not in the '
+                                           'preview. Select Preview again.', ref))
                 continue
             cand = held['candidates'][k]
-            target = f"{cand['summary']['name']} in {cand['url']}"
+            target = _target(cand['summary']['name'], labels, cand['url'])
             if not pick.get('enabled'):
-                results.append(result_line(row_id, 'skipped', 'Not selected.', ref, target))
+                results.append(result_line(row_id, 'skipped', 'Not checked.', ref, target))
                 continue
             groups, unknown = _groups(pick.get('groups'))
             if unknown:
-                results.append(result_line(row_id, 'failed', f'Unknown group(s) {unknown}.', ref, target))
+                results.append(result_line(row_id, 'failed', f'Unknown fields {unknown}.', ref,
+                                           target))
                 continue
             after, why = plan.resolve_push(cand, src['tool'], groups)
             if after is None:
@@ -754,14 +857,14 @@ def push_writes(payload, state):
                 continue
             key = (cand['url'], cand['index'])
             if key in targeted:
-                results.append(result_line(row_id, 'failed', f'This library tool is also the target of '
-                                       f'row {targeted[key]}. Apply one at a time.', ref,
-                                       target))
+                results.append(result_line(row_id, 'failed', 'Another document tool also updates '
+                                           'this library tool. Clear one of them and try again.',
+                                           ref, target))
                 continue
             targeted[key] = row_id
             by_url.setdefault(cand['url'], []).append(_library_write(
                 row_id, ref, cand['url'], cand['index'], cand['before'], after,
-                cand['summary']['name']))
+                cand['summary']['name'], target))
     return by_url, documents, results
 
 
@@ -772,37 +875,38 @@ def audit_plan(libraries, settings, library_labels, svg_fn=None, note_fn=None):
     """(page rows, state): every tool whose presets exceed its machine folder's rpm cap; note_fn
     as in push_plan."""
     thumbs = _thumbs(svg_fn)
-    page, state = [], {'mode': 'audit', 'rows': {}}
+    page, state = [], {'mode': 'audit', 'rows': {}, 'labels': dict(library_labels or {})}
     for n, row in enumerate(plan.plan_rpm_audit(libraries, settings)):
         row_id = f'a{n}'
         state['rows'][row_id] = row
         card = _card(row['before'], row['summary'], thumbs)
-        card.update({'id': row_id, 'library': library_labels.get(row['url'], row['url']),
+        card.update({'id': row_id, 'library': library_label(library_labels, row['url']),
                      'machine': row['machine'], 'cap': row['rpm_cap'],
-                     'clamps': clamp_rows(row['rpm_changes']), 'enabled': True,
+                     'clamps': clamp_rows(row['rpm_changes'], _inch(row['before'])),
+                     'enabled': True,
                      'notes': _write_notes(note_fn, row['url'])})
         page.append(card)
     return page, state
 
 
 def audit_writes(payload, state):
-    """(library_writes {url: [write]}, results) for the ticked audit rows."""
+    """(library_writes {url: [write]}, results) for the checked audit rows."""
     if state.get('mode') != 'audit':
-        raise PageError('The preview is not an Audit. Select Preview again.')
-    by_url, results = {}, []
+        raise PageError('The preview is not Limit Spindle Speed. Select Preview again.')
+    by_url, results, labels = {}, [], state.get('labels') or {}
     for decision in payload.get('rows') or []:
         row_id = str(decision.get('id'))
         row = state['rows'].get(row_id)
         if row is None:
             results.append(result_line(row_id, 'failed', NOT_IN_PLAN))
             continue
-        target = f"{row['summary']['name']} in {row['url']}"
+        target = _target(row['summary']['name'], labels, row['url'])
         if not decision.get('enabled'):
-            results.append(result_line(row_id, 'skipped', 'Not selected.', None, target))
+            results.append(result_line(row_id, 'skipped', 'Not checked.', None, target))
             continue
         by_url.setdefault(row['url'], []).append(_library_write(
             row_id, None, row['url'], row['index'], row['before'], row['after'],
-            row['summary']['name']))
+            row['summary']['name'], target))
     return by_url, results
 
 
@@ -821,7 +925,7 @@ def merge_library_writes(stored_json, writes):
     indices, refused = [], []
     for write in writes:
         index = write['index']
-        target = f"{write['name']} in {write['url']}"
+        target = write.get('target') or _target(write['name'], {}, write['url'])
         if not 0 <= index < len(tools) or not sync.same_value(tools[index], write['before']):
             refused.append(result_line(write['row'], 'failed', 'The library tool changed since the '
                                    'preview. Select Preview again.', write['ref'], target))
@@ -831,11 +935,14 @@ def merge_library_writes(stored_json, writes):
     return out, indices, refused
 
 
+_SUMMARY_WORDS = (('done', 'updated'), ('failed', 'failed'), ('skipped', 'skipped'))
+
+
 def summary(results):
-    """'3 done, 1 failed, 2 skipped' for the page's status line."""
-    counts = {s: sum(1 for r in results if r['status'] == s) for s in ('done', 'failed', 'skipped')}
-    parts = [f'{n} {s}' for s, n in counts.items() if n]
-    return ', '.join(parts) if parts else 'Nothing to apply'
+    """'3 updated, 1 failed, 2 skipped' for the page's status line."""
+    counts = [(word, sum(1 for r in results if r['status'] == s)) for s, word in _SUMMARY_WORDS]
+    parts = [f'{n} {word}' for word, n in counts if n]
+    return ', '.join(parts) if parts else 'Nothing was applied'
 
 
 # ---------------------------------------------------------------------------------------------
@@ -883,8 +990,8 @@ def clean_view(engine_rows, doc_tools, svg_fn=None):
         index, guid = row.get('index'), row.get('guid', '')
         tool_json = by_index.get(index)
         if tool_json is None or tool_json.get('guid', '') != guid:
-            notes.append(f'Tool {guid or index!r} from the clean plan is no longer in the document '
-                         'tool library and is not listed.')
+            notes.append('A tool the preview found is no longer in the document tool library and '
+                         'is not listed.')
             continue
         row_id = f'c{n}'
         removable = row.get('status') == 'unused' and row.get('enabled') is True
@@ -909,7 +1016,7 @@ def clean_writes(payload, state):
         if held is None:
             results.append(result_line(row_id, 'failed', NOT_IN_PLAN))
         elif not decision.get('enabled'):
-            results.append(result_line(row_id, 'skipped', 'Not selected.', None, held['name']))
+            results.append(result_line(row_id, 'skipped', 'Not checked.', None, held['name']))
         elif not held['removable']:
             results.append(result_line(row_id, 'failed', USAGE_UNKNOWN, None, held['name']))
         else:
@@ -963,12 +1070,13 @@ def clean_results(targets, removed, failed):
             out.append(result_line(t['row'], 'failed', sentence(why[t['guid']])
                                    or 'Not removed.', None, t['name']))
         else:
-            out.append(result_line(t['row'], 'failed', 'The removal reported no result for this '
-                                   'tool.', None, t['name']))
+            out.append(result_line(t['row'], 'failed', 'Fusion reported no result for this '
+                                   'tool. Select Preview to read the document tools again.', None,
+                                   t['name']))
     for f in failed or ():
         if f.get('lost'):
             out.append(result_line('', 'failed', sentence(f.get('why')), None,
-                                   f.get('name') or f.get('guid', '')))
+                                   f.get('name') or '(unnamed tool)'))
     return out
 
 
@@ -1024,8 +1132,8 @@ def dedupe_view(engine_rows, doc_tools, svg_fn=None):
             held[m['guid']] = tool_json
             titles[m['guid']] = f"{cols['number']} {cols['title']}".strip()
         if kind not in ('identical', 'near') or len(held) != len(members) or len(held) < 2:
-            notes.append(f'Duplicate group {key} no longer matches the document tools and is not '
-                         'listed. Select Preview again.')
+            notes.append('A group of duplicate tools no longer matches the document tools and is '
+                         'not listed. Select Preview again.')
             continue
         if kind == 'identical':
             keep, enabled = row['keep']['guid'], bool(row.get('enabled'))
@@ -1069,14 +1177,15 @@ def dedupe_decisions(payload, state, numbers):
             results.append(result_line(row_id, 'failed', f'Unknown action {action!r}.'))
             continue
         if action == 'skip':
-            results.append(result_line(row_id, 'skipped', 'Not changed (no resolution selected).'))
+            results.append(result_line(row_id, 'skipped', 'Not changed: neither Merge into nor '
+                                       'Renumber is selected.'))
             continue
         identical = held['kind'] == 'identical'
         if action == 'merge':
             keep = str(decision.get('keep') or held['keep'] or '')
             if keep not in held['tools']:
-                results.append(result_line(row_id, 'failed', f'Tool {decision.get("keep")!r} is '
-                                           'not in this group. Select the tool to keep.'))
+                results.append(result_line(row_id, 'failed', 'The tool to keep is not in this '
+                                           'group. Select Preview again.'))
             elif identical and not held['enabled']:
                 results.append(result_line(row_id, 'failed', 'Which operations use a tool of this '
                                            'group could not be read, so it is not merged.'))
@@ -1095,9 +1204,9 @@ def dedupe_decisions(payload, state, numbers):
             guid, raw = next(iter(wanted.items()))
             number, title = _as_int(raw), held['titles'].get(guid, str(guid))
             if guid not in held['tools']:
-                why = f'Tool {guid!r} is not in this group.'
+                why = 'The tool to renumber is not in this group. Select Preview again.'
             elif number is None or number <= 0:
-                why = f'{title}: enter a positive tool number, not {raw!r}.'
+                why = f'{title}: enter a tool number greater than 0, not {raw}.'
             elif number in numbers or number in taken:
                 why = f'{title}: tool number {number} is already in use.'
         if why:
@@ -1129,7 +1238,8 @@ def dedupe_results(report, state, decided_rows):
     """library.apply_dedupe's report as result lines: one per operation relinked, tool removed or
     kept, renumber and error, plus a failure for each decided row the report says nothing about."""
     if not isinstance(report, dict):
-        report = {'errors': [{'row': r, 'why': f'Unreadable result: {fmt(report)}'}
+        report = {'errors': [{'row': r, 'why': 'Fusion returned a result Tool Sync cannot read. '
+                                               'Select Preview to read the document tools again.'}
                              for r in decided_rows]}
 
     def title(row_id, guid):
@@ -1144,12 +1254,13 @@ def dedupe_results(report, state, decided_rows):
         keep = title(row_id, merge.get('keep_guid'))
         for op in merge.get('operations') or ():
             if op.get('ok'):
-                out.append(result_line(row_id, 'done', joined(f'Relinked to {keep}.',
+                out.append(result_line(row_id, 'done', joined(f'Moved to {keep}.',
                                                               sentence(op.get('why'))),
                                        None, op.get('operation', '')))
             else:
                 out.append(result_line(row_id, 'failed', sentence(op.get('why'))
-                                       or 'The relink failed.', None, op.get('operation', '')))
+                                       or 'The operation could not be moved.', None,
+                                       op.get('operation', '')))
         for r in merge.get('removed') or ():
             out.append(result_line(row_id, 'done', 'Removed from the document.', None,
                                    title(row_id, r.get('guid'))))
@@ -1165,7 +1276,7 @@ def dedupe_results(report, state, decided_rows):
                 *((r.get('detail') or {}).get('notes') or ())), None, target))
         else:
             out.append(result_line(row_id, 'failed', sentence(r.get('why'))
-                                   or 'The renumber failed.', None, target))
+                                   or 'The tool could not be renumbered.', None, target))
     for e in report.get('errors') or ():
         out.append(result_line(str(e.get('row', '')), 'failed', sentence(e.get('why'))
                                or 'The group could not be applied.'))
@@ -1179,9 +1290,10 @@ def dedupe_results(report, state, decided_rows):
 
 
 # ---------------------------------------------------------------------------------------------
-# Save preset (Get Cutting Data): an operation's cutting values into its tool's preset
+# Save Preset (Get Cutting Data): an operation's cutting values into its tool's preset
 # ---------------------------------------------------------------------------------------------
-#: Preset key -> (Fusion's field label, unit for an inch tool, unit for a mm tool).
+#: Preset key -> (Fusion's field label, unit for an inch tool, unit for a mm tool). The one label
+#: table: presets.py and document_tools.py read it too.
 PRESET_FIELDS = {
     'n': ('Spindle speed', 'rpm', 'rpm'), 'n_ramp': ('Ramp spindle speed', 'rpm', 'rpm'),
     'v_c': ('Surface speed', 'ft/min', 'm/min'),
@@ -1202,18 +1314,22 @@ _PARAM_TO_KEY = dict(plan._PRESET_VALUE_KEYS, **plan._PRESET_TEXT_KEYS)
 def preset_field(field, inch):
     """(label, unit) for a diff field: a preset key ('v_f'), an operation parameter
     ('tool_feedCutting'), or either behind a path ('preset Slotting / v_f',
-    'expressions.tool_feedPlunge'). An expression has no unit; an unknown field reads as is."""
+    'expressions.tool_feedPlunge', 'expression tool_feedPlunge'). An expression has no unit; an
+    unknown field reads as its last part."""
     text = str(field or '')
     leaf = text.split('/')[-1].strip().split('.')[-1]
+    expression = 'expression' in text
+    if leaf.startswith('expression '):
+        leaf = leaf[len('expression '):]
     key = _PARAM_TO_KEY.get(leaf, leaf)
-    label, inch_unit, mm_unit = PRESET_FIELDS.get(key, (text, '', ''))
-    if 'expressions' in text:
+    label, inch_unit, mm_unit = PRESET_FIELDS.get(key, (leaf, '', ''))
+    if expression:
         return f'{label} (expression)', ''
     return label, inch_unit if inch else mm_unit
 
 
 def blank_preset_plan():
-    """A Save preset plan in presets.plan_preset_save's shape while the new name is still blank."""
+    """A Save Preset plan in presets.plan_preset_save's shape while the new name is still blank."""
     return {'mode': 'new', 'name': '', 'target': None, 'preset': None, 'base': None, 'diff': [],
             'unchanged': False, 'notes': [], 'error': ''}
 
@@ -1223,11 +1339,11 @@ def _one_space(text):
 
 
 def preset_view(result, op_row, tool_json, svg_fn=None, requested=None):
-    """The Save preset view from presets.plan_preset_save's result.
+    """The Save Preset view from presets.plan_preset_save's result.
 
     requested: the page's choice, 'update' or 'new' (default: the plan's mode). A 'new' request
     whose name the engine resolves to an existing preset is a collision, never an overwrite.
-    {'operation': {'id', 'name', 'setup', 'machine', 'preset'}, 'tool': card, 'unit',
+    {'operation': {'id', 'name', 'setup', 'machine', 'preset'}, 'tool': card, 'unit': 'mm'|'in',
      'existing': [preset names], 'mode': requested, 'target': the preset name, 'unchanged',
      'collision', 'error', 'notes', 'diff': [{'key', 'label', 'before', 'after'}] (changed keys
      only, formatted by the engine), 'can_update', 'can_save', 'note'}
@@ -1263,21 +1379,21 @@ def preset_view(result, op_row, tool_json, svg_fn=None, requested=None):
                           'setup': op_row.get('setup', ''), 'machine': label,
                           'preset': op_row.get('preset', '')},
             'tool': _card(tool_json, tool_summary, _thumbs(svg_fn)),
-            'unit': 'inches' if inch else 'millimeters', 'existing': tool_summary['presets'],
+            'unit': 'in' if inch else 'mm', 'existing': tool_summary['presets'],
             'mode': requested, 'target': name, 'unchanged': unchanged, 'collision': collision,
             'error': error, 'notes': notes, 'diff': diff,
             'can_update': bool(op_row.get('preset')), 'can_save': can_save, 'note': note}
 
 
 def preset_request(data, op_row):
-    """(op preset name, new_name or None) for a Save preset plan request: an update needs the
+    """(op preset name, new_name or None) for a Save Preset plan request: an update needs the
     operation to use a preset; a new preset's name may still be blank (the view says so)."""
     action = data.get('preset_action') or ('update' if op_row.get('preset') else 'new')
     if action not in ('update', 'new'):
         raise PageError(f"Unknown preset action {action!r}; expected 'update' or 'new'.")
     if action == 'update':
         if not op_row.get('preset'):
-            raise PageError(f"Operation '{op_row.get('name', '')}' uses no preset. Select Save as "
+            raise PageError(f"Operation {op_row.get('name', '')} uses no preset. Select Save as "
                             'new preset.')
         return op_row['preset'], None
     return op_row.get('preset', ''), str(data.get('new_name') or '').strip()
@@ -1287,7 +1403,7 @@ def preset_check(payload, held):
     """The held preset plan when the page's Apply matches the previewed choice and it can be
     saved; else refuses. held: {'mode': 'preset', 'plan': engine result, 'action': requested}."""
     if held.get('mode') != 'preset':
-        raise PageError('The preview is not Save preset. Select Preview again.')
+        raise PageError('The preview is not Save Preset. Select Preview again.')
     result = held['plan']
     requested = held.get('action') or result.get('mode')
     if payload.get('action') != requested:

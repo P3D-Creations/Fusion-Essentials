@@ -34,7 +34,7 @@ import adsk.cam
 import adsk.core
 
 from ...lib import fusion360utils as futil
-from . import document_tools, sync
+from . import app_data, document_tools, sync
 
 LOCATIONS = (
     ('hub', 'HubLibraryLocation'),
@@ -68,14 +68,16 @@ def list_libraries(scopes=('hub', 'cloud', 'local')):
 
         def walk(url, depth, path):
             if depth > MAX_DEPTH or budget[0] <= 0:
-                notes.append(f'{scope}: stopped early at {path} (walk budget)')
+                notes.append(f'Not every library is listed: the search stopped at {path}. Select '
+                             'Refresh, or move libraries into fewer folders.')
                 return
             budget[0] -= 1
             try:
                 assets = list(libs.childAssetURLs(url))
                 folders = list(libs.childFolderURLs(url))
             except Exception as e:
-                notes.append(f'{scope}: could not read {path} ({e})')
+                futil.log(f'Tool sync: could not read {path} ({type(e).__name__}: {e})')
+                notes.append(f'{path} could not be read.')
                 return
             for asset in assets:
                 leaf = asset.leafName
@@ -147,10 +149,23 @@ def save_library(url_text, library_json, written_indices):
     try:
         lib = adsk.cam.ToolLibrary.createFromJson(json.dumps(library_json))
         if not libs.updateToolLibrary(url, lib):
-            return False, 'Fusion reported the library update failed'
+            return False, 'Fusion did not update the library.'
     except Exception as e:
-        return False, f'the library write raised {type(e).__name__}: {e}'
+        return False, _logged('The library could not be written.', e)
     return _verify_saved(url_text, library_json, written_indices)
+
+
+def _logged(text, error, then=''):
+    """'<text> (<Error>: <message>). <then> See the Text Commands window.' - the error is logged
+    too. text is one sentence; then, optional, follows it."""
+    futil.log(f'Tool sync: {text} {type(error).__name__}: {error}')
+    detail = f"{text.rstrip('.')} ({type(error).__name__}: {error})."
+    return ' '.join(p for p in (detail, then, 'See the Text Commands window.') if p)
+
+
+def _shown(url_text):
+    """A library url as a result line names it: its path, %-decoded."""
+    return app_data.library_label({}, url_text)
 
 
 def _import_hub(libs, url_text, library_json):
@@ -160,13 +175,13 @@ def _import_hub(libs, url_text, library_json):
         lib = adsk.cam.ToolLibrary.createFromJson(json.dumps(library_json))
         new_url = libs.importToolLibrary(lib, _url(folder), name)
     except Exception as e:
-        return False, f'importToolLibrary raised {type(e).__name__}: {e}'
+        return False, _logged('Fusion did not import the library.', e)
     if new_url is None:
-        return False, 'importToolLibrary returned no url'
+        return False, 'Fusion did not import the library.'
     landed = _safe(lambda: new_url.toString(), str(new_url))
     if not same_url(landed, url_text):
-        return False, (f'importToolLibrary created {landed!r}, not {url_text!r} - a library now '
-                       f'exists at {landed!r}')
+        return False, (f'Fusion imported the library as {_shown(landed)}, not '
+                       f'{_shown(url_text)}.')
     return True, ''
 
 
@@ -175,13 +190,13 @@ def _delete_hub(libs, url_text):
     try:
         answered = libs.deleteAsset(_url(url_text))
     except Exception as e:
-        answered, error = False, f'deleteAsset raised {type(e).__name__}: {e}'
+        answered, error = False, _logged('Fusion did not delete the library.', e)
     else:
-        error = '' if answered else 'Fusion refused to delete it (deleteAsset returned False)'
+        error = '' if answered else 'Fusion did not delete the library.'
     gone = load_library(url_text)[1] is None
     if gone:
         return True, ''
-    return False, error or 'deleteAsset returned True but the library still loads'
+    return False, error or 'The library still opens after Fusion deleted it.'
 
 
 def _save_hub_library(url_text, library_json, written_indices):
@@ -194,33 +209,34 @@ def _save_hub_library(url_text, library_json, written_indices):
     libs = tool_libraries()
     _, snapshot = load_library(url_text)
     if snapshot is None:
-        return False, 'the hub library could not be read before replacing it - nothing was changed'
+        return False, ('The hub library could not be read before it was replaced. Nothing was '
+                       'changed.')
     gone, why = _delete_hub(libs, url_text)
     if not gone:
-        return False, f'the hub library could not be replaced: {why} - nothing was changed'
-    ok, why = False, 'the write stopped before it finished'
-    restored, restore_why = False, 'not attempted'
+        return False, f'The hub library could not be replaced. {why} Nothing was changed.'
+    ok, why = False, 'The write stopped before it finished.'
+    restored, restore_why = False, 'The restore was not attempted.'
     try:
         try:
             ok, why = _import_hub(libs, url_text, library_json)
             if ok:
                 ok, why = _verify_saved(url_text, library_json, written_indices)
         except Exception as e:
-            ok, why = False, f'the write raised {type(e).__name__}: {e}'
+            ok, why = False, _logged('The write stopped.', e)
     finally:
         if not ok:
             try:
                 restored, restore_why = _restore_hub(libs, url_text, snapshot)
             except Exception as e:
-                restored, restore_why = False, f'the restore raised {type(e).__name__}: {e}'
+                restored, restore_why = False, _logged('The restore failed.', e)
     if ok:
         return True, ''
     if restored:
-        return False, (f'the hub library write failed ({why}); the library was restored from the '
-                       'copy read just before the write')
-    return False, (f'the hub library write failed ({why}) AND restoring it failed '
-                   f'({restore_why}): {url_text} WAS DELETED AND IS NOT RESTORED - its tools '
-                   'are not in the hub any more; re-create it from a backup or the document')
+        return False, (f'The hub library could not be written. {why} It was restored from the '
+                       'copy read before the write.')
+    return False, (f'The hub library could not be written. {why} It could not be restored. '
+                   f'{restore_why} {_shown(url_text)} was deleted and is not in the hub. Import '
+                   'it again from a backup, or update it again from the document.')
 
 
 def _restore_hub(libs, url_text, snapshot):
@@ -228,7 +244,7 @@ def _restore_hub(libs, url_text, snapshot):
     if load_library(url_text)[1] is not None:
         gone, why = _delete_hub(libs, url_text)
         if not gone:
-            return False, f'the failed write could not be removed: {why}'
+            return False, f'The failed write could not be removed. {why}'
     ok, why = _import_hub(libs, url_text, snapshot)
     if not ok:
         return False, why
@@ -240,16 +256,16 @@ def _verify_saved(url_text, library_json, written_indices):
     """Re-read a written library and compare the written tools. Returns (ok, why)."""
     _, stored = load_library(url_text)
     if stored is None:
-        return False, 'the library could not be re-read after writing'
+        return False, 'The library could not be read again after the write.'
     stored_tools = stored.get('data') or []
     wanted = library_json.get('data') or []
     if len(stored_tools) != len(wanted):
-        return False, (f'the re-read library holds {len(stored_tools)} tools, expected '
-                       f'{len(wanted)} - the write did not land as sent')
+        return False, (f'The library holds {len(stored_tools)} tools after the write; '
+                       f'{len(wanted)} were expected.')
     for index in written_indices:
         if not same_tool(stored_tools[index], wanted[index]):
-            return False, (f'tool {index} ({wanted[index].get("description", "")!r}) re-read '
-                           'differently from what was written')
+            name = wanted[index].get('description', '') or 'A tool'
+            return False, f'{name} reads back differently from what was written.'
     return True, ''
 
 
@@ -510,8 +526,8 @@ def _index_of(lib, guid):
     if len(hits) == 1:
         return hits[0], ''
     if not hits:
-        return None, f'tool {guid!r} is no longer in the document'
-    return None, f'{len(hits)} document tools share guid {guid!r} - refusing to guess'
+        return None, 'The tool is no longer in the document. Select Preview again.'
+    return None, 'Several document tools have the same ID, so the tool is not changed.'
 
 
 def _surplus(lib, guids_before):
@@ -552,8 +568,8 @@ def _remove_strays(cam, guids_before):
     if not targets:
         return [], []
     removed, failed = remove_document_tools(cam, targets)
-    return ([r['name'] or r['guid'] for r in removed],
-            [f"{f['name'] or f['guid']}: {f['why']}" for f in failed])
+    return ([r['name'] or '(unnamed tool)' for r in removed],
+            [f"{f['name'] or '(unnamed tool)'}: {f['why']}" for f in failed])
 
 
 def remove_document_tools(cam, indices):
@@ -588,20 +604,25 @@ def remove_document_tools(cam, indices):
             protected.append(tool_json.get('guid', ''))   # unknown usage: it must survive too
     for i in document_tools.removal_order(wanted):
         if not 0 <= i < len(before):
-            fail(i, '', f'index {i} is not in the document tool library ({len(before)} tools)')
+            fail(i, '', 'The tool is no longer in the document tool library. Select Preview '
+                        'again.')
             continue
         guid = guids_before[i]
         if not guid or guids_before.count(guid) != 1:
-            fail(i, guid, 'the tool has no unique guid, so its removal could not be verified')
+            fail(i, guid, 'The tool has no unique ID, so its removal cannot be verified. Not '
+                          'removed.')
             continue
         try:
             users = _operations_using(lib, lib.item(i))
         except Exception as e:
-            fail(i, guid, f'could not read which operations use it ({type(e).__name__}: {e})')
+            fail(i, guid, _logged('Which operations use the tool could not be read.', e,
+                                  'Not removed.'))
             continue
         if users:
-            fail(i, guid, f'used by {len(users)} operation(s): '
-                          + ', '.join(_safe(lambda: op.name, '?') for op in users))
+            n = len(users)
+            fail(i, guid, f"Used by {n} {'operation' if n == 1 else 'operations'}: "
+                          + ', '.join(_safe(lambda: op.name, '?') for op in users)
+                          + '. Not removed.')
             continue
         targets[i] = guid
     for i in sorted(targets, reverse=True):
@@ -609,12 +630,13 @@ def remove_document_tools(cam, indices):
         try:
             current = json.loads(lib.item(i).toJson()).get('guid', '')
             if current != guid:
-                reported[guid] = f'index {i} now holds {current!r}, not this tool - not removed'
+                reported[guid] = ('The document tool library changed during the removal. Not '
+                                  'removed. Select Preview again.')
                 continue
             if not lib.remove(i):
-                reported[guid] = 'Fusion reported the removal failed'
+                reported[guid] = 'Fusion did not remove the tool.'
         except Exception as e:
-            reported[guid] = f'remove raised {type(e).__name__}: {e}'
+            reported[guid] = _logged('The tool could not be removed.', e)
     check = document_tools.verify_removal(guids_before, _guids(lib), list(targets.values()),
                                           protected)
     index_of_target = {g: i for i, g in targets.items()}
@@ -622,10 +644,10 @@ def remove_document_tools(cam, indices):
         removed.append({'index': index_of_target[guid], 'guid': guid, 'name': names.get(guid, '')})
     for guid in check['still_there']:
         fail(index_of_target[guid], guid, reported.get(guid)
-             or 'Fusion reported success but the tool is still in the library')
+             or 'The tool is still in the document after the removal.')
     for guid in check['lost']:
         fail(guids_before.index(guid) if guid in guids_before else None, guid,
-             'this tool was not meant to be removed but is gone from the library', lost=True)
+             'This tool was not checked for removal but is no longer in the document.', lost=True)
     return removed, failed
 
 
@@ -661,11 +683,14 @@ def _restore_cutting(op, values0, expressions0):
         return True, '', restored
     parts = []
     for m in mismatches:
-        text = f"{m['param']} was {m['before']!r}, now {m['after']!r}"
+        label = app_data.preset_field(m['param'], False)[0]
+        text = f"{label} was {app_data.fmt(m['before'])}, now {app_data.fmt(m['after'])}"
         if m['param'] in errors:
-            text += f" (writing {expressions0.get(m['param'])!r} raised {errors[m['param']]})"
+            futil.log(f"Tool sync: writing {expressions0.get(m['param'])!r} to {m['param']} "
+                      f"raised {errors[m['param']]}")
+            text += f" (setting it to {expressions0.get(m['param'])} failed: {errors[m['param']]})"
         parts.append(text)
-    return False, 'cutting parameters could not be restored: ' + '; '.join(parts), restored
+    return False, 'The cutting values could not be kept: ' + '; '.join(parts) + '.', restored
 
 
 def relink_preserving(op, tool_index_or_json, preset_name, cam=None):
@@ -695,7 +720,7 @@ def relink_preserving(op, tool_index_or_json, preset_name, cam=None):
     try:
         if isinstance(tool_index_or_json, int) and not isinstance(tool_index_or_json, bool):
             if lib is None or not 0 <= tool_index_or_json < lib.count:
-                return False, f'document tool index {tool_index_or_json} does not exist', []
+                return False, 'The document tool is no longer in the document. Select Preview again.', []
             target = lib.item(tool_index_or_json)
             target_json = json.loads(target.toJson())
             op.tool = target
@@ -713,7 +738,7 @@ def relink_preserving(op, tool_index_or_json, preset_name, cam=None):
                 futil.log(f"Tool sync: {_safe(lambda: op.name, '')} relinked through toolJson "
                           f'(Tool.createFromJson: {first})')
     except Exception as e:
-        failures.append(f'setting the tool raised {type(e).__name__}: {e}')
+        failures.append(_logged('The tool could not be replaced in the operation.', e))
     tool_set = not failures
     ok, why, restored = _restore_cutting(op, values0, expressions0)
     if not ok:
@@ -724,11 +749,16 @@ def relink_preserving(op, tool_index_or_json, preset_name, cam=None):
             failures.append(link)
         shown = _safe(lambda: op.toolPreset.name, '') or ''
         if preset_name and _preset_key(shown) != _preset_key(preset_name):
-            notes.append(f"values preserved; preset shown as {shown or '(none)'!r} instead of "
-                         f'{preset_name!r} - selecting it would make Fusion clone the tool')
+            notes.append(_preset_shown_note(shown, preset_name))
     if failures:
-        return False, '; '.join(failures), restored
-    return True, '; '.join(notes), restored
+        return False, ' '.join(failures), restored
+    return True, ' '.join(notes), restored
+
+
+def _preset_shown_note(shown, wanted):
+    """The note when the operation shows another preset than the one its values came from."""
+    return (f"Cutting values kept. The operation shows preset {shown or 'None'}, not {wanted}. "
+            f'Selecting {wanted} in the operation makes Fusion copy the tool.')
 
 
 def _preset_key(name):
@@ -740,8 +770,7 @@ def _verify_link(op, lib, target, target_json, count_before):
     if target is not None:
         count_after = _safe(lambda: lib.count)
         if count_before is not None and count_after != count_before:
-            return ('Fusion added a document tool instead of linking the existing one '
-                    f'({count_before} -> {count_after} tools)')
+            return 'Fusion added a document tool instead of using the existing one.'
         try:
             users = _operations_using(lib, target)
         except Exception:
@@ -750,15 +779,15 @@ def _verify_link(op, lib, target, target_json, count_before):
             mine = str(_safe(lambda: op.operationId, ''))
             if any(str(_safe(lambda: u.operationId, '')) == mine for u in users):
                 return ''
-            return "the operation is not among the kept tool's users after the relink"
+            return 'The operation does not use the kept tool after the change.'
     count_after = _safe(lambda: lib.count) if lib is not None else None
     if count_before is not None and count_after is not None and count_after > count_before + 1:
-        return (f'Fusion filed {count_after - count_before} document tools for one relink '
-                '(a clone) - expected at most one')
+        return (f'Fusion added {count_after - count_before} document tools for one operation; '
+                'at most one was expected.')
     tool = _safe(lambda: op.tool)
     back = json.loads(tool.toJson()) if tool else {}
     if not back or not same_tool(back, target_json, ignore_guid=True):
-        return 'the operation reads back a different tool than was set'
+        return 'The operation reads back a different tool than the one set.'
     return ''
 
 
@@ -814,8 +843,8 @@ def _apply_merge(cam, merge):
         try:
             users = _operations_using(lib, lib.item(index))
         except Exception as e:
-            entry['failed'].append({'guid': guid, 'why': 'could not read which operations use it '
-                                                         f'({type(e).__name__}: {e})'})
+            entry['failed'].append({'guid': guid, 'why': _logged(
+                'Which operations use the tool could not be read.', e, 'Not merged.')})
             continue
         all_ok = True
         for op in users:
@@ -829,8 +858,8 @@ def _apply_merge(cam, merge):
                                         'ok': ok, 'why': why, 'restored': restored})
             all_ok = all_ok and ok
         if not all_ok:
-            entry['failed'].append({'guid': guid, 'why': 'kept: not every operation could be '
-                                                         'relinked to the kept tool'})
+            entry['failed'].append({'guid': guid, 'why': 'Kept: not every operation could be '
+                                                         'moved to the kept tool.'})
             continue
         index, why = _index_of(lib, guid)
         if index is None:
@@ -846,6 +875,7 @@ def _apply_merge(cam, merge):
 #: The refusal a document write gives when an operation's tool no longer reads as it did when the
 #: preview was made.
 TOOL_CHANGED = 'The tool changed after the preview. Select Preview again.'
+_GONE = 'The document tool is no longer in the document. Select Preview again.'
 
 
 def _write_detail():
@@ -863,18 +893,17 @@ def write_document_tool(cam, index, tool_json):
     """
     lib = cam.documentToolLibrary
     if not isinstance(index, int) or isinstance(index, bool) or not 0 <= index < lib.count:
-        return (False, f'document tool index {index!r} does not exist ({lib.count} tools)',
-                _write_detail())
+        return False, _GONE, _write_detail()
     tool = lib.item(index)
     guid = json.loads(tool.toJson()).get('guid', '')
     try:
         users = _operations_using(lib, tool)
     except Exception as e:
-        return (False, f'could not read which operations use it ({type(e).__name__}: {e})',
+        return (False, _logged('Which operations use the tool could not be read.', e),
                 _write_detail())
     if not users:
-        return (False, 'no operation uses this document tool, and Tool Sync writes a document '
-                       'tool only by relinking the operations that use it', _write_detail())
+        return (False, 'No operation uses this document tool. Tool Sync updates a document tool '
+                       'only through the operations that use it.', _write_detail())
     return relink_group(cam, users, tool_json, guid)
 
 
@@ -908,18 +937,20 @@ def relink_group(cam, ops, tool_json, old_guid):
         try:
             ok, why, restored = relink_preserving(op, target, preset, cam=cam)
         except Exception as e:
-            ok, why, restored = False, f'the relink raised {type(e).__name__}: {e}', []
+            ok, why, restored = False, _logged('The tool could not be replaced in the operation.',
+                                               e), []
         if ok and not _reads_as(op, tool_json):
-            ok, why = False, 'the operation reads back a different tool than was written'
+            ok, why = False, 'The operation reads back a different tool than the one written.'
         if n == 0:
             linked, find_why = _filed_entry(lib, guids_before, tool_json)
             if ok and linked is None:
-                ok, why = False, f'the document tool filed for it was not found ({find_why})'
+                futil.log(f'Tool sync: the new document tool was not found ({find_why})')
+                ok, why = False, 'The new document tool was not found. See the Text Commands window.'
             if not ok:
-                stop = 'not changed, because the first operation of this tool was not relinked'
+                stop = 'Not changed: the first operation of this tool could not be updated.'
         elif ok and not same_tool(json.loads(lib.item(linked).toJson()), tool_json,
                                   ignore_guid=True):
-            stop = 'not changed, because the new document tool no longer reads as written'
+            stop = 'Not changed: the new document tool does not read back as written.'
         rows.append({'operation': name, 'ok': ok, 'why': why, 'restored': restored})
     detail['operations'], detail['new_index'] = rows, linked
     bad = [r for r in rows if not r['ok']]
@@ -930,12 +961,13 @@ def relink_group(cam, ops, tool_json, old_guid):
     removed, failed = _remove_strays(cam, guids_before)
     detail['strays_removed'] = removed
     if removed:
-        detail['notes'].append(f'Removed {len(removed)} unused document tool(s) Fusion filed '
-                               'during the write: ' + ', '.join(removed) + '.')
-    detail['notes'] += [f'An unused document tool Fusion filed could not be removed: {w}.'
+        n = len(removed)
+        detail['notes'].append(f"Removed {n} unused document {'tool' if n == 1 else 'tools'} "
+                               'Fusion added during the update: ' + ', '.join(removed) + '.')
+    detail['notes'] += [f'An unused document tool Fusion added could not be removed: {w}'
                         for w in failed]
     if bad:
-        return False, '; '.join(f"{r['operation']}: {r['why']}" for r in bad), detail
+        return False, ' '.join(f"{r['operation']}: {r['why']}" for r in bad), detail
     return True, '', detail
 
 
@@ -954,16 +986,17 @@ def _retire_old(cam, old_guid, new_index, detail):
                                'not be read.')
         return
     if users:
-        detail['notes'].append(f'The replaced document tool was kept: {len(users)} other '
-                               'operation(s) use it.')
+        n = len(users)
+        detail['notes'].append(f"The replaced document tool was kept: {n} other "
+                               f"{'operation uses' if n == 1 else 'operations use'} it.")
         return
     removed, failed = remove_document_tools(cam, [hits[0]])
     if removed and not failed:
         detail['removed_old'] = True
         detail['notes'].append('The replaced document tool was removed.')
     else:
-        detail['notes'].append('The replaced document tool could not be removed: '
-                               + '; '.join(f['why'] for f in failed) + '.')
+        detail['notes'].append('The replaced document tool could not be removed. '
+                               + ' '.join(f['why'] for f in failed))
 
 
 def tool_changed(ops, plan_json):
@@ -990,7 +1023,8 @@ def write_planned_tool(cam, ops, tool_json, plan_json):
     (write_document_tool). Refuses, changing nothing, when any operation's tool no longer reads as
     plan_json. Returns (ok, why, detail)."""
     if not ops:
-        return False, 'no operation of this tool is in the document', _write_detail()
+        return False, 'No operation of this tool is in the document. Select Preview again.', \
+            _write_detail()
     if tool_changed(ops, plan_json):
         return False, TOOL_CHANGED, _write_detail()
     index, why = operation_tool_index(cam, ops[0])
@@ -1004,8 +1038,7 @@ def renumber_document_tool(cam, index, number):
     Returns (ok, why, detail)."""
     lib = cam.documentToolLibrary
     if not isinstance(index, int) or isinstance(index, bool) or not 0 <= index < lib.count:
-        return (False, f'document tool index {index!r} does not exist ({lib.count} tools)',
-                _write_detail())
+        return False, _GONE, _write_detail()
     before = json.loads(lib.item(index).toJson())
     return write_document_tool(cam, index, document_tools.renumbered(before, number))
 
@@ -1014,7 +1047,7 @@ def operation_tool_index(cam, op):
     """(index, '') of the document tool an operation uses (by guid), or (None, why)."""
     tool = _safe(lambda: op.tool)
     if tool is None:
-        return None, f"operation {_safe(lambda: op.name, '')!r} has no tool"
+        return None, f"Operation {_safe(lambda: op.name, '')} has no tool."
     guid = json.loads(tool.toJson()).get('guid', '')
     return _index_of(cam.documentToolLibrary, guid)
 
@@ -1034,6 +1067,5 @@ def write_operation_tool(cam, op, tool_json, preset_name=None):
     ok, why, detail = write_document_tool(cam, index, tool_json)
     shown = _safe(lambda: op.toolPreset.name, '') or ''
     if ok and preset_name and _preset_key(shown) != _preset_key(preset_name):
-        why = (f"values preserved; the operation shows preset {shown or '(none)'!r}, not the "
-               f'saved {preset_name!r} - selecting it would make Fusion clone the tool')
+        why = _preset_shown_note(shown, preset_name)
     return ok, why, detail

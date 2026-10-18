@@ -26,8 +26,9 @@
   A plan reply carries 'svgs' {key: svg}; a card's 'svg' is a key into it.
   Python may also push sendInfoToHTML('preselect', json) - the page then re-reads 'init'.
   'init' carries 'route' (app_data.dialog_route): an operation-dialog button or right-click entry
-  that opens straight into Update tool from library (Pull review) or Save preset.
-  A preset apply that succeeded replies 'next': {mode: 'push', operation_ids}, for Push to libraries.
+  that opens straight into Update Tool from Library (the pull review) or Save Preset.
+  A preset apply that succeeded replies 'next': {mode: 'push', operation_ids}, for Update Library Tools.
+  Tabs and modes: Update from Library = pull, Update Library = push, Limit Spindle Speed = audit.
 -->
 <style>
 :root {
@@ -70,19 +71,18 @@ th, td { padding: 3px 6px; border-bottom: 1px solid var(--line2); vertical-align
 
 header { position: sticky; top: 0; z-index: 5; background: var(--bg); border-bottom: 1px solid var(--line); }
 .titlebar { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; padding: 6px 12px 4px; }
-.titlebar h1 { font-size: 13px; margin: 0; font-weight: 600; }
 .spacer { flex: 1 1 auto; }
 .tabs { display: flex; flex-wrap: wrap; padding: 0 12px; gap: 0; }
 .tabs button { border: none; border-bottom: 2px solid transparent; border-radius: 0; background: none;
   padding: 4px 10px; min-height: 26px; }
 .tabs button.on { border-bottom-color: var(--accent); font-weight: 600; }
 
-main { padding: 10px 12px 72px; }
+main { padding: 10px 12px; }
 #view-title { font-size: 13px; font-weight: 600; margin: 0 0 6px; }
 .lines div { padding: 1px 0; }
 .section-head { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; margin: 2px 0 6px; }
 .section-head h2 { font-size: 12px; margin: 0; font-weight: 600; }
-#choose-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 10px;
+#choose-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr)); gap: 10px;
   align-items: start; }
 .group { background: var(--panel); border: 1px solid var(--line); min-width: 0; }
 .group-head { padding: 4px 8px; font-weight: 600; background: var(--head); border-bottom: 1px solid var(--line2);
@@ -108,8 +108,10 @@ legend { color: var(--muted); padding: 0 4px; }
 .tnode { padding-left: 14px; }
 .tnode.root { padding-left: 0; }
 .trow { display: flex; align-items: center; gap: 4px; padding: 1px 6px; }
-.trow:hover { background: var(--sel); }
+.trow:hover { background: var(--head); }
+.trow.on { background: var(--sel); }
 .caret { width: 14px; flex: 0 0 14px; text-align: center; color: var(--muted); cursor: pointer; user-select: none; }
+button.caret { border: none; background: none; padding: 0; min-height: 0; border-radius: 0; }
 .fname { font-weight: 600; cursor: pointer; }
 .marker { color: var(--muted); font-size: 11px; }
 
@@ -118,7 +120,7 @@ legend { color: var(--muted); padding: 0 4px; }
 .strip { display: grid; grid-template-columns: minmax(200px, 260px) minmax(0, 1fr); background: var(--panel);
   border: 1px solid var(--line); margin-bottom: 10px; }
 .strip > .left { padding: 8px; border-right: 1px solid var(--line2); min-width: 0; }
-.cands { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 8px; padding: 8px;
+.cands { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(260px, 100%), 1fr)); gap: 8px; padding: 8px;
   align-content: start; min-width: 0; }
 .cand { border: 1px solid var(--line2); padding: 6px 8px; min-width: 0; }
 .cand.picked { border-color: var(--accent); background: var(--sel); }
@@ -143,7 +145,7 @@ label.dis { opacity: .5; cursor: default; }
 .choices .opt { padding: 2px 0; align-items: center; }
 .diff { max-width: 640px; }
 
-#bar { position: fixed; left: 0; right: 0; bottom: 0; z-index: 6; background: var(--bg);
+#bar { position: sticky; bottom: 0; z-index: 6; background: var(--bg);
   border-top: 1px solid var(--line); padding: 6px 12px; display: flex; flex-wrap: wrap; gap: 6px 8px;
   align-items: center; }
 #msg { flex: 1 1 240px; color: var(--muted); }
@@ -161,17 +163,16 @@ label.dis { opacity: .5; cursor: default; }
 <body>
 <header>
   <div class="titlebar">
-    <h1>Tool Sync</h1>
     <span id="docname" class="muted"></span>
     <span class="spacer"></span>
-    <button id="btn-refresh" title="Read the document and its operations again">Refresh</button>
+    <button id="btn-refresh" title="Read the document and its operations again.">Refresh</button>
   </div>
   <nav class="tabs" role="tablist">
-    <button data-mode="pull" title="Update the document's tools from a Tool Library">Pull</button>
-    <button data-mode="push" title="Copy document tools and their presets to Tool Libraries">Push</button>
-    <button data-mode="audit" title="Clamp library presets to each machine folder's RPM limit">Audit RPM</button>
-    <button data-mode="clean" title="Remove document tools that no operation uses">Clean Unused Tools</button>
-    <button data-mode="dedupe" title="Merge or renumber duplicate document tools">Deduplicate Tools</button>
+    <button data-mode="pull" title="Update the document's tools from a Tool Library.">Update from Library</button>
+    <button data-mode="push" title="Update library tools from the document's tools and their presets.">Update Library</button>
+    <button data-mode="audit" title="Limit library presets to each machine folder's maximum spindle speed.">Limit Spindle Speed</button>
+    <button data-mode="clean" title="Remove document tools that no operation uses.">Clean Unused Tools</button>
+    <button data-mode="dedupe" title="Merge or renumber duplicate document tools.">Deduplicate Tools</button>
   </nav>
 </header>
 
@@ -187,22 +188,20 @@ label.dis { opacity: .5; cursor: default; }
     </div>
     <div id="choose-grid">
       <div class="group" id="grp-ops">
-        <div class="group-head">Operations</div>
+        <div class="group-head" title="Right-click an operation in the browser for Update Tool from Library, Update Tool in Library or Save Preset.">Operations</div>
         <div class="group-body">
           <div id="scope-opts"></div>
           <div id="ops-tools" class="row line"></div>
           <div id="ops-list" class="list"></div>
           <div id="ops-count" class="muted line"></div>
-          <div class="muted small line" id="entry-note">The two operation-dialog buttons carry Fusion's fixed labels (Select Assembly... = Update tool from library; Get Cutting Data = Save preset).</div>
-          <div class="muted small">Right-click an operation for Update Tool from Library, Push Tool to Library or Save Preset.</div>
         </div>
       </div>
       <div class="group" id="grp-libs">
         <div class="group-head"><span id="libs-title">Library</span><span id="libs-hint" class="muted"></span></div>
         <div class="group-body">
           <div class="row" style="margin-bottom:4px">
-            <input id="lib-filter" type="search" placeholder="Filter libraries" style="flex:1 1 160px">
-            <button id="btn-libs-refresh" title="Read the hub, cloud and local libraries again">Refresh</button>
+            <input id="lib-filter" type="search" placeholder="Search" aria-label="Search libraries" style="flex:1 1 160px">
+            <button id="btn-libs-refresh" title="Read the hub, cloud and local libraries again.">Refresh</button>
           </div>
           <div id="libs-suggest" class="lines muted"></div>
           <div id="lib-tree" class="list tree"></div>
@@ -215,14 +214,12 @@ label.dis { opacity: .5; cursor: default; }
         <div class="group-body">
           <div class="row"><label for="method">Match tools by</label><select id="method"></select></div>
           <div id="method-note" class="muted line"></div>
-          <fieldset><legend title="Initial selection. Change it per tool in the review.">Sync</legend>
+          <fieldset><legend title="Default for every tool. Change it per tool in the preview.">Copy</legend>
             <div id="group-defaults" class="checks"></div></fieldset>
-          <div class="muted small line">Tool number is cleared by default: library tools carry number 0.</div>
           <fieldset id="push-values"><legend>Preset values from</legend><div id="push-values-opts"></div></fieldset>
         </div>
       </div>
       <div class="group" id="grp-doc">
-        <div class="group-head" id="doc-title"></div>
         <div class="group-body"><div id="doc-desc" class="muted"></div></div>
       </div>
     </div>
@@ -244,7 +241,7 @@ label.dis { opacity: .5; cursor: default; }
 <div id="bar">
   <button id="btn-plan" class="default">Preview</button>
   <button id="btn-apply" class="default hidden">Apply</button>
-  <button id="btn-push-next" class="hidden" title="Continue to the Push review for this tool, with the preset already saved">Push to libraries</button>
+  <button id="btn-push-next" class="hidden" title="Continue to Update Library for this tool, with the preset already saved.">Update Library Tools</button>
   <span id="msg"></span>
   <button id="btn-close">Close</button>
 </div>
@@ -259,10 +256,10 @@ const MODE_INFO = {
   push: {ops: true, libs: 'many', match: true},
   audit: {ops: false, libs: 'many', match: false},
   clean: {ops: false, libs: false, match: false, doc: true, title: 'Clean Unused Tools',
-    desc: 'Lists the document tools that no operation uses. Changes are applied when you select Apply.',
+    desc: 'Lists the document tools that no operation uses.',
     needs: ['library.document_tool_usage', 'document_tools.plan_clean', 'library.remove_document_tools']},
   dedupe: {ops: false, libs: false, match: false, doc: true, title: 'Deduplicate Tools',
-    desc: 'Lists identical and similar document tools. Changes are applied when you select Apply.',
+    desc: 'Lists identical and similar document tools.',
     needs: ['library.document_tool_usage', 'document_tools.find_duplicates', 'document_tools.plan_dedupe',
       'library.apply_dedupe']},
 };
@@ -274,8 +271,8 @@ function missingEngine(mode) {
 const S = {
   init: null, mode: 'pull', view: 'main', route: null,
   scope: 'document',
-  ticked: new Set(),            // operation ids selected in the list ('selected' scope)
-  setups: null,                 // Set of selected setup ids ('document' scope filter)
+  checkedOps: new Set(),        // operation ids checked in the list ('selected' scope)
+  setups: null,                 // Set of checked setup ids ('document' scope filter)
   method: 'product_id', pushValues: 'operation',
   groupDefaults: {pull: new Set(), push: new Set()},
   pullLibrary: null, pushLibraries: new Set(), auditLibraries: new Set(),
@@ -317,9 +314,9 @@ function lateReply(was, m) {
     S.results = m;
     if (S.view === 'preset') { S.preset.next = m.next || null; renderPreset(); renderBar(); }
     else renderReview();
-    setMsg('Applied: ' + m.summary + '.', failed ? 'bad' : 'ok');
+    setMsg(m.summary + '.', failed ? 'bad' : 'ok');
   } else {
-    setMsg('An earlier Apply finished: ' + m.summary + '. Its results are in the Text Commands log.', failed ? 'bad' : 'ok');
+    setMsg('An earlier Apply finished: ' + m.summary + '. Its results are in the Text Commands window.', failed ? 'bad' : 'ok');
   }
 }
 
@@ -333,8 +330,8 @@ function call(action, payload) {
       if (pending[id]) {
         delete pending[id];
         late[id] = {action: action, planId: payload.plan_id};
-        resolve({ok: false, error: 'No reply from Fusion for ' + action + ' yet.' +
-          (action === 'apply' ? ' The results are shown here when they arrive.' : '') + ' See the Text Commands log.'});
+        resolve({ok: false, error: 'Fusion did not respond.' +
+          (action === 'apply' ? ' The results are shown here when they arrive.' : '') + ' See the Text Commands window.'});
       }
     }, TIMEOUT_MS);
     let r;
@@ -399,11 +396,14 @@ function thumb(key, small) {
   return box;
 }
 function factLine(facts) { return (facts && facts.length) ? h('div', {class: 'facts', text: facts.join(', ')}) : null; }
+const MACHINE_TIP = 'Machine folder. Set its maximum spindle speed in Settings > Tool Sync.';
+function capText(cap) { return 'Max ' + Math.round(cap) + ' rpm'; }
 function machineText(name, cap) {
   if (!name) return null;
-  return h('div', {class: 'muted', title: 'Machine folder. Set its RPM limit in Settings > Tool Sync.',
-    text: name + ' - ' + (cap ? ('max ' + Math.round(cap) + ' rpm') : 'no RPM limit')});
+  return h('div', {class: 'muted', title: MACHINE_TIP, text: cap ? name + ' - ' + capText(cap) : name});
 }
+// The tooltip of a field check box; '' for most.
+function groupTip(key) { return key === 'number' ? 'Not selected by default: library tools have number 0.' : ''; }
 const STATUS_WORD = {done: 'Done', failed: 'Failed', skipped: 'Skipped'};
 function noteLines(box, lines, kind) {
   (lines || []).forEach(t => box.appendChild(h('div', {class: kind || '', text: t})));
@@ -445,7 +445,7 @@ async function loadInit(refreshLibraries) {
   else S.setups = new Set([...ids.filter(i => S.setups.has(i)), ...ids.filter(i => !S._seen.has(i))]);
   ids.forEach(i => S._seen.add(i));
   const opIds = new Set(facts.operations.map(o => o.id));
-  S.ticked = new Set([...S.ticked].filter(i => opIds.has(i)));
+  S.checkedOps = new Set([...S.checkedOps].filter(i => opIds.has(i)));
   if (first) {
     S.open = new Set();
     r.libraries.tree.forEach(n => { S.open.add(n.id); n.children.forEach(c => { if (c.kind === 'folder') S.open.add(c.id); }); });
@@ -456,7 +456,7 @@ async function loadInit(refreshLibraries) {
     S.route = null; S.view = 'main';
     if (r.preselect.mode) S.mode = r.preselect.mode;
     S.scope = 'selected';
-    S.ticked = new Set((r.preselect.operation_ids || []).map(String));
+    S.checkedOps = new Set((r.preselect.operation_ids || []).map(String));
     S.plan = null; S.results = null; S.chooseCollapsed = false;
   }
   renderAll();
@@ -477,7 +477,7 @@ function applyRoute(route) {
   S.view = 'main';
   S.mode = 'pull';
   S.scope = 'selected';
-  S.ticked = new Set(route.operation_ids);
+  S.checkedOps = new Set(route.operation_ids);
   S.chooseCollapsed = false;
   if (route.library) {
     S.pullLibrary = route.library;
@@ -519,7 +519,8 @@ function renderNotes() {
   const b = clear($('notes'));
   if (!S.init) return;
   if (S.route && S.route.note && S.view === 'main') b.appendChild(h('div', {text: S.route.note}));
-  if (S.route) b.appendChild(h('div', {class: 'muted', text: 'Values are read from the operation as last saved. Select OK in the operation dialog before you apply.'}));
+  const fromDialog = S.init.preselect && S.init.preselect.source === 'operation_dialog';
+  if (S.route && fromDialog) b.appendChild(h('div', {class: 'muted', text: 'Values are read from the operation as last saved. Select OK in the operation dialog before you apply.'}));
   const info = MODE_INFO[S.mode];
   if (!S.init.document.has_cam && (S.view === 'preset' || info.ops || info.doc)) {
     b.appendChild(h('div', {class: 'warn', text: 'The active document has no Manufacture setups. Open a document with setups and select Refresh.'}));
@@ -532,10 +533,9 @@ function renderChooseState() {
   $('grp-match').classList.toggle('hidden', !info.match);
   $('grp-libs').classList.toggle('hidden', !info.libs);
   $('grp-doc').classList.toggle('hidden', !info.doc);
-  $('doc-title').textContent = info.title || '';
   const missing = missingEngine(S.mode);
   $('doc-desc').textContent = missing.length
-    ? (info.title + ' is not available in this build of Tool Sync (' + missing.join(', ') + ' is missing).')
+    ? (info.title + ' is not available in this version of Fusion-Essentials.')
     : (info.desc || '');
   $('choose-grid').classList.toggle('hidden', S.chooseCollapsed);
   $('btn-toggle-choose').classList.toggle('hidden', !S.plan);
@@ -551,8 +551,8 @@ function chooseSummary() {
   const libText = plural(libs, 'library', 'libraries');
   if (S.mode === 'audit') return libText;
   const scope = {document: 'All operations in ' + plural(S.setups ? S.setups.size : 0, 'setup'),
-    selected: plural(S.ticked.size, 'selected operation'), active: 'Browser selection'}[S.scope];
-  return scope + ', ' + libText + ', match by ' + methodLabel(S.method);
+    selected: plural(S.checkedOps.size, 'checked operation'), active: 'Browser selection'}[S.scope];
+  return scope + ', ' + libText + ', matched by ' + methodLabel(S.method);
 }
 function methodLabel(k) {
   const m = ((S.init && S.init.settings.methods) || []).find(x => x.key === k);
@@ -562,9 +562,9 @@ function methodLabel(k) {
 function renderScope() {
   const box = clear($('scope-opts'));
   const opts = [
-    ['document', 'All operations', 'Every operation in the selected setups'],
-    ['selected', 'Selected operations', 'The operations selected in the list below'],
-    ['active', 'Browser selection', 'The operations selected in the browser when you select Preview'],
+    ['document', 'All operations', 'Every operation in the checked setups.'],
+    ['selected', 'Checked operations', 'The operations checked in the list below.'],
+    ['active', 'Browser selection', 'The operations selected in the browser when you select Preview.'],
   ];
   box.appendChild(h('div', {class: 'row'}, opts.map(([v, label, tip]) => h('label', {class: 'opt', title: tip},
     h('input', {type: 'radio', name: 'scope', value: v, checked: S.scope === v,
@@ -574,7 +574,7 @@ function renderScope() {
 
 function opInScope(o) {
   if (S.scope === 'document') return S.setups.has(o.setup_id);
-  if (S.scope === 'selected') return S.ticked.has(o.id);
+  if (S.scope === 'selected') return S.checkedOps.has(o.id);
   return false;
 }
 
@@ -585,7 +585,7 @@ function renderOps() {
   const ops = S.init.facts.operations;
   if (S.scope === 'active') {
     clear(list); list.classList.add('hidden');
-    tools.appendChild(h('button', {text: 'Read Selection', title: 'Show the operations selected in the browser now', onclick: async () => {
+    tools.appendChild(h('button', {text: 'Read Selection', title: 'Show the operations selected in the browser now.', onclick: async () => {
       const r = await call('selection', {});
       if (!r.ok) { setMsg(r.error, 'bad'); return; }
       const names = ops.filter(o => r.operation_ids.includes(o.id)).map(o => o.name);
@@ -595,21 +595,21 @@ function renderOps() {
     return;
   }
   list.classList.remove('hidden');
-  tools.appendChild(h('input', {type: 'search', placeholder: 'Filter operations', value: S.opFilter, style: 'flex:1 1 140px',
+  tools.appendChild(h('input', {type: 'search', placeholder: 'Search', 'aria-label': 'Search operations', value: S.opFilter, style: 'flex:1 1 140px',
     oninput: e => { S.opFilter = e.target.value; renderOpsList(); }}));
   if (S.scope === 'selected') {
-    tools.appendChild(h('button', {text: 'Select Shown', title: 'Select every operation shown in the list', onclick: () => { visibleOps().forEach(o => S.ticked.add(o.id)); renderOpsList(); renderChooseState(); }}));
-    tools.appendChild(h('button', {text: 'Clear', title: 'Clear the operation selection', onclick: () => { S.ticked.clear(); renderOpsList(); renderChooseState(); }}));
-    tools.appendChild(h('button', {text: 'Add Browser Selection', title: 'Select the operations selected in the browser', onclick: async () => {
+    tools.appendChild(h('button', {text: 'Select Shown', title: 'Check every operation shown in the list.', onclick: () => { visibleOps().forEach(o => S.checkedOps.add(o.id)); renderOpsList(); renderChooseState(); }}));
+    tools.appendChild(h('button', {text: 'Clear', title: 'Clear every operation check box.', onclick: () => { S.checkedOps.clear(); renderOpsList(); renderChooseState(); }}));
+    tools.appendChild(h('button', {text: 'Add Browser Selection', title: 'Check the operations selected in the browser.', onclick: async () => {
       const r = await call('selection', {});
       if (!r.ok) { setMsg(r.error, 'bad'); return; }
-      r.operation_ids.forEach(i => S.ticked.add(String(i)));
-      setMsg(r.operation_ids.length ? (plural(r.operation_ids.length, 'operation') + ' added from the browser selection.') : 'No operations are selected in the browser.');
+      r.operation_ids.forEach(i => S.checkedOps.add(String(i)));
+      setMsg(r.operation_ids.length ? (plural(r.operation_ids.length, 'operation') + ' checked from the browser selection.') : 'No operations are selected in the browser.');
       renderOpsList(); renderChooseState();
     }}));
   } else {
     const all = S.init.facts.setups.every(s => S.setups.has(s.id));
-    tools.appendChild(h('button', {text: all ? 'Clear All' : 'Select All', title: 'Setups to include', onclick: () => {
+    tools.appendChild(h('button', {text: all ? 'Clear All' : 'Select All', title: 'Select or clear every setup.', onclick: () => {
       S.setups = all ? new Set() : new Set(S.init.facts.setups.map(s => s.id)); renderOpsList(); renderChooseState(); }}));
   }
   renderOpsList();
@@ -645,22 +645,22 @@ function renderOpsList() {
         if (e.target.checked) S.setups.add(setup.id); else S.setups.delete(setup.id); renderOpsList(); renderChooseState(); }}),
         h('span', {class: 'name', text: setup.name || '(unnamed setup)'}));
     } else {
-      const n = ops.filter(o => S.ticked.has(o.id)).length;
+      const n = ops.filter(o => S.checkedOps.has(o.id)).length;
       const box = h('input', {type: 'checkbox', checked: ops.length > 0 && n === ops.length, disabled: !ops.length,
-        title: 'Select every operation in this setup', onchange: e => {
-          ops.forEach(o => e.target.checked ? S.ticked.add(o.id) : S.ticked.delete(o.id)); renderOpsList(); renderChooseState(); }});
+        title: 'Check every operation in this setup.', onchange: e => {
+          ops.forEach(o => e.target.checked ? S.checkedOps.add(o.id) : S.checkedOps.delete(o.id)); renderOpsList(); renderChooseState(); }});
       box.indeterminate = n > 0 && n < ops.length;
       head = h('label', {class: 'opt'}, box, h('span', {class: 'name', text: setup.name || '(unnamed setup)'}));
     }
     block.appendChild(head);
     block.appendChild(h('div', {class: 'sub', text: setup.machine}));
     list.appendChild(block);
-    if (!ops.length) list.appendChild(h('div', {class: 'op muted', text: 'No operations'}));
+    if (!ops.length) list.appendChild(h('div', {class: 'op muted', text: 'No operations.'}));
     ops.forEach(o => {
       const body = h('span', {}, h('div', {text: o.name}), h('div', {class: 'tool', text: toolText(o)}));
       if (S.scope === 'selected') {
-        list.appendChild(h('label', {class: 'op'}, h('input', {type: 'checkbox', checked: S.ticked.has(o.id), onchange: e => {
-          if (e.target.checked) S.ticked.add(o.id); else S.ticked.delete(o.id); renderOpsList(); renderChooseState(); }}), body));
+        list.appendChild(h('label', {class: 'op'}, h('input', {type: 'checkbox', checked: S.checkedOps.has(o.id), onchange: e => {
+          if (e.target.checked) S.checkedOps.add(o.id); else S.checkedOps.delete(o.id); renderOpsList(); renderChooseState(); }}), body));
       } else {
         list.appendChild(h('div', {class: 'op' + (opInScope(o) ? '' : ' out')}, body));
       }
@@ -763,7 +763,7 @@ function renderSuggestion() {
   if (!s) return;
   s.lines.forEach(t => box.appendChild(h('div', {text: t})));
   if (s.folders.length && !picksMatch(s)) {
-    box.appendChild(h('div', {}, h('button', {class: 'link', title: 'Select the libraries in the suggested machine folder',
+    box.appendChild(h('div', {}, h('button', {class: 'link', title: 'Select the libraries in the suggested machine folder.',
       text: 'Use Suggested', onclick: () => syncSuggestion(true)})));
   }
 }
@@ -803,27 +803,28 @@ function renderNode(node, q, root, suggested) {
       ? h('input', {type: 'checkbox', checked: pickedSet().has(node.url), onchange: e => {
           touchLibs(); if (e.target.checked) pickedSet().add(node.url); else pickedSet().delete(node.url); renderLibs(); renderChooseState(); }})
       : h('input', {type: 'radio', name: 'pull-lib', checked: S.pullLibrary === node.url, onchange: () => { touchLibs(); S.pullLibrary = node.url; renderLibs(); renderChooseState(); }});
-    return h('div', {class: 'tnode'}, h('label', {class: 'trow', title: node.path},
+    const on = S.mode === 'pull' ? S.pullLibrary === node.url : pickedSet().has(node.url);
+    return h('div', {class: 'tnode'}, h('label', {class: 'trow' + (on ? ' on' : ''), title: node.path},
       h('span', {class: 'caret'}), input, h('span', {text: node.name})));
   }
   const open = q ? true : S.open.has(node.id);
   const libs = libsOf(node);
   const isSuggested = !!(node.machine && suggested && suggested.has(node.machine.id));
   const row = h('div', {class: 'trow'},
-    h('span', {class: 'caret', text: open ? '▾' : '▸', onclick: () => toggleOpen(node.id)}));
+    h('button', {type: 'button', class: 'caret', text: open ? '\u25BE' : '\u25B8', 'aria-label': open ? 'Collapse' : 'Expand',
+      'aria-expanded': open ? 'true' : 'false', onclick: () => toggleOpen(node.id)}));
   if (S.mode !== 'pull' && libs.length) {
     const set = pickedSet();
     const n = libs.filter(l => set.has(l.url)).length;
-    const box = h('input', {type: 'checkbox', checked: n === libs.length, title: 'Select every library in this folder', onchange: e => {
+    const box = h('input', {type: 'checkbox', checked: n === libs.length, title: 'Select every library in this folder.', onchange: e => {
       touchLibs(); libs.forEach(l => e.target.checked ? set.add(l.url) : set.delete(l.url)); renderLibs(); renderChooseState(); }});
     box.indeterminate = n > 0 && n < libs.length;
     row.appendChild(box);
   }
   row.appendChild(h('span', {class: 'fname', text: node.name, onclick: () => toggleOpen(node.id)}));
   row.appendChild(h('span', {class: 'marker', text: '(' + libs.length + ')'}));
-  if (node.machine) row.appendChild(h('span', {class: 'marker', title: 'Machine folder. Set its RPM limit in Settings > Tool Sync.',
-    text: node.machine.cap ? ('max ' + Math.round(node.machine.cap) + ' rpm') : 'no RPM limit'}));
-  if (isSuggested) row.appendChild(h('span', {class: 'marker', title: 'Matches the machine of the setups', text: '- suggested'}));
+  if (node.machine && node.machine.cap) row.appendChild(h('span', {class: 'marker', title: MACHINE_TIP, text: capText(node.machine.cap)}));
+  if (isSuggested) row.appendChild(h('span', {class: 'marker', title: 'Matches the machine of the setups.', text: 'Suggested'}));
   const el = h('div', {class: 'tnode' + (root ? ' root' : '')}, row);
   if (open) node.children.forEach(c => { const k = renderNode(c, q, false, suggested); if (k) el.appendChild(k); });
   return el;
@@ -835,10 +836,10 @@ function toggleOpen(id) { if (S.open.has(id)) S.open.delete(id); else S.open.add
 // ------------------------------------------------------------------------------------------------
 const METHOD_NOTES = {
   product_id: "The vendor's product ID. Reliable when tools carry one.",
-  description: "The tool's name. When two tools share a name, both are listed.",
-  geometry: 'Type and cutting geometry (diameter, flutes, corner radius, lengths). Stick-out is ignored.',
-  number: 'The tool number. Library tools often carry 0, so this rarely finds a match.',
-  guid: 'Pairs only two copies of one library entry. A tool copied into a document gets a new ID, so this finds no document-to-library match.',
+  description: "The tool's description. When two tools have the same description, both are listed.",
+  geometry: 'Type and cutting geometry (diameter, flutes, corner radius, lengths). Length below holder is ignored.',
+  number: 'The tool number. Library tools often have number 0, so this rarely finds a match.',
+  guid: 'Pairs only two copies of one library tool. A tool copied into a document gets a new ID, so this finds no match between the document and a library.',
 };
 function renderMatch() {
   if (!S.init || !MODE_INFO[S.mode].match) return;
@@ -848,14 +849,14 @@ function renderMatch() {
   $('method-note').textContent = METHOD_NOTES[S.method] || '';
   const g = clear($('group-defaults'));
   const mode = S.mode === 'push' ? 'push' : 'pull';
-  S.init.settings.groups.forEach(gr => g.appendChild(h('label', {class: 'opt'},
+  S.init.settings.groups.forEach(gr => g.appendChild(h('label', {class: 'opt', title: groupTip(gr.key) || null},
     h('input', {type: 'checkbox', checked: S.groupDefaults[mode].has(gr.key), onchange: e => {
       if (e.target.checked) S.groupDefaults[mode].add(gr.key); else S.groupDefaults[mode].delete(gr.key); }}),
     h('span', {text: gr.label}))));
   $('push-values').classList.toggle('hidden', S.mode !== 'push');
   const pv = clear($('push-values-opts'));
-  [['operation', 'Operation cutting values', 'Each operation\'s current cutting values, written into the preset it uses'],
-   ['tool', 'Document tool presets', "The document tool's stored presets, unchanged"]].forEach(([v, label, tip]) =>
+  [['operation', 'Operation cutting values', 'Each operation\'s current cutting values, written into the preset it uses.'],
+   ['tool', 'Document tool presets', "The document tool's stored presets, unchanged."]].forEach(([v, label, tip]) =>
     pv.appendChild(h('label', {class: 'opt', title: tip}, h('input', {type: 'radio', name: 'pv', value: v, checked: S.pushValues === v,
       onchange: () => { S.pushValues = v; }}), h('span', {text: label}))));
 }
@@ -870,7 +871,7 @@ function planRequest() {
   const f = S.init.facts;
   const allSetups = f.setups.every(s => S.setups.has(s.id));
   const req = {mode: S.mode, scope: S.scope, method: S.method,
-    operation_ids: [...S.ticked], setups: allSetups ? [] : [...S.setups], machines: [],
+    operation_ids: [...S.checkedOps], setups: allSetups ? [] : [...S.setups], machines: [],
     push_values: S.pushValues};
   if (S.mode === 'pull') req.library = S.pullLibrary;
   else req.libraries = [...pickedSet()];
@@ -940,7 +941,7 @@ function reviewHeadline() {
   const p = S.plan;
   if (!p) return '';
   if (!p.rows.length) {
-    return {audit: 'No presets exceed their machine RPM limit.', clean: 'Every document tool is used by an operation.',
+    return {audit: "No preset exceeds its machine folder's maximum spindle speed.", clean: 'Every document tool is used by an operation.',
       dedupe: 'No duplicate document tools were found.'}[p.mode] || 'No differences were found.';
   }
   return plural(pendingWrites(), 'change') + ' selected.';
@@ -998,7 +999,7 @@ function pendingWrites() {
 function clampsFor(c, cd) { return cd.groups.has('presets') ? c.clamps.with_presets : c.clamps.without_presets; }
 
 const MODE_SUMMARY = {pull: 'Document tools to update', push: 'Library tools to update',
-  audit: 'Library tools above the machine RPM limit', clean: 'Unused document tools', dedupe: 'Duplicate document tools'};
+  audit: 'Library tools above the maximum spindle speed', clean: 'Unused document tools', dedupe: 'Duplicate document tools'};
 
 function renderReview() {
   const sec = $('review');
@@ -1008,7 +1009,7 @@ function renderReview() {
   if (!p) return;
   const notes = clear($('review-notes'));
   noteLines(notes, p.notes, 'warn');
-  if (S.results) notes.appendChild(h('div', {class: 'muted', text: 'Results are shown for each row. Select Preview to continue.'}));
+  if (S.results) notes.appendChild(h('div', {class: 'muted', text: 'Results are shown for each row. Select Preview to compare again.'}));
   else if (p.rows.length) notes.appendChild(h('div', {class: 'muted', text: 'Changes are applied when you select Apply.'}));
   const counts = {};
   p.rows.forEach(r => { counts[r.status] = (counts[r.status] || 0) + 1; });
@@ -1034,8 +1035,9 @@ function renderReviewControls() {
   if (p.mode === 'pull' && S.lastRequest && S.lastRequest.scope !== 'document') {
     const opt = (v, text) => h('label', {class: 'opt'}, h('input', {type: 'radio', name: 'replace-in', value: v, checked: S.replaceIn === v,
       disabled: !!S.results, onchange: () => { S.replaceIn = v; renderReview(); }}), h('span', {text: text}));
-    box.appendChild(h('div', {class: 'row line'}, h('span', {text: 'Replace the tool in:'}),
-      opt('selected', 'Selected operations only'), opt('all', 'Every operation that uses it')));
+    const only = S.lastRequest.scope === 'active' ? 'Selected operations only' : 'Checked operations only';
+    box.appendChild(h('div', {class: 'row line'}, h('span', {text: 'Replace tool in'}),
+      opt('selected', only), opt('all', 'Every operation that uses it')));
   }
   if ((p.mode === 'push' || p.mode === 'audit') && p.rows.length && !S.results) {
     const setAll = on => {
@@ -1052,15 +1054,15 @@ function renderReviewControls() {
 }
 
 const STATUS = {
-  match: ['Matched', ''], ambiguous: ['Multiple matches. Select one.', 'warn'],
-  none: ['No match in this library', 'bad'], no_tool: ['The operation has no tool', 'bad'],
+  match: ['Matched.', ''], ambiguous: ['Multiple matches. Select one.', 'warn'],
+  none: ['No match in this library.', 'bad'], no_tool: ['The operation has no tool.', 'bad'],
 };
 
 function groupBoxes(groups, refused, onChange) {
   const box = h('div', {class: 'checks'});
   allGroups().forEach(g => {
     const why = refused && refused[g];
-    box.appendChild(h('label', {class: 'opt' + (why ? ' dis' : ''), title: why || ''},
+    box.appendChild(h('label', {class: 'opt' + (why ? ' dis' : ''), title: why || groupTip(g) || null},
       h('input', {type: 'checkbox', checked: !why && groups.has(g), disabled: !!why || !!S.results, onchange: e => {
         if (e.target.checked) groups.add(g); else groups.delete(g); onChange(); }}),
       h('span', {text: groupLabel(g)})));
@@ -1070,17 +1072,17 @@ function groupBoxes(groups, refused, onChange) {
 
 function changeTable(changes, groups, heads) {
   const shown = groups ? changes.filter(c => groups.has(c.group)) : changes;
-  if (!shown.length) return h('div', {class: 'muted changes', text: changes.length ? 'No differences in the selected groups.' : 'No differences.'});
+  if (!shown.length) return h('div', {class: 'muted changes', text: changes.length ? 'No differences in the selected fields.' : 'No differences.'});
   heads = heads || ['Field', 'Before', 'After'];
   return h('table', {class: 'changes'},
     h('tr', {}, heads.map(t => h('th', {text: t}))),
-    shown.map(c => h('tr', {}, h('td', {text: (c.group ? c.label + ': ' : '') + c.field}),
+    shown.map(c => h('tr', {}, h('td', {title: c.label, text: c.field}),
       h('td', {class: 'before', text: c.before}), h('td', {text: c.after}))));
 }
 
 function refusedList(refused) {
   const keys = Object.keys(refused || {});
-  return keys.length ? h('div', {}, keys.map(g => h('div', {class: 'warn', text: groupLabel(g) + ' cannot be copied: ' + refused[g]}))) : null;
+  return keys.length ? h('div', {}, keys.map(g => h('div', {class: 'warn', text: refused[g]}))) : null;
 }
 
 function outcomeLines(list) {
@@ -1103,8 +1105,10 @@ function leftCard(row) {
   if (ops.length) left.appendChild(h('div', {class: 'line'}, h('span', {class: 'muted', text: 'Used by: '}), ops.join(', ')));
   const all = row.left.all_operations || [];
   if (S.plan.mode === 'pull' && all.length > ops.length) {
-    left.appendChild(h('div', {class: 'muted line', text: plural(all.length - ops.length, 'more operation') + ' use this tool. ' +
-      (S.replaceIn === 'all' ? 'They are updated too.' : 'They are updated only with Every operation that uses it.')}));
+    const n = all.length - ops.length;
+    left.appendChild(h('div', {class: 'muted line', text: plural(n, 'other operation') + ' also ' + (n === 1 ? 'uses' : 'use') + ' this tool. ' +
+      (S.replaceIn === 'all' ? (n === 1 ? 'It is updated too.' : 'They are updated too.')
+        : 'Select Every operation that uses it to update ' + (n === 1 ? 'it' : 'them') + ' too.')}));
   }
   return left;
 }
@@ -1115,7 +1119,7 @@ function pullStrip(row) {
   const eff = effectivePullGroups(row);
   if (row.candidates.length) {
     const picked = row.candidates.find(c => c.ref === d.chosen);
-    left.appendChild(h('div', {class: 'line', style: 'font-weight:600', text: 'Sync'}));
+    left.appendChild(h('div', {class: 'line', style: 'font-weight:600', text: 'Copy'}));
     left.appendChild(groupBoxes(d.groups, picked ? picked.refused : {}, () => renderReview()));
   }
   const cands = h('div', {class: 'cands'});
@@ -1166,7 +1170,7 @@ function pushStrip(row) {
       h('div', {class: 'muted', text: c.library}), machineText(c.machine, c.cap),
       (c.notes || []).map(n => h('div', {class: 'warn', text: n})),
       thumb(c.svg), factLine(c.facts),
-      h('div', {class: 'line', style: 'font-weight:600', text: 'Sync'}),
+      h('div', {class: 'line', style: 'font-weight:600', text: 'Copy'}),
       groupBoxes(cd.groups, c.refused, () => renderReview()),
       refusedList(c.refused), changeTable(c.changes, cd.groups), clampList(clampsFor(c, cd), c.cap), outcomeFor(row.id, c.ref)));
   });
@@ -1177,7 +1181,7 @@ function pushStrip(row) {
 function clampList(clamps, cap) {
   if (!clamps || !clamps.length) return null;
   return h('div', {class: 'changes'},
-    h('div', {style: 'font-weight:600', text: 'Clamped to the machine RPM limit (' + Math.round(cap) + ' rpm), feeds scaled:'}),
+    h('div', {style: 'font-weight:600', text: 'Spindle speed limited to ' + Math.round(cap) + ' rpm. Feedrates scaled to keep feed per tooth.'}),
     clamps.map(cl => h('div', {class: 'line'}, h('span', {style: 'font-weight:600', text: cl.name + ': '}), cl.line,
       cl.expressions.map(e => h('div', {class: 'muted'}, e[0] + ': ' + e[1] + ' -> ' + e[2])))));
 }
@@ -1201,7 +1205,7 @@ function auditRow(row) {
 function cleanTable(rows) {
   const open = rows.filter(r => !r.disabled);   // a tool whose usage could not be read stays cleared
   const all = open.length > 0 && open.every(r => S.dec[r.id].enabled);
-  const head = h('input', {type: 'checkbox', checked: all, disabled: !!S.results || !open.length, title: 'Select all', onchange: e => {
+  const head = h('input', {type: 'checkbox', checked: all, disabled: !!S.results || !open.length, title: 'Select or clear every tool.', onchange: e => {
     open.forEach(r => { S.dec[r.id].enabled = e.target.checked; }); renderReview(); }});
   head.indeterminate = !all && open.some(r => S.dec[r.id].enabled);
   return h('table', {class: 'group', style: 'background:var(--panel)'},
@@ -1250,7 +1254,7 @@ function dedupeGroup(row) {
     (row.renumber_options || []).forEach(o => {
       const on = d.action === 'renumber' && d.renumberGuid === o.guid;
       const num = h('input', {type: 'number', min: '1', step: '1', value: on ? d.number : (o.number != null ? String(o.number) : ''),
-        disabled: !!S.results, title: 'Next free tool number. You can change it.',
+        disabled: !!S.results, title: 'Next unused tool number.',
         oninput: e => { d.action = 'renumber'; d.renumberGuid = o.guid; d.number = e.target.value; updateApply(); renderDedupeHint(row, hint); }});
       choices.appendChild(h('label', {class: 'opt'},
         h('input', {type: 'radio', name: 'dd-' + row.id, checked: on, disabled: !!S.results,
@@ -1265,11 +1269,11 @@ function dedupeGroup(row) {
   body.appendChild(outcomeFor(row.id) || h('span'));
   return h('div', {class: 'doc-group'},
     h('div', {class: 'group-head'}, h('span', {text: identical ? 'Identical tools' : 'Similar tools'}),
-      h('span', {class: 'muted', text: identical ? 'Same cutter, holder, stick-out and presets.' : 'Same cutter. Holder, stick-out or presets differ.'})),
+      h('span', {class: 'muted', text: identical ? 'Same cutter, holder, length below holder and presets.' : 'Same cutter. Holder, length below holder or presets differ.'})),
     body);
 }
 
-// What the selected resolution does: the operations relinked and the tools removed or renumbered.
+// What the selected resolution does: the operations moved and the tools removed or renumbered.
 function renderDedupeHint(row, box) {
   clear(box);
   const d = S.dec[row.id];
@@ -1280,19 +1284,19 @@ function renderDedupeHint(row, box) {
     const others = row.tools.filter(t => t.guid !== d.keep);
     const engineOps = row.status === 'identical' ? row.relink.map(r => r.op_name) : [];
     const ops = engineOps.length ? engineOps : others.flatMap(t => t.operations);
-    box.appendChild(h('div', {text: ops.length ? ('Operations relinked to ' + toolTitle(keep) + ': ' + ops.join(', ') + '.') : 'No operations to relink.'}));
-    box.appendChild(h('div', {class: 'muted', text: "Each operation's cutting parameters are preserved."}));
-    box.appendChild(h('div', {text: 'Removed: ' + others.map(toolTitle).join(', ') + '.'}));
+    box.appendChild(h('div', {text: ops.length ? ('Operations moved to ' + toolTitle(keep) + ': ' + ops.join(', ') + '.') : 'No operations to move.'}));
+    box.appendChild(h('div', {class: 'muted', text: 'Each operation keeps its cutting values.'}));
+    box.appendChild(h('div', {text: 'Removes: ' + others.map(toolTitle).join(', ') + '.'}));
   } else if (d.action === 'renumber' && d.renumberGuid != null) {
     const problem = numberProblem(row, d);
-    box.appendChild(h('div', {class: problem ? 'bad' : '', text: problem || 'The tool stays a separate assembly with number ' + String(d.number).trim() + '.'}));
+    box.appendChild(h('div', {class: problem ? 'bad' : '', text: problem || 'The tool is kept separate as number ' + String(d.number).trim() + '.'}));
   } else if (row.status === 'near') {
-    box.appendChild(h('div', {class: 'muted', text: 'Not changed unless a resolution is selected.'}));
+    box.appendChild(h('div', {class: 'muted', text: 'Select Merge into or Renumber to change these tools.'}));
   }
 }
 
 // ------------------------------------------------------------------------------------------------
-// Save preset (Get Cutting Data)
+// Save Preset (Get Cutting Data)
 // ------------------------------------------------------------------------------------------------
 let presetTimer = null;
 async function runPresetPlan() {
@@ -1333,7 +1337,7 @@ function renderPreset() {
       h('div', {class: 'muted', text: (v.operation.setup || '(no setup)') + ' - ' + v.operation.machine}),
       h('div', {class: 'line'}, h('span', {class: 'muted', text: 'Preset: '}), v.operation.preset || 'None'))));
   sec.appendChild(h('div', {class: 'group', style: 'margin-top:10px'},
-    h('div', {class: 'group-head'}, h('span', {text: 'Tool'}), h('span', {class: 'muted', text: 'Document tool, values in ' + v.unit})),
+    h('div', {class: 'group-head'}, h('span', {text: 'Tool'}), h('span', {class: 'muted', text: 'Document tool (' + v.unit + ')'})),
     h('div', {class: 'group-body', style: 'display:flex;flex-wrap:wrap;gap:10px'},
       h('div', {style: 'flex:0 0 160px'}, thumb(v.tool.svg)),
       h('div', {style: 'flex:1 1 200px;min-width:0'}, h('div', {class: 'title', text: v.tool.title}), factLine(v.tool.facts),
@@ -1354,13 +1358,16 @@ function renderPreset() {
     h('input', {type: 'radio', name: 'preset-action', checked: P.action === 'new', disabled: done, onchange: () => pick('new')}),
     h('span', {text: 'Save as new preset'})), nameBox));
   opts.appendChild(h('div', {id: 'preset-hint', class: 'lines'}));
-  sec.appendChild(h('div', {class: 'group', style: 'margin-top:10px'}, h('div', {class: 'group-head'}, h('span', {text: 'Save to'})), opts));
+  sec.appendChild(h('div', {class: 'group', style: 'margin-top:10px'}, h('div', {class: 'group-head'}, h('span', {text: 'Preset'})), opts));
   const diffBox = h('div', {class: 'group-body'});
   if (v.mode === 'update' && v.unchanged) diffBox.appendChild(h('div', {class: 'muted', text: v.note}));
   else if (!v.diff.length) diffBox.appendChild(h('div', {class: 'muted', text: v.mode === 'new' && !v.target ? 'Enter a name to see the values.' : 'No differences.'}));
-  else diffBox.appendChild(h('table', {class: 'changes diff'},
-    h('tr', {}, h('th', {text: 'Field'}), h('th', {text: v.mode === 'update' ? 'Preset ' + v.target : 'Current'}), h('th', {text: 'Operation'})),
-    v.diff.map(x => h('tr', {}, h('td', {text: x.label}), h('td', {class: 'before', text: x.before}), h('td', {text: x.after})))));
+  else {
+    const update = v.mode === 'update';
+    diffBox.appendChild(h('table', {class: 'changes diff'},
+      h('tr', {}, h('th', {text: 'Field'}), update ? h('th', {text: 'Preset ' + v.target}) : null, h('th', {text: 'Operation'})),
+      v.diff.map(x => h('tr', {}, h('td', {text: x.label}), update ? h('td', {class: 'before', text: x.before}) : null, h('td', {text: x.after})))));
+  }
   sec.appendChild(h('div', {class: 'group', style: 'margin-top:10px'}, h('div', {class: 'group-head'}, h('span', {text: 'Differences'})), diffBox));
   if (S.results) sec.appendChild(outcomeLines(S.results.results) || h('span'));
   renderPresetHint();
@@ -1398,20 +1405,20 @@ async function runPresetApply() {
   S.results = r; P.next = r.next || null;
   renderPreset(); renderBar();
   const failed = r.results.some(x => x.status === 'failed');
-  setMsg(failed ? ('Not saved: ' + r.summary + '.') : 'Preset saved to the document tool.', failed ? 'bad' : 'ok');
+  setMsg(failed ? (r.summary + '.') : 'Preset saved to the document tool.', failed ? 'bad' : 'ok');
 }
 
-// Push to libraries: the Push review for this tool, its preset already saved to the document tool.
+// Update Library Tools: the Update Library preview for this tool, its preset already saved to the document tool.
 function continueToPush() {
   const next = S.preset.next;
   if (!next) return;
   S.view = 'main'; S.route = null;
-  S.mode = 'push'; S.scope = 'selected'; S.ticked = new Set(next.operation_ids.map(String));
+  S.mode = 'push'; S.scope = 'selected'; S.checkedOps = new Set(next.operation_ids.map(String));
   S.pushValues = 'tool';
   S.plan = null; S.results = null; S.chooseCollapsed = false; S.suggestSig = null;
   renderAll();
   if (S.pushLibraries.size) runPlan(planRequest());
-  else setMsg('Select the libraries to push to, then select Preview.');
+  else setMsg('Select the libraries to update, then select Preview.');
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1424,8 +1431,12 @@ function renderBar() {
   $('btn-plan').classList.toggle('hidden', !preset && !!p && S.chooseCollapsed && !S.results);
   apply.classList.toggle('hidden', preset ? !S.preset.view : (!p || !!S.results));
   $('btn-push-next').classList.toggle('hidden', !(preset && S.preset.next));
+  // One default button: Apply while it is shown, otherwise Preview.
+  const applyShown = !apply.classList.contains('hidden');
+  apply.classList.toggle('default', applyShown);
+  $('btn-plan').classList.toggle('default', !applyShown);
   if (preset) {
-    apply.textContent = S.preset.action === 'new' ? 'Save preset' : 'Update preset';
+    apply.textContent = S.preset.action === 'new' ? 'Save Preset' : 'Update Preset';
     apply.disabled = !presetReady();
   } else {
     apply.textContent = 'Apply';
@@ -1467,7 +1478,7 @@ async function runApply() {
   S.results = r;
   renderReview();
   const failed = r.results.filter(x => x.status === 'failed').length;
-  setMsg('Applied: ' + r.summary + '.', failed ? 'bad' : 'ok');
+  setMsg(r.summary + '.', failed ? 'bad' : 'ok');
 }
 
 function setBusy(on, text) {

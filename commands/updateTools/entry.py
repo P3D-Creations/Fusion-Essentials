@@ -4,16 +4,18 @@
 """Tool Sync: keep the document's tools and the tool libraries in step, both ways, with a review.
 
 ONE PAGE DOES THE WHOLE JOB
-    resources/toolsync.html runs in a Fusion palette: choose the job (Pull / Push / Audit RPM /
-    Clean Unused Tools / Deduplicate Tools), the operations (setups stacked in browser order, each
-    with its machine), the libraries (a folder tree), the match method and the groups; preview
-    every tool before/after; apply; see each row's outcome; go again without closing.
+    resources/toolsync.html runs in a Fusion palette: choose the job (Update from Library / Update
+    Library / Limit Spindle Speed / Clean Unused Tools / Deduplicate Tools), the operations (setups
+    stacked in browser order, each with its machine), the libraries (a folder tree), the match
+    method and the fields; preview every tool before/after; apply; see each row's outcome; go
+    again without closing. Internally the first three are the modes pull / push / audit.
     Pull    library -> document: each operation's tool is replaced by the chosen library tool,
-            with the selected groups, in the selected operations or every operation using it.
+            with the selected fields, in the checked operations or every operation using it.
     Push    document -> libraries: each document tool (optionally carrying its operations' current
-            cutting values in its presets) is copied into every matching library tool selected,
-            clamped to the machine folder's rpm cap.
-    Audit   presets above their machine folder's rpm cap are clamped (feeds scaled, chip load held).
+            cutting values in its presets) is copied into every matching library tool checked,
+            limited to the machine folder's maximum spindle speed.
+    Audit   presets above their machine folder's maximum spindle speed are limited (feedrates
+            scaled, feed per tooth held).
     Clean   document tools no operation uses are removed (document_tools.plan_clean).
     Dedupe  identical document tools are merged; near ones merged or renumbered, as chosen.
     Preset  one operation's cutting values are saved into its tool's preset (presets engine).
@@ -31,15 +33,16 @@ MESSAGES (page <-> Python; all JSON, every request carries 'rid', every reply ec
 
 WHERE THE ENTRY POINTS ARE
     Tool Sync in the Manufacture toolbar (Manage panel and the Fusion-Essentials panel); an
-    operation's right-click menu (Update Tool from Library / Push Tool to Library / Save Preset);
+    operation's right-click menu (Update Tool from Library / Update Tool in Library / Save Preset);
     and, when Fusion still offers the hidden SandvikIntegration API (integration.py, Settings >
     Operation dialog), two operation-dialog buttons with Fusion's fixed labels: Select
-    Assembly... = Update tool from library, Get Cutting Data = Save preset. A button or
+    Assembly... = Update Tool from Library, Get Cutting Data = Save Preset. A button or
     right-click entry opens straight into its view when app_data.dialog_route can resolve it.
 
 MACHINE FOLDERS
     Settings > Tool Sync lists every machine folder found in the hub (hub://<Hub>/<Machine>/...);
-    each has a max RPM (0 = no cap), read at plan time, and optional match terms. The page
+    each has a maximum spindle speed (0 = no limit), read at plan time, and optional match terms.
+    The page
     suggests (pre-selects) the folder whose name matches the setups' machine (machines.suggest_machines
     on library.machine_facts); 'init' carries the per-machine suggestions, 'plan' notes picked
     libraries that sit outside them.
@@ -62,17 +65,21 @@ ui = app.userInterface
 
 CMD_ID = f'{config.COMPANY_NAME}_{config.ADDIN_NAME}_Update_Tools_from_Libraries'
 CMD_NAME = 'Tool Sync'
-CMD_Description = ('Update document tools from a Tool Library, push document tools and their '
-                   'presets to the libraries, clamp library presets to machine RPM caps, or clean '
-                   'and deduplicate the document tools. Each change is reviewed before Apply.')
+CMD_Description = ('Updates document tools from a Tool Library, updates library tools from the '
+                   'document, limits preset spindle speeds per machine, and removes unused or '
+                   'duplicate document tools. Every change is previewed before it is applied.')
 IS_PROMOTED = True
 PULL_CMD_ID = f'{CMD_ID}_pull'
 PUSH_CMD_ID = f'{CMD_ID}_push'
 PRESET_CMD_ID = f'{CMD_ID}_preset'
-#: Right-click entries on an operation: (command id, name, page mode).
-CONTEXT_ENTRIES = ((PULL_CMD_ID, 'Update Tool from Library', 'pull'),
-                   (PUSH_CMD_ID, 'Push Tool to Library', 'push'),
-                   (PRESET_CMD_ID, 'Save Preset', 'preset'))
+#: Right-click entries on an operation: (command id, name, page mode, tooltip).
+CONTEXT_ENTRIES = (
+    (PULL_CMD_ID, 'Update Tool from Library', 'pull',
+     "Opens Tool Sync to update the selected operations' tool from a Tool Library."),
+    (PUSH_CMD_ID, 'Update Tool in Library', 'push',
+     "Opens Tool Sync to update the matching library tools from the selected operations' tool."),
+    (PRESET_CMD_ID, 'Save Preset', 'preset',
+     "Opens Tool Sync to save the selected operation's cutting values as a preset of its tool."))
 
 WORKSPACE_ID = 'CAMEnvironment'
 PANEL_ID = 'CAMManagePanel'
@@ -87,7 +94,9 @@ THUMB_HEIGHT_PX = 150
 
 DEFAULT_SETTINGS = {
     'match_method': {
-        'type': 'dropdown', 'label': 'Match tools by',
+        'type': 'dropdown',
+        'label': 'How a document tool and a library tool are matched. Change it in Tool Sync for '
+                 'each preview.',
         'options': [matching.METHOD_LABELS[m] for m in matching.METHODS],
         'default': matching.METHOD_LABELS[matching.DEFAULT_METHOD],
     },
@@ -97,17 +106,16 @@ DEFAULT_SETTINGS = {
 }
 shared_state.load_settings_init(CMD_ID, CMD_NAME, DEFAULT_SETTINGS, ICON_FOLDER)
 # The machine sections stay at indices 1 and 2: _walk_libraries fills them in place.
-RPM_SECTION = 'Machine RPM caps (0 = no cap)'
-MATCH_SECTION = 'Matches setups whose machine contains (comma-separated; blank = automatic)'
+RPM_SECTION = 'Maximum spindle speed (rpm, 0 = no limit)'
+MATCH_SECTION = 'Machine folder match terms'
 SETTINGS_SECTIONS = [
-    ('Matching', ['match_method']),
+    ('Matching', [('match_method', 'Method')]),
     (RPM_SECTION, []),
     (MATCH_SECTION, []),
     ('Operation dialog', [('dialog_buttons', 'Add buttons to the operation dialog',
-                           "The buttons carry Fusion's fixed labels: Select Assembly... updates "
-                           "the tool from a library; Get Cutting Data saves the operation's "
-                           "cutting values to a preset. Applies the next time an operation "
-                           "dialog opens.")]),
+                           "The buttons carry Fusion's fixed labels: Select Assembly... opens "
+                           'Update Tool from Library; Get Cutting Data opens Save Preset. Takes '
+                           'effect the next time an operation dialog opens.')]),
 ]
 
 local_handlers = []
@@ -132,9 +140,9 @@ def start():
     if fe_panel and fe_panel.controls.itemById(CMD_ID) is None:
         fe_panel.controls.addCommand(cmd_def, '', False).isPromoted = IS_PROMOTED
 
-    for cmd_id, name, mode in CONTEXT_ENTRIES:
+    for cmd_id, name, mode, tooltip in CONTEXT_ENTRIES:
         definition = ui.commandDefinitions.itemById(cmd_id) or \
-            ui.commandDefinitions.addButtonDefinition(cmd_id, name, f'{name} (Tool Sync)', ICON_FOLDER)
+            ui.commandDefinitions.addButtonDefinition(cmd_id, name, tooltip, ICON_FOLDER)
         futil.add_handler(definition.commandCreated, _context_entry(mode))
     futil.add_handler(ui.markingMenuDisplaying, _marking_menu)
     integration.start(_open_palette, _dialog_buttons_enabled,
@@ -180,14 +188,16 @@ def _walk_libraries():
         for note in _library_notes:
             futil.log(f'{CMD_NAME}: {note}')
     except Exception:
-        _library_pairs, _library_notes = [], ['the library walk failed - see the Text Commands log']
+        _library_pairs, _library_notes = [], ['The libraries could not be read. See the Text '
+                                              'Commands window.']
         futil.log(f'{CMD_NAME}: library walk failed\n' + traceback.format_exc())
     _refresh_machine_sections(_library_pairs if walked else ())
 
 
 def _refresh_machine_sections(pairs=()):
-    """Add a settings row pair for each machine folder in pairs, then rebuild the Settings
-    sections from every stored row (no network read)."""
+    """Add a settings row pair for each machine folder in pairs, give stored rows the current
+    wording (_current_wording), then rebuild the Settings sections from every stored row (no
+    network read)."""
     try:
         rows = {}
         for machine_id, name in app_data.machine_folders(pairs):
@@ -196,11 +206,29 @@ def _refresh_machine_sections(pairs=()):
         if rows:
             shared_state.load_settings_init(CMD_ID, CMD_NAME, rows, ICON_FOLDER)
         stored = shared_state.load_settings(CMD_ID)
+        if _current_wording(stored):
+            shared_state.save_settings(CMD_ID, stored)
         SETTINGS_SECTIONS[1] = (RPM_SECTION, machines.section_items(stored, machines.RPM_KEY_PREFIX))
         SETTINGS_SECTIONS[2] = (MATCH_SECTION,
                                 machines.section_items(stored, machines.MATCH_KEY_PREFIX))
     except Exception:
         futil.log(f'{CMD_NAME}: machine list not refreshed\n' + traceback.format_exc())
+
+
+def _current_wording(stored):
+    """Give stored Settings rows the code's wording: a stored row keeps the label and options it
+    was created with. The match method's options become the current labels and its value the
+    same method's current label. Returns True when anything changed."""
+    changed = machines.relabel(stored)
+    row = stored.get('match_method') if isinstance(stored, dict) else None
+    if isinstance(row, dict):
+        labels = [matching.METHOD_LABELS[m] for m in matching.METHODS]
+        value = matching.METHOD_LABELS[matching.method_from_label(row.get('default'),
+                                                                  row.get('options'))]
+        if row.get('options') != labels or row.get('default') != value:
+            row['options'], row['default'] = labels, value
+            changed = True
+    return changed
 
 
 # ---------------------------------------------------------------------------------------------
@@ -237,7 +265,7 @@ def _marking_menu(args):
             return
         menu = args.linearMarkingMenu.controls
         menu.addSeparator(f'{CMD_ID}_sep')
-        for cmd_id, _name, _mode in CONTEXT_ENTRIES:
+        for cmd_id, _name, _mode, _tooltip in CONTEXT_ENTRIES:
             definition = ui.commandDefinitions.itemById(cmd_id)
             if definition:
                 menu.addCommand(definition)
@@ -277,6 +305,11 @@ def _open_palette(preselect):
 # ---------------------------------------------------------------------------------------------
 # Page messages
 # ---------------------------------------------------------------------------------------------
+#: A page action as the page's own button names it, for an error the page shows.
+ACTION_WORDS = {'init': 'Refresh', 'plan': 'Preview', 'apply': 'Apply',
+                'selection': 'Reading the browser selection', 'cancel': 'Close'}
+
+
 def _from_palette(args: adsk.core.HTMLEventArgs):
     action = args.action
     try:
@@ -295,9 +328,8 @@ def _from_palette(args: adsk.core.HTMLEventArgs):
         reply = {'ok': False, 'error': str(refusal)}
     except Exception as e:
         futil.log(f'{CMD_NAME}: {action} failed\n' + traceback.format_exc(), force_console=True)
-        reply = {'ok': False, 'error': f'Tool Sync could not complete {action}: '
-                                       f'{type(e).__name__}: {e}. Details are in the Text Commands '
-                                       'log.'}
+        reply = {'ok': False, 'error': f'{ACTION_WORDS.get(action, action)} failed '
+                                       f'({type(e).__name__}: {e}). See the Text Commands window.'}
     reply['rid'] = rid
     reply['action'] = action
     try:
@@ -314,9 +346,8 @@ def _settings():
 
 
 def _default_method(settings):
-    label = (settings.get('match_method') or {}).get('default')
-    return next((k for k in matching.METHODS if matching.METHOD_LABELS[k] == label),
-                matching.DEFAULT_METHOD)
+    row = settings.get('match_method') or {}
+    return matching.method_from_label(row.get('default'), row.get('options'))
 
 
 def _document_ops():
@@ -387,18 +418,19 @@ def _known_urls(urls):
     known = {u for u, _d in (_library_pairs or [])}
     unknown = [u for u in urls if u not in known]
     if unknown:
-        raise app_data.PageError(f'Library {unknown[0]!r} is not in the library list. Select '
-                                 'Refresh, then select the library again.')
+        raise app_data.PageError(f'Library {app_data.library_label({}, unknown[0])} is not in the '
+                                 'library list. Select Refresh, then select the library again.')
     return urls
 
 
-def _load_libraries(urls):
+def _load_libraries(urls, labels):
     """[{'url', 'json', 'tools'}] freshly read, plus notes for any that would not load."""
     loaded, notes = [], []
     for url in urls:
         _lib, lib_json = library.load_library(url)
         if lib_json is None:
-            notes.append(f'Could not load {url}.')
+            notes.append(f'Library {app_data.library_label(labels, url)} could not be read. '
+                         'Select Refresh and try again.')
             continue
         loaded.append({'url': url, 'json': lib_json, 'tools': library.library_tools(lib_json)})
     return loaded, notes
@@ -415,12 +447,12 @@ def _scoped_ops(data):
         ids = [str(op.operationId) for op in library.selected_operations()]
         if not ids:
             raise app_data.PageError('No operations are selected in the browser. Select '
-                                     'operations in the browser, or use Selected operations.')
+                                     'operations in the browser, or use Checked operations.')
     rows, notes = app_data.choose_operations(every, scope, ids, data.get('setups') or [],
                                              data.get('machines') or [])
     if not rows:
-        raise app_data.PageError('No operations are selected. Select operations, or select more '
-                                 'setups.')
+        raise app_data.PageError('The preview covers no operations. Check operations or setups '
+                                 'in the list.')
     return rows, every, notes
 
 
@@ -430,9 +462,10 @@ def _plan_pull(data, settings, labels, method, thumbs):
         raise app_data.PageError('Select the library to update from.')
     _known_urls([url])
     ops, every, notes = _scoped_ops(data)
-    loaded, load_notes = _load_libraries([url])
+    loaded, load_notes = _load_libraries([url], labels)
     if not loaded:
-        raise app_data.PageError(f'The library {labels.get(url, url)!r} could not be loaded.')
+        raise app_data.PageError(f'Library {app_data.library_label(labels, url)} could not be '
+                                 'read. Select Refresh and try again.')
     rows, state = app_data.pull_plan(ops, every, loaded[0]['tools'], method, thumbs)
     suggestion = app_data.scope_suggestion(ops, _library_pairs or [], settings)
     notes += load_notes + app_data.suggestion_notes(suggestion, [url], labels)
@@ -442,7 +475,7 @@ def _plan_pull(data, settings, labels, method, thumbs):
 def _plan_push(data, settings, labels, method, thumbs):
     urls = _known_urls(list(data.get('libraries') or []))
     if not urls:
-        raise app_data.PageError('Select at least one library to push to.')
+        raise app_data.PageError('Select at least one library to update.')
     ops, _every, notes = _scoped_ops(data)
     use_values = data.get('push_values', 'operation') == 'operation'
     entries = []
@@ -451,9 +484,10 @@ def _plan_push(data, settings, labels, method, thumbs):
         if use_values and row.get('tool'):
             entry['values'], entry['expressions'] = library.operation_cutting_values(row['op'])
         entries.append(entry)
-    loaded, load_notes = _load_libraries(urls)
+    loaded, load_notes = _load_libraries(urls, labels)
     if not loaded:
-        raise app_data.PageError('None of the selected libraries could be loaded.')
+        raise app_data.PageError('None of the selected libraries could be read. Select Refresh '
+                                 'and try again.')
     sources = app_data.push_sources(entries, use_values)
     rows, state = app_data.push_plan(sources, loaded, method, settings, labels, thumbs,
                                      library.write_note)
@@ -465,13 +499,16 @@ def _plan_push(data, settings, labels, method, thumbs):
 def _plan_audit(data, settings, labels, _method, thumbs):
     urls = _known_urls(list(data.get('libraries') or []))
     if not urls:
-        raise app_data.PageError('Select at least one library to audit.')
-    loaded, notes = _load_libraries(urls)
+        raise app_data.PageError('Select at least one library.')
+    loaded, notes = _load_libraries(urls, labels)
     capped = [l for l in loaded if machines.machine_of(l['url']) and
               machines.rpm_cap(settings, machines.machine_of(l['url'])[0])]
-    if len(capped) < len(loaded):
-        notes.append(f'{len(loaded) - len(capped)} selected library(ies) are in no machine folder '
-                     'with an RPM cap (Settings > Tool Sync) and were not audited.')
+    skipped = len(loaded) - len(capped)
+    if skipped:
+        notes.append(f"{app_data.plural(skipped, 'selected library', 'selected libraries')} "
+                     f"{'was' if skipped == 1 else 'were'} not checked: "
+                     f"{'it is' if skipped == 1 else 'they are'} not in a machine folder with a "
+                     'maximum spindle speed (Settings > Tool Sync).')
     rows, state = app_data.audit_plan(loaded, settings, labels, thumbs, library.write_note)
     return {'rows': rows, 'notes': notes}, state
 
@@ -511,19 +548,19 @@ def _plan_dedupe(_data, _settings_, _labels, _method, thumbs):
 
 
 def _preset_operation(data):
-    """(operation, its operation_rows row, its tool JSON) for the one operation a Save preset
+    """(operation, its operation_rows row, its tool JSON) for the one operation a Save Preset
     request names; refuses anything else."""
     _cam_or_refuse()
     ids = [str(i) for i in data.get('operation_ids') or []]
     if len(ids) != 1:
-        raise app_data.PageError(f'{len(ids)} operations are selected. Save preset works on one '
+        raise app_data.PageError(f'{len(ids)} operations are selected. Save Preset works on one '
                                  'operation.')
     op = _operations_by_id().get(ids[0])
     if op is None:
         raise app_data.PageError('The operation is no longer in the document. Select Refresh.')
     row = library.operation_rows([op])[0]
     if not row.get('tool'):
-        raise app_data.PageError(f"Operation '{row['name']}' has no tool.")
+        raise app_data.PageError(f"Operation {row['name']} has no tool.")
     return op, row, row['tool']
 
 
@@ -535,7 +572,7 @@ def _plan_preset(data, _settings_, _labels, _method, thumbs):
     if new_name == '':
         result = app_data.blank_preset_plan()
     else:
-        result = _engine(presets, 'plan_preset_save', 'Save preset')(
+        result = _engine(presets, 'plan_preset_save', 'Save Preset')(
             tool_json, preset_name, values, expressions, new_name=new_name)
     view = app_data.preset_view(result, row, tool_json, thumbs, requested)
     state = {'mode': 'preset', 'plan': result, 'action': requested, 'op_id': row['ref'],
@@ -580,7 +617,8 @@ def _apply_clean(data, state, results):
     except Exception as e:
         futil.log(f'{CMD_NAME}: remove_document_tools raised\n' + traceback.format_exc())
         removed, failed = [], [{'index': t['index'], 'guid': t['guid'], 'name': t['name'],
-                                'why': f'The removal raised {type(e).__name__}: {e}.'}
+                                'why': f'The tool could not be removed ({type(e).__name__}: {e}). '
+                                       'See the Text Commands window.'}
                                for t in targets]
     results += app_data.clean_results(targets, removed, failed)
     after = cam.documentToolLibrary.count
@@ -606,29 +644,37 @@ def _apply_dedupe(data, state, results):
         report = apply_dedupe(cam, rows, decisions)
     except Exception as e:
         futil.log(f'{CMD_NAME}: apply_dedupe raised\n' + traceback.format_exc())
-        report = {'errors': [{'row': row_id, 'why': f'Deduplicate raised {type(e).__name__}: {e}. '
-                              'Select Refresh and check the document tools.'}
+        report = {'errors': [{'row': row_id, 'why': f'Deduplicate Tools stopped '
+                              f'({type(e).__name__}: {e}). Select Refresh and check the document '
+                              'tools. See the Text Commands window.'}
                              for row_id in decisions]}
     results += app_data.dedupe_results(report, state, list(decisions))
 
 
 def _apply_preset(data, state, results):
     result = app_data.preset_check(data, state)
-    apply_save = _engine(presets, 'apply_preset_save', 'Save preset')
+    apply_save = _engine(presets, 'apply_preset_save', 'Save Preset')
     op, row, tool_json = _preset_operation({'operation_ids': [state['op_id']]})
-    target = f"preset {result.get('name', '')} on {toolrecord.summarize(tool_json)['name']}"
+    target = f"Preset {result.get('name', '')} on {toolrecord.summarize(tool_json)['name']}"
     if not sync.same_value(tool_json, state['tool']) or row.get('preset', '') != state['preset']:
         raise app_data.PageError("The operation's tool or preset changed since the preview. "
                                  'Select Preview again.')
     if not sync.same_value(library.operation_cutting_values(op)[0], state['values']):
         raise app_data.PageError("The operation's cutting values changed since the preview. "
                                  'Select Preview again.')
-    new_json = apply_save(tool_json, result)
+    try:
+        new_json = apply_save(tool_json, result)
+    except ValueError as refusal:
+        results.append(app_data.result_line('preset', 'failed', app_data.sentence(refusal), None,
+                                            target))
+        return
     try:
         ok, why, detail = library.write_operation_tool(_cam_or_refuse(), op, new_json,
                                                        preset_name=result.get('name', ''))
     except Exception as e:
-        ok, why, detail = False, f'{type(e).__name__}: {e}', {}
+        futil.log(f'{CMD_NAME}: the preset write raised\n' + traceback.format_exc())
+        ok, why, detail = False, (f'The preset could not be saved ({type(e).__name__}: {e}). '
+                                  'See the Text Commands window.'), {}
     done = 'Preset updated on the document tool.' if result['mode'] == 'update' else \
         'Preset saved to the document tool.'
     results.append(app_data.result_line('preset', 'done' if ok else 'failed',
@@ -660,7 +706,7 @@ _APPLIERS = {'pull': _apply_library_modes, 'push': _apply_library_modes,
 def _on_apply(data):
     state = _session['state']
     if state is None or data.get('plan_id') != _session['plan_id']:
-        raise app_data.PageError('This preview is out of date (already applied, or replaced). '
+        raise app_data.PageError('This preview is out of date: it was applied or replaced. '
                                  'Select Preview again.')
     if library.document_identity() != _session['document']:
         raise app_data.PageError('The active document changed since the preview. Activate it '
@@ -676,10 +722,11 @@ def _on_apply(data):
         results.append(app_data.result_line('', 'failed', str(refusal)))
     except Exception as e:
         futil.log(f'{CMD_NAME} {mode}: apply raised\n' + traceback.format_exc(), force_console=True)
-        results.append(app_data.result_line('', 'failed', f'Apply stopped: {type(e).__name__}: '
-                                            f'{e}. A row without a result here may or may not '
-                                            'have been written. Select Preview to read the '
-                                            'tools again. Details are in the Text Commands log.'))
+        results.append(app_data.result_line('', 'failed', 'Apply stopped before it finished '
+                                            f'({type(e).__name__}: {e}). A row without a result '
+                                            'may or may not have been updated. Select Preview to '
+                                            'read the tools again. See the Text Commands '
+                                            'window.'))
     summary = app_data.summary(results)
     futil.log(f'{CMD_NAME} {mode}: {summary}\n' + '\n'.join(
         f"  {r['status']}: {r['target'] or r['row']} - {r['message']}" for r in results),
@@ -713,7 +760,7 @@ def _operations_by_id():
 def _message(done, why, detail):
     """A result message: the outcome, then the write's note or reason, then its notes."""
     parts = [done, app_data.sentence(why)] + list((detail or {}).get('notes') or ())
-    return ' '.join(p for p in parts if p) or 'The write reported no result.'
+    return ' '.join(p for p in parts if p) or 'Fusion reported no result.'
 
 
 def _present(ops_by_id, write, ref, results):
@@ -741,13 +788,16 @@ def _relink(writes, results):
             _ok, why, detail = library.replace_tool(_cam_or_refuse(), [op for _l, op in found],
                                                     write['tool'], write['before'])
         except Exception as e:
-            why, detail = f'{type(e).__name__}: {e}', {}
+            futil.log(f'{CMD_NAME}: replace_tool raised\n' + traceback.format_exc())
+            why, detail = (f'The tool could not be replaced ({type(e).__name__}: {e}). See the '
+                           'Text Commands window.'), {}
         per_op = list((detail or {}).get('operations') or ())      # in the order ops were given
         group_notes = {'notes': (detail or {}).get('notes') or ()}
         for n, (line, _op) in enumerate(found):
             row = per_op[n] if n < len(per_op) else None
             if row is None:
-                good, text = False, app_data.sentence(why) or 'The relink reported no result.'
+                good, text = False, (app_data.sentence(why)
+                                     or 'Fusion reported no result for this operation.')
             elif row['ok']:
                 good, text = True, _message('Tool replaced.', row['why'],
                                             group_notes if n == 0 else None)
@@ -770,7 +820,10 @@ def _update_document_tools(documents, results):
             ok, why, detail = library.write_planned_tool(_cam_or_refuse(), [op for _l, op in found],
                                                          doc['tool'], doc['before'])
         except Exception as e:
-            ok, why, detail = False, f'{type(e).__name__}: {e}', {}
+            futil.log(f'{CMD_NAME}: write_planned_tool raised\n' + traceback.format_exc())
+            ok, why, detail = False, (f'The document tool could not be updated '
+                                      f'({type(e).__name__}: {e}). See the Text Commands '
+                                      'window.'), {}
         results.append(app_data.result_line(
             doc['row'], 'done' if ok else 'failed',
             _message('Document tool preset updated.' if ok else '', why, detail),
@@ -781,22 +834,23 @@ def _write_library(url, writes):
     """Re-read the library, replace the planned tools in the fresh JSON, save, verify."""
     _lib, stored = library.load_library(url)
     if stored is None:
-        return [app_data.result_line(w['row'], 'failed', 'The library could not be read again '
-                                     'before writing.', w['ref'], f"{w['name']} in {url}")
-                for w in writes]
+        return [app_data.result_line(w['row'], 'failed', 'The library could not be read before '
+                                     'the update. Select Refresh and try again.', w['ref'],
+                                     w['target']) for w in writes]
     merged, indices, results = app_data.merge_library_writes(stored, writes)
     if not indices:
         return results
     try:
         ok, why = library.save_library(url, merged, indices)
     except Exception as e:
-        ok, why = False, f'the library write raised {type(e).__name__}: {e}'
+        futil.log(f'{CMD_NAME}: save_library raised\n' + traceback.format_exc())
+        ok, why = False, (f'The library could not be written ({type(e).__name__}: {e}). See the '
+                          'Text Commands window.')
     for w in writes:
         if w['index'] in indices:
             results.append(app_data.result_line(w['row'], 'done' if ok else 'failed',
-                                                'Written and verified.' if ok else
-                                                app_data.sentence(why), w['ref'],
-                                                f"{w['name']} in {url}"))
+                                                'Library tool updated.' if ok else
+                                                app_data.sentence(why), w['ref'], w['target']))
     return results
 
 
@@ -833,8 +887,8 @@ def _engine(module, name, view):
     """The engine function module.name, or a refusal naming the view it is missing for."""
     fn = getattr(module, name, None) if module is not None else None
     if not callable(fn):
-        raise app_data.PageError(f'{view} is not available in this build of Tool Sync '
-                                 f'({name} is missing).')
+        futil.log(f'{CMD_NAME}: {view} needs {name}, which this build does not have')
+        raise app_data.PageError(f'{view} is not available in this version of Fusion-Essentials.')
     return fn
 
 

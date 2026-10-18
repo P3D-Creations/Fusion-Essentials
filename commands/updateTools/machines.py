@@ -55,9 +55,14 @@ def rpm_cap(settings, machine_id):
     return float(value)
 
 
+def rpm_label(display_name):
+    """The tooltip of a machine folder's maximum spindle speed row."""
+    return f'Maximum spindle speed for the {display_name} folder, in rpm. 0 = no limit.'
+
+
 def rpm_row(display_name):
-    """A new settings row for a machine (0 = no cap). The label is the dialog's tooltip."""
-    return {'type': 'number', 'label': f'{display_name} max RPM', 'default': 0, 'min': 0,
+    """A new settings row for a machine (0 = no limit). The label is the dialog's tooltip."""
+    return {'type': 'number', 'label': rpm_label(display_name), 'default': 0, 'min': 0,
             'max': 200000}
 
 
@@ -69,8 +74,8 @@ def folder_name(machine_id):
 
 def section_items(settings, prefix):
     """[(key, folder name)] for every stored row under prefix, sorted by name: the Settings
-    dialog's short labels. Derived from the key, so a stored label (the tooltip, e.g. 'Kern max
-    RPM') does not repeat what the section heading already says."""
+    dialog's short labels. Derived from the key, so a stored label (the tooltip) does not repeat
+    what the section heading already says."""
     keys = [k for k, v in (settings or {}).items()
             if isinstance(k, str) and k.startswith(prefix) and isinstance(v, dict)]
     items = [(k, folder_name(k[len(prefix):])) for k in keys]
@@ -99,12 +104,32 @@ def match_key(machine_id):
     return MATCH_KEY_PREFIX + machine_id
 
 
+def match_label(display_name):
+    """The tooltip of a machine folder's match terms row."""
+    return (f'Setups whose machine vendor, model or description contains one of these terms use '
+            f'the {display_name} folder. Separate terms with commas. Leave blank to match '
+            'automatically.')
+
+
 def match_row(display_name):
     """A new settings row: comma-separated terms that tie setups to this folder ('' = automatic)."""
-    return {'type': 'text', 'default': '',
-            'label': f'{display_name}: matches setups whose machine contains any of these '
-                     'comma-separated terms (vendor, model or description; blank = automatic '
-                     'matching; a term set here replaces automatic matching for this folder)'}
+    return {'type': 'text', 'default': '', 'label': match_label(display_name)}
+
+
+def relabel(settings):
+    """Set every stored machine row's tooltip to the current wording (a stored row keeps the
+    label it was created with). Returns True when a label changed."""
+    changed = False
+    for key, row in (settings or {}).items():
+        if not (isinstance(key, str) and isinstance(row, dict)):
+            continue
+        for prefix, label in ((RPM_KEY_PREFIX, rpm_label), (MATCH_KEY_PREFIX, match_label)):
+            if key.startswith(prefix):
+                text = label(folder_name(key[len(prefix):]))
+                if row.get('label') != text:
+                    row['label'] = text
+                    changed = True
+    return changed
 
 
 def match_overrides(settings):
@@ -141,27 +166,31 @@ def _auto_score(folder, fields):
     vendor, model, description = fields['vendor'], fields['model'], fields['description']
     both = vendor + model if vendor and model else ''
     rules = (
-        (EQUAL_SCORE, model and folder == model, 'name equals the model'),
-        (EQUAL_SCORE, both and folder == both, 'name equals vendor + model'),
-        (EQUAL_SCORE, description and folder == description, 'name equals the description'),
-        (MODEL_SCORE, both and _within(both, folder), 'name contains vendor + model'),
-        (MODEL_SCORE, model and _within(model, folder), 'name contains the model'),
-        (MODEL_SCORE, model and _within(folder, model), 'name is part of the model'),
+        (EQUAL_SCORE, model and folder == model, 'folder name matches the machine model'),
+        (EQUAL_SCORE, both and folder == both,
+         'folder name matches the machine vendor and model'),
+        (EQUAL_SCORE, description and folder == description,
+         'folder name matches the machine description'),
+        (MODEL_SCORE, both and _within(both, folder),
+         'folder name contains the machine vendor and model'),
+        (MODEL_SCORE, model and _within(model, folder), 'folder name contains the machine model'),
+        (MODEL_SCORE, model and _within(folder, model), 'folder name is part of the machine model'),
         (SPAN_SCORE, both and _within(folder, both) and folder not in vendor,
-         'name is part of vendor + model'),
+         'folder name is part of the machine vendor and model'),
         (DESCRIPTION_SCORE, description and _within(folder, description),
-         'name appears in the description'),
+         'folder name is part of the machine description'),
         (DESCRIPTION_SCORE, description and _within(description, folder),
-         'name contains the description'),
+         'folder name contains the machine description'),
         (VENDOR_SCORE, vendor and (folder == vendor or _within(vendor, folder)
-                                   or _within(folder, vendor)), 'name matches the vendor'),
+                                   or _within(folder, vendor)),
+         'folder name matches the machine vendor'),
     )
     for score, hit, why in rules:
         if hit:
             return score, why
     texts = [t for t in (model, both, description, vendor) if t]
     ratio = max((difflib.SequenceMatcher(None, folder, t).ratio() for t in texts), default=0.0)
-    return round(ratio * FUZZY_WEIGHT, 3), f'name is {ratio:.0%} similar to the machine'
+    return round(ratio * FUZZY_WEIGHT, 3), f'folder name is {ratio:.0%} similar to the machine'
 
 
 def suggest_machines(setup_machine, machine_folders, overrides=None):
@@ -174,7 +203,7 @@ def suggest_machines(setup_machine, machine_folders, overrides=None):
                      ignored; its automatic match is off, so a term can also stop a false match.
     Only scores >= MIN_SCORE are returned; confident() picks the confident top. Tied folders are
     all kept, ordered by name, so the caller shows every one rather than picking one. The reason
-    reads after the folder's name: 'Datron (name matches the vendor)'.
+    reads after the folder's name: 'Datron (folder name matches the machine vendor)'.
     """
     raw = setup_machine or {}
     fields = {k: _compact(raw.get(k, '')) for k in ('vendor', 'model', 'description')}
@@ -192,7 +221,8 @@ def suggest_machines(setup_machine, machine_folders, overrides=None):
         if terms:
             hit = next((typed for typed, term in terms if any(term in h for h in haystack)), None)
             if hit is not None:
-                found.append((machine_id, OVERRIDE_SCORE, f'your match term "{hit}"', name))
+                found.append((machine_id, OVERRIDE_SCORE,
+                              f'the machine contains the match term "{hit}"', name))
             continue
         folder = _compact(name)
         if not folder:

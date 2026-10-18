@@ -3,7 +3,7 @@
 
 """Copy chosen parts of one tool onto another, on the tools' JSON. Pure - no adsk.
 
-The user ticks which GROUPS travel, per tool and per match. apply() returns the new target JSON plus
+The user checks which GROUPS travel, per tool and per match. apply() returns the new target JSON plus
 a list of every field it changed, which is exactly what the before/after preview shows - so the
 preview cannot disagree with what gets written.
 
@@ -19,7 +19,7 @@ GROUPS (and the JSON each owns)
                  point at it stay linked) or is added; a preset only the target has is kept
 
 DEFAULTS
-    DEFAULT_GROUPS is what the page ticks first. 'number' is OFF both ways: library tools carry
+    DEFAULT_GROUPS is what the page checks first. 'number' is OFF both ways: library tools carry
     number 0 while a document numbers its tools, so pulling it would renumber every tool to T0.
 
 EQUALITY
@@ -41,8 +41,8 @@ GROUP_LABELS = {
     'lbh': 'Length below holder',
     'holder': 'Holder',
     'geometry': 'Geometry',
-    'name': 'Name',
-    'description': 'Comment & vendor',
+    'name': 'Description',
+    'description': 'Comment and vendor',
     'number': 'Tool number',
     'presets': 'Presets',
 }
@@ -60,7 +60,7 @@ _GEOMETRY_TOP_FIELDS = ('type', 'shaft', 'BMC', 'GRADE')
 
 
 class SyncRefused(ValueError):
-    """A group that cannot be copied safely; the message names the group and why."""
+    """A group that cannot be copied safely; the message says why and which group to clear."""
 
 
 def _scale(source, target):
@@ -122,8 +122,9 @@ def apply(target, source, groups):
         for k in _GEOMETRY_TOP_FIELDS:
             if k in source:
                 if k == 'shaft' and factor != 1.0:
-                    raise SyncRefused('geometry: the shaft profile cannot be converted between '
-                                      'inch and mm tools - untick Geometry or match a same-unit tool')
+                    raise SyncRefused('The shaft profile cannot be converted between inch and '
+                                      'mm tools. Clear Geometry, or select a tool in the same '
+                                      'units.')
                 _record(changes, 'geometry', k, out.get(k), source[k])
                 out[k] = copy.deepcopy(source[k])
 
@@ -153,8 +154,8 @@ def apply(target, source, groups):
 
     if 'presets' in groups:
         if factor != 1.0:
-            raise SyncRefused('presets: the source and target tools use different units, and '
-                              'preset feeds cannot be converted safely - untick Presets')
+            raise SyncRefused('The tools use different units, and preset feedrates cannot be '
+                              'converted. Clear Presets.')
         merged, preset_changes = merge_presets(toolrecord.presets(out), toolrecord.presets(source))
         out.setdefault('start-values', {})['presets'] = merged
         changes.extend(preset_changes)
@@ -185,7 +186,7 @@ def merge_presets(target_presets, source_presets):
             merged.append(incoming)
             by_name[preset_key(name)] = len(merged) - 1
             changes.append({'group': 'presets', 'field': f'preset {name}', 'before': None,
-                            'after': 'added: ' + _preset_line(incoming)})
+                            'after': 'Added: ' + _preset_line(incoming)})
             continue
         current = merged[index]
         if current.get('guid'):
@@ -216,18 +217,18 @@ def preset_differences(name, before, after):
 
 
 def _preset_line(preset):
-    """A one-line summary of a whole preset: rpm and cutting feed."""
+    """A one-line summary of a whole preset: spindle speed and cutting feedrate."""
     n, vf = preset.get('n'), preset.get('v_f')
-    rpm = f'{n:.0f} rpm' if _is_number(n) else '? rpm'
-    feed = f'feed {vf:.4g}' if _is_number(vf) else 'feed ?'
+    rpm = f'{n:.0f} rpm' if _is_number(n) else 'no spindle speed'
+    feed = f'cutting feedrate {vf:.6g}' if _is_number(vf) else 'no cutting feedrate'
     return f'{rpm}, {feed}'
 
 
 def preview(target, source):
     """What every group would change, one group at a time: ({group: [change]}, {group: reason}).
 
-    The groups own disjoint fields, so the changes of any ticked subset are exactly the union of
-    those groups' lists - the page filters this preview by the ticks and still equals the write.
+    The groups own disjoint fields, so the changes of any checked subset are exactly the union of
+    those groups' lists - the page filters this preview by the checked groups and still equals the write.
     """
     by_group, refused = {}, {}
     for group in GROUPS:
