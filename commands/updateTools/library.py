@@ -11,6 +11,16 @@ EVERY WRITE IS VERIFIED
     updateToolLibrary returning True is not proof: the library is re-read from its url afterwards
     and the written tools are compared. A write whose re-read disagrees is reported as a failure.
 
+HUB LIBRARIES ARE REPLACED, NOT UPDATED
+    Measured live: for a hub:// library updateToolLibrary returns True and changes nothing (JSON
+    and object paths alike), while cloud:// and local libraries take it normally. What works on a
+    hub is deleteAsset(url) then importToolLibrary(json, <parent folder>, <same name>), which
+    re-creates the library at the SAME url. save_library therefore REPLACES a hub library: it
+    snapshots the content first, and on a failed import or verification re-imports the snapshot
+    and reports both outcomes (a library deleted and not restored is said in so many words).
+    Replacing a hub library likely resets its hub version history; the page must tell the user
+    once, as a note on push / audit rows that target a hub library.
+
 THE LIBRARY TREE IS WALKED WITH A BUDGET
     A hub can be large and the walk is a network read; it stops at MAX_FOLDERS and says so.
 """
@@ -92,8 +102,35 @@ def library_tools(library_json):
     return list(enumerate(library_json.get('data') or []))
 
 
+def is_hub_url(url_text):
+    return str(url_text or '').lower().startswith('hub://')
+
+
+def hub_location(url_text):
+    """(folder url, library name) of a hub library url: 'hub://H/zDev/FE Test.hub' ->
+    ('hub://H/zDev', 'FE Test') - where importToolLibrary re-creates it under the same url."""
+    folder, _, leaf = str(url_text).rpartition('/')
+    name = leaf[:-4] if leaf.lower().endswith('.hub') else leaf
+    return folder, name
+
+
+HUB_REPLACE_NOTE = ('hub library: saved by replacing it (deleted and re-imported at the same '
+                    'address) - its hub version history is likely reset')
+
+
+def write_note(url_text):
+    """The one note a push / audit row shows for its target library ('' unless it is a hub)."""
+    return HUB_REPLACE_NOTE if is_hub_url(url_text) else ''
+
+
 def save_library(url_text, library_json, written_indices):
-    """Write a whole library back from JSON and verify the written tools landed. Returns (ok, why)."""
+    """Write a whole library back from JSON and verify the written tools landed. Returns (ok, why).
+
+    Cloud and local libraries: updateToolLibrary. Hub libraries: replaced (_save_hub_library),
+    because updateToolLibrary answers True there and changes nothing (measured live).
+    """
+    if is_hub_url(url_text):
+        return _save_hub_library(url_text, library_json, written_indices)
     libs = tool_libraries()
     url = _url(url_text)
     try:
@@ -102,6 +139,81 @@ def save_library(url_text, library_json, written_indices):
             return False, 'Fusion reported the library update failed'
     except Exception as e:
         return False, f'the library write raised {type(e).__name__}: {e}'
+    return _verify_saved(url_text, library_json, written_indices)
+
+
+def _import_hub(libs, url_text, library_json):
+    """Re-create a hub library at url_text from JSON. Returns (ok, why)."""
+    folder, name = hub_location(url_text)
+    try:
+        lib = adsk.cam.ToolLibrary.createFromJson(json.dumps(library_json))
+        new_url = libs.importToolLibrary(lib, _url(folder), name)
+    except Exception as e:
+        return False, f'importToolLibrary raised {type(e).__name__}: {e}'
+    if new_url is None:
+        return False, 'importToolLibrary returned no url'
+    landed = _safe(lambda: new_url.toString(), str(new_url))
+    if landed != url_text:
+        return False, f'importToolLibrary created {landed!r}, not {url_text!r}'
+    return True, ''
+
+
+def _delete_hub(libs, url_text):
+    """(gone, why): deleteAsset, then confirm the library no longer loads."""
+    try:
+        answered = libs.deleteAsset(_url(url_text))
+    except Exception as e:
+        answered, error = False, f'deleteAsset raised {type(e).__name__}: {e}'
+    else:
+        error = '' if answered else 'Fusion refused to delete it (deleteAsset returned False)'
+    gone = load_library(url_text)[1] is None
+    if gone:
+        return True, ''
+    return False, error or 'deleteAsset returned True but the library still loads'
+
+
+def _save_hub_library(url_text, library_json, written_indices):
+    """Replace a hub library: snapshot, deleteAsset, importToolLibrary under the same name, verify.
+
+    On a failed import or verification the snapshot is re-imported, and the message says both
+    outcomes - including the worst case, a library deleted and not restored.
+    """
+    libs = tool_libraries()
+    _, snapshot = load_library(url_text)
+    if snapshot is None:
+        return False, 'the hub library could not be read before replacing it - nothing was changed'
+    gone, why = _delete_hub(libs, url_text)
+    if not gone:
+        return False, f'the hub library could not be replaced: {why} - nothing was changed'
+    ok, why = _import_hub(libs, url_text, library_json)
+    if ok:
+        ok, why = _verify_saved(url_text, library_json, written_indices)
+    if ok:
+        return True, ''
+    restored, restore_why = _restore_hub(libs, url_text, snapshot)
+    if restored:
+        return False, (f'the hub library write failed ({why}); the library was restored from the '
+                       'copy read just before the write')
+    return False, (f'the hub library write failed ({why}) AND restoring it failed '
+                   f'({restore_why}): {url_text} WAS DELETED AND IS NOT RESTORED - its tools '
+                   'are not in the hub any more; re-create it from a backup or the document')
+
+
+def _restore_hub(libs, url_text, snapshot):
+    """Put the snapshot back at url_text (removing whatever the failed write left). (ok, why)."""
+    if load_library(url_text)[1] is not None:
+        gone, why = _delete_hub(libs, url_text)
+        if not gone:
+            return False, f'the failed write could not be removed: {why}'
+    ok, why = _import_hub(libs, url_text, snapshot)
+    if not ok:
+        return False, why
+    snap = snapshot.get('data') or []
+    return _verify_saved(url_text, snapshot, range(len(snap)))
+
+
+def _verify_saved(url_text, library_json, written_indices):
+    """Re-read a written library and compare the written tools. Returns (ok, why)."""
     _, stored = load_library(url_text)
     if stored is None:
         return False, 'the library could not be re-read after writing'

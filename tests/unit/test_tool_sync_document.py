@@ -1011,3 +1011,128 @@ class TestWriteDocumentTool:
         bare = _Job('Probe', 9, _cutting_knobs(), shelf)
         ok, why, _ = library.write_operation_tool(cam, bare, tool('a'))
         assert not ok and "'Probe' has no tool" in why
+
+
+# ---------------------------------------------------------------------------------------------
+# Saving a library: hub libraries are replaced (delete + import), cloud / local updated
+# ---------------------------------------------------------------------------------------------
+class _Address:
+    def __init__(self, text):
+        self.text = text
+
+    def toString(self):
+        return self.text
+
+
+class _StoredLibrary:
+    def __init__(self, data):
+        self.data = data
+
+    def toJson(self):
+        return json.dumps(self.data)
+
+
+class _Libraries:
+    """ToolLibraries as measured live: updateToolLibrary answers True on a hub url and changes
+    nothing; deleteAsset + importToolLibrary(lib, parent folder, name) re-create a hub library at
+    the same url. Every delete / import is recorded in calls."""
+    def __init__(self, store):
+        self.store = {url: copy.deepcopy(data) for url, data in store.items()}
+        self.calls = []
+        self.import_failures = 0          # how many imports raise before one succeeds
+        self.import_corrupts = False      # the first import lands different content
+        self.delete_refuses = False
+
+    def toolLibraryAtURL(self, address):
+        data = self.store.get(address.toString())
+        return _StoredLibrary(copy.deepcopy(data)) if data is not None else None
+
+    def updateToolLibrary(self, address, lib):
+        url = address.toString()
+        self.calls.append(('update', url))
+        if not url.startswith('hub://'):
+            self.store[url] = json.loads(lib.text)
+        return True
+
+    def deleteAsset(self, address):
+        url = address.toString()
+        self.calls.append(('delete', url))
+        if self.delete_refuses:
+            return False
+        return self.store.pop(url, None) is not None
+
+    def importToolLibrary(self, lib, folder, name):
+        self.calls.append(('import', folder.toString(), name))
+        if self.import_failures:
+            self.import_failures -= 1
+            raise RuntimeError('import failed')
+        url = f'{folder.toString()}/{name}.hub'
+        data = json.loads(lib.text)
+        if self.import_corrupts:
+            self.import_corrupts = False
+            data = {'data': data['data'][:1]}
+        self.store[url] = data
+        return _Address(url)
+
+
+HUB = 'hub://P3D Creations/zDev/FE Test Datron.hub'
+OLD = {'data': [tool('a'), tool('b')]}
+NEW = {'data': [tool('a'), tool('b', **{'start-values': {'presets': [dict(PRESET, v_f=3333.0)]}})]}
+
+
+@pytest.fixture
+def libraries(monkeypatch):
+    fake = _Libraries({HUB: OLD, 'cloud://Scratch.tools': OLD})
+    monkeypatch.setattr(library, 'tool_libraries', lambda: fake)
+    monkeypatch.setattr(library.adsk.core, 'URL', types.SimpleNamespace(create=_Address))
+    monkeypatch.setattr(library.adsk.cam, 'ToolLibrary', types.SimpleNamespace(
+        createFromJson=lambda text: types.SimpleNamespace(text=text)))
+    return fake
+
+
+class TestSaveLibrary:
+    def test_hub_location_is_the_parent_folder_and_the_name_without_hub(self):
+        assert library.hub_location(HUB) == ('hub://P3D Creations/zDev', 'FE Test Datron')
+        assert library.write_note(HUB) == library.HUB_REPLACE_NOTE
+        assert library.write_note('cloud://Scratch.tools') == ''
+
+    def test_cloud_and_local_libraries_are_updated_in_place(self, libraries):
+        assert library.save_library('cloud://Scratch.tools', NEW, [1]) == (True, '')
+        assert libraries.calls == [('update', 'cloud://Scratch.tools')]
+        assert libraries.store['cloud://Scratch.tools'] == NEW
+
+    def test_a_hub_library_is_deleted_and_re_imported_at_the_same_url(self, libraries):
+        assert library.save_library(HUB, NEW, [1]) == (True, '')
+        assert libraries.calls == [('delete', HUB),
+                                   ('import', 'hub://P3D Creations/zDev', 'FE Test Datron')]
+        assert libraries.store[HUB] == NEW
+
+    def test_a_failed_import_restores_the_snapshot_and_says_so(self, libraries):
+        libraries.import_failures = 1
+        ok, why = library.save_library(HUB, NEW, [1])
+        assert not ok and 'import failed' in why and 'was restored' in why
+        assert [c[0] for c in libraries.calls] == ['delete', 'import', 'import']
+        assert libraries.store[HUB] == OLD
+
+    def test_a_write_that_lands_wrong_is_replaced_by_the_snapshot(self, libraries):
+        libraries.import_corrupts = True
+        ok, why = library.save_library(HUB, NEW, [1])
+        assert not ok and 'holds 1 tools, expected 2' in why and 'was restored' in why
+        assert [c[0] for c in libraries.calls] == ['delete', 'import', 'delete', 'import']
+        assert libraries.store[HUB] == OLD
+
+    def test_a_library_deleted_and_not_restored_is_said_in_so_many_words(self, libraries):
+        libraries.import_failures = 2
+        ok, why = library.save_library(HUB, NEW, [1])
+        assert not ok and 'WAS DELETED AND IS NOT RESTORED' in why and HUB in why
+        assert HUB not in libraries.store
+
+    def test_a_refused_delete_changes_nothing(self, libraries):
+        libraries.delete_refuses = True
+        ok, why = library.save_library(HUB, NEW, [1])
+        assert not ok and 'nothing was changed' in why and 'deleteAsset returned False' in why
+        assert libraries.calls == [('delete', HUB)] and libraries.store[HUB] == OLD
+
+    def test_an_unreadable_hub_library_is_never_deleted(self, libraries):
+        ok, why = library.save_library('hub://P3D Creations/zDev/Missing.hub', NEW, [1])
+        assert not ok and 'could not be read before replacing' in why and libraries.calls == []
