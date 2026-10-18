@@ -339,23 +339,36 @@ def _verify_saved(libs, url_text, library_json, written_indices):
     return True, ''
 
 
-#: Fields Fusion re-derives on a save, left out when a write is verified: tip / shoulder diameter
-#: are filled in from DC on a library save (matching.py), the assembly gauge length follows the
-#: holder and LB, and last_modified is a save timestamp. LIVE CHECK (live check 5): diff a written
-#: library / document tool against its re-read and extend this set with every re-derived field.
-REDERIVED_FIELDS = (('geometry', 'tip-diameter'), ('geometry', 'shoulder-diameter'),
-                    ('geometry', 'assemblyGaugeLength'), ('last_modified',),
-                    ('holder', 'last_modified'))
+#: Left out when a write is verified ('*': every list item): what Fusion fills in or re-derives on
+#: filing a tool (each preset's sync.REDERIVED_PRESET_KEYS), save timestamps, and the
+#: expressions.tool_description op.tool's transient copy lacks. n, v_f and other feeds are compared.
+REDERIVED_FIELDS = ((('geometry', 'tip-diameter'), ('geometry', 'shoulder-diameter'),
+                     ('geometry', 'assemblyGaugeLength'), ('last_modified',),
+                     ('holder', 'last_modified'), ('expressions', 'tool_description'))
+                    + tuple(('start-values', 'presets', '*', key)
+                            for key in sync.REDERIVED_PRESET_KEYS))
+
+
+def _drop(node, path):
+    """Remove path from node in place; a '*' step covers every item of a list."""
+    if not path:
+        return
+    key, rest = path[0], path[1:]
+    if key == '*':
+        children = node if isinstance(node, list) else []
+    elif isinstance(node, dict) and not rest:
+        node.pop(key, None)
+        return
+    else:
+        children = [node.get(key)] if isinstance(node, dict) else []
+    for child in children:
+        _drop(child, rest)
 
 
 def _without(tool_json, paths):
     out = copy.deepcopy(tool_json if isinstance(tool_json, dict) else {})
     for path in paths:
-        parent = out
-        for key in path[:-1]:
-            parent = parent.get(key) if isinstance(parent, dict) else None
-        if isinstance(parent, dict):
-            parent.pop(path[-1], None)
+        _drop(out, path)
     return out
 
 

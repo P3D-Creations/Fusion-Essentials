@@ -178,6 +178,52 @@ class TestSync:
         assert rows == {'preset Slotting / f_z': (0.003, 0.004),
                         'preset Slotting / expression tool_feedPerTooth': ('.003 in', '.004 in')}
 
+    @pytest.mark.parametrize('source_expressions, written', [
+        ({'tool_description': "'Datron 8mm'"}, {'tool_description': "'Datron 8mm'"}),
+        (None, {}),
+    ])
+    def test_a_changed_name_takes_the_sources_expression_or_drops_the_stale_one(
+            self, source_expressions, written):
+        target = tool(description='Datron 8mm 17mm LOC',
+                      expressions={'tool_description': "'Datron 8mm 17mm LOC'"})
+        out, changes = sync.apply(target, tool(description='Datron 8mm',
+                                               expressions=source_expressions), ['name'])
+        assert out['expressions'] == written
+        assert [c['field'] for c in changes] == ['description']
+
+    def test_only_the_expressions_of_changed_fields_move(self):
+        held = {'tool_description': "'1/4\" 3FL Bull'", 'tool_bodyLength': '1.5 in',
+                'tool_fluteLength': '.375 in', 'tool_productId': "'AC-3156'"}
+        source = tool(geometry=dict(TOOL['geometry'], LB=2.0),
+                      expressions={'tool_bodyLength': '2 in', 'tool_fluteLength': '.5 in'})
+        out, _changes = sync.apply(tool(expressions=held), source, ['lbh', 'name', 'description'])
+        assert out['expressions'] == dict(held, tool_bodyLength='2 in')
+
+    def test_a_length_expression_is_not_carried_between_units(self):
+        source = _metric_twin(expressions={'tool_bodyLength': '50 mm'})
+        source['geometry']['LB'] = 50.0
+        out, _changes = sync.apply(tool(expressions={'tool_bodyLength': '1.5 in'}), source,
+                                   ['lbh'])
+        assert out['expressions'] == {} and out['geometry']['LB'] == pytest.approx(50.0 / 25.4)
+
+    def test_a_rederived_preset_value_alone_is_no_change_and_keeps_the_target_value(self):
+        source = dict(PRESET, v_c=612.0, f_n=0.0031, v_f_transition=90.0)
+        target = tool(**{'start-values': {'presets': [dict(PRESET, v_f_transition=82.506)]}})
+        out, changes = sync.apply(target, tool(**{'start-values': {'presets': [source]}}),
+                                  ['presets'])
+        assert changes == []
+        (kept,) = toolrecord.presets(out)
+        assert (kept['v_c'], kept['f_n'], kept['v_f_transition']) == (600.0, 0.0027, 82.506)
+
+    @pytest.mark.parametrize('driver', ['n', 'v_f'])
+    def test_a_rederived_value_travels_when_spindle_speed_or_feed_differs(self, driver):
+        source = dict(PRESET, v_c=612.0, **{driver: PRESET[driver] * 1.02})
+        out, changes = sync.apply(tool(), tool(**{'start-values': {'presets': [source]}}),
+                                  ['presets'])
+        assert {c['field'] for c in changes} == {f'preset Slotting / {driver}',
+                                                 'preset Slotting / v_c'}
+        assert toolrecord.presets(out)[0]['v_c'] == 612.0
+
     def test_presets_across_units_are_refused(self):
         with pytest.raises(sync.SyncRefused):
             sync.apply(tool(unit='millimeters'), tool(), ['presets'])

@@ -13,6 +13,7 @@ remove() can be made to lie.
 import copy
 import importlib
 import json
+import math
 import os
 import re
 import sys
@@ -482,16 +483,39 @@ class _Cutter(FakeTool):
 
 
 class _TransientTool:
-    """What live op.tool answers: a TRANSIENT copy - toJson() reads, presets raise (measured)."""
+    """What live op.tool answers: a TRANSIENT copy - toJson() reads without the entry's
+    expressions.tool_description, presets raise (measured)."""
     def __init__(self, held):
         self._held = held
 
     def toJson(self):
-        return self._held.toJson()
+        data = json.loads(self._held.toJson())
+        if isinstance(data.get('expressions'), dict):
+            data['expressions'].pop('tool_description', None)
+        return json.dumps(data)
 
     @property
     def presets(self):
         raise RuntimeError('3 : Invalid transient tool.')
+
+
+def _filed(data, index):
+    """The entry Fusion files from tool JSON (measured): a fresh brace guid, never the JSON's, and
+    each preset's v_c, f_n, f_z and v_f_transition re-derived from n, v_f, DC and NOF. The
+    v_f_transition formula is this fake's stand-in (= v_f); only that it moves is measured."""
+    out = dict(copy.deepcopy(data), guid='{6450749b-bcb3-402f-86cb-%012d}' % index)
+    geometry = out.get('geometry') or {}
+    per_unit = 12.0 if toolrecord.unit_factor(out) != 1.0 else 1000.0
+    for preset in toolrecord.presets(out):
+        n, v_f = preset.get('n'), preset.get('v_f')
+        if not n or v_f is None:
+            continue
+        preset.update(f_n=v_f / n, v_f_transition=v_f)
+        if geometry.get('NOF'):
+            preset['f_z'] = v_f / (n * geometry['NOF'])
+        if geometry.get('DC'):
+            preset['v_c'] = math.pi * geometry['DC'] * n / per_unit
+    return out
 
 
 class _Job(FakeOperation):
@@ -530,8 +554,7 @@ class _Job(FakeOperation):
     def tool(self, value):
         changed = self._tool is not None and value is not self._tool
         if value is not None and self._shelf is not None and value not in self._shelf.tools:
-            # Fusion files a tool it is handed into the document, under a NEW guid.
-            value.data = dict(value.data, guid=f"{value.data['guid']}-doc{len(self._shelf.tools)}")
+            value.data = _filed(value.data, len(self._shelf.tools))
             self._shelf.tools.append(value)
         self._tool = value
         if changed:
@@ -552,9 +575,8 @@ class _CopyingJob(_Job):
 
 
 class _KeepGuidJob(_Job):
-    """Fusion filing a tool it is handed under the JSON's OWN guid, as dtl.add does (fact 4).
-    Whether op.tool = createFromJson does too is live check 2: the new entry then shares the
-    replaced entry's guid."""
+    """INJECTED: a tool filed under the JSON's OWN guid, as dtl.add does (fact 4), so two entries
+    share a guid. op.tool = createFromJson files a fresh brace guid instead (measured)."""
     @_Job.tool.setter
     def tool(self, value):
         guid = value.data.get('guid') if value is not None else None
@@ -563,8 +585,8 @@ class _KeepGuidJob(_Job):
             value.data = dict(value.data, guid=guid)
 
 
-#: The two filing behaviours every write path runs through until live check 2 settles it.
-JOBS = (_Job, _KeepGuidJob)
+#: The filing behaviour every write path runs through (measured).
+JOBS = (_Job,)
 
 
 class _DetachedJob(_Job):
@@ -837,7 +859,7 @@ class TestRelinkPreserving:
         ok, why, _ = library.relink_preserving(op, tool('a', number=8), 'Slotting', cam=cam)
         assert ok and why == ''
         assert len(shelf.tools) == 2 and op._tool is shelf.tools[1]
-        assert not any(document_tools.is_brace_guid(t.data['guid']) for t in shelf.tools)
+        assert [document_tools.is_brace_guid(t.data['guid']) for t in shelf.tools] == [False, True]
         assert library.operation_cutting_values(op)[0]['tool_feedCutting'] == 1500.0
 
     def test_a_json_relink_that_files_a_clone_too_is_a_failure(self, from_json):
@@ -966,19 +988,65 @@ class _StrayJob(_Job):
                 guid='{c94afbd9-7777-4000-8000-%012d}' % len(self._shelf.tools))))
 
 
-class _BraceJob(_Job):
-    """Fusion filing a tool it is handed under a brace guid (whether it keeps the JSON's guid,
-    files a new one or a brace one is live check 2): a used brace-guid tool is no stray."""
+class _DriftJob(_Job):
+    """INJECTED fault: the entry filed from JSON reads its presets' `drift` key (n or v_f) moved."""
+    drift = 'n'
+
     @_Job.tool.setter
     def tool(self, value):
-        filed = self._shelf is not None and value not in self._shelf.tools
+        filing = value is not None and self._shelf is not None and value not in self._shelf.tools
         _Job.tool.fset(self, value)
-        if filed:
-            value.data = dict(value.data, guid='{c94afbd9-8888-4000-8000-%012d}' % len(
-                self._shelf.tools))
+        if filing:
+            for preset in toolrecord.presets(value.data):
+                preset[self.drift] += 100.0
 
 
 class TestWriteDocumentTool:
+    def test_operations_sharing_a_tool_move_when_the_re_read_differs_only_where_fusion_derives(
+            self, from_json):
+        named = {'tool_description': "'6mm 3FL'"}
+        cam, shelf = _world([tool('a', expressions=named)],
+                            [('Face', 0), ('Pocket', 0), ('Drill', 0)])
+        stale = dict(PRESET, n=8000.0, v_c=999.0, f_z=0.5, f_n=0.5, v_f_transition=5100.0)
+        written = tool('a', expressions=named, **{'start-values': {'presets': [stale]}})
+        ok, why, detail = library.relink_group(cam, shelf.ops, written, 'a')
+        assert ok, why
+        (filed,) = shelf.tools                          # one entry before, one after
+        assert shelf.removed == [0] and detail['removed_old'] and detail['new_index'] == 0
+        assert all(op._tool is filed for op in shelf.ops)
+        (preset,) = toolrecord.presets(filed.data)      # the re-read is not what was written
+        assert (preset['n'], preset['v_f']) == (8000.0, 1200.0)
+        assert preset['v_c'] != 999.0 and preset['f_z'] != 0.5 and preset['f_n'] != 0.5
+        assert preset['v_f_transition'] != 5100.0
+        assert json.loads(shelf.ops[0].tool.toJson())['expressions'] == {}
+        assert filed.data['guid'] != 'a' and document_tools.is_brace_guid(filed.data['guid'])
+
+    @pytest.mark.parametrize('key', ['n', 'v_f'])
+    def test_a_filed_tool_whose_spindle_speed_or_feed_moved_fails_and_the_rest_stay(
+            self, from_json, key):
+        cam, shelf = _world([tool('a')], [('Face', 0), ('Pocket', 0), ('Drill', 0)], _DriftJob)
+        for op in shelf.ops:
+            op.drift = key
+        ok, why, detail = library.relink_group(cam, shelf.ops, tool('a', number=12), 'a')
+        assert not ok and why.startswith(
+            'Face: The operation reads back a different tool than the one set.')
+        assert [r['ok'] for r in detail['operations']] == [False, False, False]
+        assert shelf.tools[0].data['guid'] == 'a' and shelf.removed == []
+        assert all(op._tool is shelf.tools[0] for op in shelf.ops[1:])
+
+    @pytest.mark.parametrize('key, same', [('v_c', True), ('f_z', True), ('f_n', True),
+                                           ('v_f_transition', True), ('n', False),
+                                           ('v_f', False), ('v_f_leadIn', False)])
+    def test_same_tool_sets_aside_only_what_fusion_re_derives(self, key, same):
+        a = tool('a', expressions={'tool_description': "'x'", 'tool_bodyLength': '20 mm'},
+                 **{'start-values': {'presets': [dict(PRESET, name='Second'), PRESET]}})
+        b = copy.deepcopy(a)
+        b['start-values']['presets'][1][key] = 7.0
+        del b['expressions']['tool_description']
+        assert library.same_tool(a, b) is same
+        del b['expressions']['tool_bodyLength']
+        assert library.same_tool(a, b) is False
+
     def test_the_fake_update_refuses_a_created_tool_and_leaves_a_stray_as_measured(self, from_json):
         cam, shelf = _world([tool('a')], [])
         with pytest.raises(RuntimeError, match='Unknown tool id'):
@@ -1064,8 +1132,8 @@ class TestWriteDocumentTool:
 
     def test_a_new_tool_filed_under_a_brace_guid_is_used_so_it_stays(self, from_json):
         shelf = _ToolShelf([tool('a', number=5)])
-        shelf.ops.append(_BraceJob('Face', 1, _cutting_knobs(), shelf, tool_=shelf.tools[0],
-                                   resets=_RESETS))
+        shelf.ops.append(_Job('Face', 1, _cutting_knobs(), shelf, tool_=shelf.tools[0],
+                              resets=_RESETS))
         ok, why, detail = library.renumber_document_tool(
             types.SimpleNamespace(documentToolLibrary=shelf), 0, 12)
         assert ok, why
@@ -1356,7 +1424,7 @@ class TestSaveLibrary:
         assert libraries.store['cloud://Scratch.tools'] == NEW
 
     def test_a_save_that_loses_a_preset_value_is_a_failure(self, libraries):
-        libraries.drop = ('v_c',)
+        libraries.drop = ('v_f_plunge',)
         ok, why = library.save_library('cloud://Scratch.tools', NEW, [1])
         assert not ok and why == '6mm 3FL reads back differently from what was written.'
 

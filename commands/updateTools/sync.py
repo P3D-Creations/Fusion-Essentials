@@ -17,6 +17,8 @@ GROUPS (and the JSON each owns)
     presets      start-values.presets, merged BY NAME: a preset the source has replaces the
                  same-named one on the target (keeping the target's preset id, so operations that
                  point at it stay linked) or is added; a preset only the target has is kept
+    A field a group changes takes its top-level expression with it (FIELD_EXPRESSIONS): the
+    source's, or none - never the target's stale one. It is not a change row of its own.
 
 DEFAULTS
     DEFAULT_GROUPS is what the page checks first. 'number' is OFF both ways: library tools carry
@@ -58,6 +60,23 @@ _DESCRIPTION_FIELDS = ('vendor', 'product-id', 'product-link')
 _NUMBER_FIELDS = ('number', 'length-offset', 'diameter-offset')
 _GEOMETRY_TOP_FIELDS = ('type', 'shaft', 'BMC', 'GRADE')
 
+#: Preset values Fusion re-derives from n, v_f and the cutter when it files a tool (measured),
+#: each with the preset expression that would carry it when the user typed it.
+REDERIVED_PRESET_KEYS = {'v_c': 'tool_surfaceSpeed', 'f_n': 'tool_feedPerRevolution',
+                         'f_z': 'tool_feedPerTooth', 'v_f_transition': 'tool_feedTransition'}
+
+#: A field's entry in the tool's top-level 'expressions' (its Tool.parameters name). Fusion files
+#: a stale entry as written (measured on tool_description), so a changed field carries the source's.
+FIELD_EXPRESSIONS = {
+    'description': 'tool_description', 'product-id': 'tool_productId', 'vendor': 'tool_vendor',
+    'product-link': 'tool_productLink', 'comment': 'tool_comment',
+    'LB': 'tool_bodyLength', 'LCF': 'tool_fluteLength', 'shoulder-length': 'tool_shoulderLength',
+    'DC': 'tool_diameter', 'RE': 'tool_cornerRadius', 'OAL': 'tool_overallLength',
+    'SFDM': 'tool_shaftDiameter', 'shoulder-diameter': 'tool_shoulderDiameter',
+    'NOF': 'tool_numberOfFlutes', 'number': 'tool_number', 'length-offset': 'tool_lengthOffset',
+    'diameter-offset': 'tool_diameterOffset',
+}
+
 
 class SyncRefused(ValueError):
     """A group that cannot be copied safely; the message says why and which group to clear."""
@@ -92,8 +111,26 @@ def same_value(a, b):
 
 
 def _record(changes, group, field, before, after):
-    if not same_value(before, after):
-        changes.append({'group': group, 'field': field, 'before': before, 'after': after})
+    """Append a change row when before and after differ; True when it did."""
+    if same_value(before, after):
+        return False
+    changes.append({'group': group, 'field': field, 'before': before, 'after': after})
+    return True
+
+
+def _carry_expression(out, source, field, factor):
+    """Give out the source's expression for a changed field, or drop out's stale one. A length
+    expression is not carried between units: the converted number stands alone."""
+    param = FIELD_EXPRESSIONS.get(field)
+    if param is None:
+        return
+    src = source.get('expressions') if isinstance(source.get('expressions'), dict) else {}
+    held = out.get('expressions') if isinstance(out.get('expressions'), dict) else None
+    if param in src and not (factor != 1.0 and field in toolrecord.LENGTH_KEYS):
+        out['expressions'] = held if held is not None else {}
+        out['expressions'][param] = src[param]
+    elif held is not None:
+        held.pop(param, None)
 
 
 def apply(target, source, groups):
@@ -109,7 +146,8 @@ def apply(target, source, groups):
 
     if 'lbh' in groups and toolrecord.LBH_KEY in src_geo:
         value = src_geo[toolrecord.LBH_KEY] * factor
-        _record(changes, 'lbh', 'geometry.LB', out_geo.get(toolrecord.LBH_KEY), value)
+        if _record(changes, 'lbh', 'geometry.LB', out_geo.get(toolrecord.LBH_KEY), value):
+            _carry_expression(out, source, toolrecord.LBH_KEY, factor)
         out_geo[toolrecord.LBH_KEY] = value
 
     if 'geometry' in groups:
@@ -117,7 +155,8 @@ def apply(target, source, groups):
         for k, v in converted.items():
             if k == toolrecord.LBH_KEY:
                 continue
-            _record(changes, 'geometry', f'geometry.{k}', out_geo.get(k), v)
+            if _record(changes, 'geometry', f'geometry.{k}', out_geo.get(k), v):
+                _carry_expression(out, source, k, factor)
             out_geo[k] = v
         for k in _GEOMETRY_TOP_FIELDS:
             if k in source:
@@ -134,22 +173,28 @@ def apply(target, source, groups):
         out['holder'] = copy.deepcopy(source.get('holder') or {})
 
     if 'name' in groups:
-        _record(changes, 'name', 'description', out.get('description'), source.get('description'))
+        if _record(changes, 'name', 'description', out.get('description'),
+                   source.get('description')):
+            _carry_expression(out, source, 'description', factor)
         out['description'] = source.get('description', '')
 
     if 'description' in groups:
         src_post, out_post = toolrecord.post(source), out.setdefault('post-process', {})
-        _record(changes, 'description', 'comment', out_post.get('comment'), src_post.get('comment'))
+        if _record(changes, 'description', 'comment', out_post.get('comment'),
+                   src_post.get('comment')):
+            _carry_expression(out, source, 'comment', factor)
         out_post['comment'] = src_post.get('comment', '')
         for k in _DESCRIPTION_FIELDS:
-            _record(changes, 'description', k, out.get(k), source.get(k))
+            if _record(changes, 'description', k, out.get(k), source.get(k)):
+                _carry_expression(out, source, k, factor)
             out[k] = source.get(k, '')
 
     if 'number' in groups:
         src_post, out_post = toolrecord.post(source), out.setdefault('post-process', {})
         for k in _NUMBER_FIELDS:
             if k in src_post:
-                _record(changes, 'number', k, out_post.get(k), src_post[k])
+                if _record(changes, 'number', k, out_post.get(k), src_post[k]):
+                    _carry_expression(out, source, k, factor)
                 out_post[k] = src_post[k]
 
     if 'presets' in groups:
@@ -171,9 +216,9 @@ def preset_key(name):
 def merge_presets(target_presets, source_presets):
     """Merge by name (preset_key): replace same-named, add new, keep target-only.
 
-    A replaced preset contributes one change per differing key ('preset Slotting / v_f'), and one
-    per differing typed expression ('preset Slotting / expression tool_surfaceSpeed'), so the
-    preview says WHAT differs rather than two identical one-line summaries.
+    A replaced preset contributes one change per differing key ('preset Slotting / v_f') and typed
+    expression. Where both agree on n and v_f, the target keeps a REDERIVED_PRESET_KEYS value whose
+    typed expression they also agree on: Fusion re-derives it on filing, so it is no change.
     """
     by_name = {preset_key(p.get('name')): i for i, p in enumerate(target_presets)}
     merged = [copy.deepcopy(p) for p in target_presets]
@@ -191,6 +236,12 @@ def merge_presets(target_presets, source_presets):
         current = merged[index]
         if current.get('guid'):
             incoming['guid'] = current['guid']      # operations reference presets by id
+        if all(same_value(current.get(k), incoming.get(k)) for k in ('n', 'v_f')):
+            typed = [p.get('expressions') if isinstance(p.get('expressions'), dict) else {}
+                     for p in (current, incoming)]
+            for key, param in REDERIVED_PRESET_KEYS.items():
+                if key in current and typed[0].get(param) == typed[1].get(param):
+                    incoming[key] = copy.deepcopy(current[key])
         changes.extend(preset_differences(name, current, incoming))
         merged[index] = incoming
     return merged, changes
