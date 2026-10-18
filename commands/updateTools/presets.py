@@ -30,7 +30,7 @@ THE DIFF IS THE WRITE
 import copy
 import uuid
 
-from . import app_data, plan, rpm, sync, toolrecord
+from . import app_data, plan, sync, toolrecord
 
 #: The order the compare window lists keys in; any other labelled key follows, alphabetically.
 #: A key app_data.PRESET_FIELDS has no label for (material, use-stepdown ...) is not listed.
@@ -124,6 +124,11 @@ def preset_diff(before, after, tool_json):
     return rows
 
 
+def _diameter(tool_json):
+    """The tool's DC in its own unit, or None."""
+    return ((tool_json or {}).get('geometry') or {}).get('DC')
+
+
 def _find_preset(presets, name):
     """The one preset named `name` (case- and space-insensitive): (preset, '') or (None, why)."""
     wanted = _norm(name)
@@ -184,17 +189,14 @@ def plan_preset_save(doc_tool_json, op_preset_name, op_values, op_expressions, n
         else:
             mode, name = 'new', wanted
     candidate = plan.preset_from_operation(base, op_values or {}, op_expressions or {},
-                                           tool_json.get('unit', ''))
+                                           tool_json.get('unit', ''), _diameter(tool_json))
     candidate['name'] = name
     if mode == 'update' and target.get('guid'):
         candidate['guid'] = target['guid']
     elif mode == 'new':
         candidate['guid'] = str(uuid.uuid4())   # Fusion gives an id-less preset one of its own
-    for param in plan.unused_parameters(base):
-        typed = (op_expressions or {}).get(param)
-        if isinstance(typed, str) and rpm.literal(typed) is not None:
-            out['notes'].append(f'{app_data.preset_field(param, False)[0]} {typed.strip()} is not '
-                                'saved, as the preset does not use it.')
+    if plan.full_width_stepover(op_values, tool_json.get('unit', ''), _diameter(tool_json)):
+        out['notes'].append('Stepover equals the tool diameter and is not saved.')
     diff = preset_diff(target if mode == 'update' else None, candidate, tool_json)
     out.update({'mode': mode, 'name': name, 'target': target, 'preset': candidate, 'diff': diff,
                 'unchanged': mode == 'update' and not any(r['changed'] for r in diff)})

@@ -950,7 +950,8 @@ def push_sources(entries, use_operation_values):
         base = next((p for p in toolrecord.presets(tool)
                      if sync.preset_key(p.get('name')) == key), None)
         edited = plan.preset_from_operation(base, entry.get('values') or {},
-                                            entry.get('expressions') or {}, tool.get('unit'))
+                                            entry.get('expressions') or {}, tool.get('unit'),
+                                            (tool.get('geometry') or {}).get('DC'))
         edited['name'] = preset_name if base is None else base.get('name', preset_name)
         held = src['edited'].get(key)
         if held is None:

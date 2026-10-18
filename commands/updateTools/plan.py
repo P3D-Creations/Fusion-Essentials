@@ -271,23 +271,28 @@ _PRESET_VALUE_KEYS = {
 _PRESET_TEXT_KEYS = {'tool_coolant': 'tool-coolant', 'tool_rampAngle': 'ramp-angle'}
 _FEED_LIKE = ('v_f', 'v_f_plunge', 'v_f_ramp', 'v_f_leadIn', 'v_f_leadOut', 'v_f_transition')
 _LENGTH_LIKE = ('f_z', 'f_n', 'stepdown', 'stepover')
-#: A preset key written only when the preset's flag is True: Fusion turns the flag on when the
-#: key is present (measured), so writing it would switch the preset to use it.
+#: The flag a written key sets: Fusion turns it on when the key is present (measured), so the
+#: plan sets it too and the written preset reads back as written.
 _FLAGGED_KEYS = {'stepdown': 'use-stepdown', 'stepover': 'use-stepover'}
-
-
-def unused_parameters(base_preset):
-    """[operation parameter] preset_from_operation leaves out for this base preset: stepdown /
-    stepover unless the preset's use-stepdown / use-stepover is True (all of them without one)."""
-    return [param for param, key in _PRESET_VALUE_KEYS.items()
-            if key in _FLAGGED_KEYS and (base_preset or {}).get(_FLAGGED_KEYS[key]) is not True]
-
+#: A stepover within this relative tolerance of the tool diameter is a full-width cut: no stepover.
+FULL_WIDTH_REL_TOL = 1e-3
 
 #: Fusion's internal length unit is the centimetre: a 0.15 mm chip load reads 0.015.
 _CM_TO_MM = 10.0
 
 
-def preset_from_operation(base_preset, values, expressions, unit):
+def full_width_stepover(values, unit, diameter):
+    """True when the operation's tool_stepover (cm) equals the tool diameter (DC, in the tool's
+    unit) within FULL_WIDTH_REL_TOL, once converted to the tool's unit."""
+    stepover = (values or {}).get('tool_stepover')
+    if stepover is None or not isinstance(diameter, (int, float)) or diameter <= 0:
+        return False
+    to_tool_unit = toolrecord.INCH if str(unit).lower().startswith('inch') else 1.0
+    return abs(float(stepover) * _CM_TO_MM / to_tool_unit - diameter) <= (
+        FULL_WIDTH_REL_TOL * diameter)
+
+
+def preset_from_operation(base_preset, values, expressions, unit, diameter=None):
     """A preset JSON carrying an operation's current cutting values.
 
     base_preset: the document tool's preset the operation uses (its name/id/material are kept)
@@ -299,11 +304,17 @@ def preset_from_operation(base_preset, values, expressions, unit):
                  '.003 in') or is the base preset's own expression for that field; Fusion's default
                  formulas ('tool_diameter * Math.PI * tool_spindleSpeed') are dropped
     unit:        the tool's 'unit' ('inches' / 'millimeters') - preset numbers are in the tool's unit
-    The parameters unused_parameters names are not written; the use-* flags are kept as they are.
+    diameter:    the tool's DC in its unit. A written stepdown / stepover sets its use-* flag True;
+                 a full-width stepover (full_width_stepover) is not written and sets use-stepover
+                 False; with no value on the operation the flag stays as the base has it.
     """
     out = copy.deepcopy(base_preset) if base_preset else {'name': 'From operation'}
     base_expressions = (base_preset or {}).get('expressions') or {}
-    skipped = set(unused_parameters(base_preset))
+    skipped = set()
+    if full_width_stepover(values, unit, diameter):
+        skipped.add('tool_stepover')
+        out.pop('stepover', None)
+        out['use-stepover'] = False
     inch = str(unit).lower().startswith('inch')
     to_tool_unit = toolrecord.INCH if inch else 1.0
     # Surface speed: fpm for inch tools (1 fpm = 304.8 mm/min), m/min for mm tools.
@@ -319,6 +330,8 @@ def preset_from_operation(base_preset, values, expressions, unit):
         elif key in _LENGTH_LIKE:
             value = value * _CM_TO_MM / to_tool_unit
         out[key] = value
+        if key in _FLAGGED_KEYS:
+            out[_FLAGGED_KEYS[key]] = True
     for param, key in _PRESET_TEXT_KEYS.items():
         if param in values and values[param] is not None:
             out[key] = values[param]

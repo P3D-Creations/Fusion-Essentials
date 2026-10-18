@@ -287,6 +287,15 @@ class TestPushSources:
         assert ('preset Slotting / n', 9167.32, 8000.0) in \
             [(c['field'], c['before'], c['after']) for c in src['preset_changes']]
 
+    def test_a_full_width_stepover_is_pushed_as_no_stepover_without_a_note(self):
+        entry = _entry('1', 'Face', tool())
+        entry['values'].update(tool_stepover=0.635, tool_stepdown=0.127)    # 1/4 in and 0.05 in
+        (src,) = app_data.push_sources([entry], True)
+        (preset,) = src['tool']['start-values']['presets']
+        assert 'stepover' not in preset and preset['use-stepover'] is False
+        assert preset['stepdown'] == pytest.approx(0.05) and preset['use-stepdown'] is True
+        assert src['notes'] == []
+
     def test_two_operations_disagreeing_on_one_preset_refuse_presets(self):
         sources = app_data.push_sources([_entry('1', 'Face', tool(), rpm_value=8000.0),
                                          _entry('2', 'Pocket', tool(), rpm_value=7000.0)], True)

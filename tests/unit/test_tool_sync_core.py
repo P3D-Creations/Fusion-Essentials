@@ -565,26 +565,44 @@ class TestPresetFromOperation:
     def test_mm_tool_lengths_come_from_centimetres(self):
         values = {'tool_surfaceSpeed': 125000.0, 'tool_feedCutting': 800.0,
                   'tool_feedPerTooth': 0.015, 'tool_stepdown': 0.6}
-        p = plan.preset_from_operation({'name': 'x', 'use-stepdown': True}, values, {},
-                                       'millimeters')
+        p = plan.preset_from_operation({'name': 'x'}, values, {}, 'millimeters')
         assert p['v_c'] == pytest.approx(125) and p['v_f'] == 800
         assert p['f_z'] == pytest.approx(0.15) and p['stepdown'] == pytest.approx(6.0)
 
-    @pytest.mark.parametrize('base, written', [
-        ({'name': 'x', 'use-stepdown': True, 'use-stepover': False}, {'stepdown'}),
-        ({'name': 'x', 'use-stepdown': False, 'use-stepover': True}, {'stepover'}),
-        ({'name': 'x'}, set()),
-        (None, set()),
-    ])
-    def test_stepdown_and_stepover_are_written_only_where_the_preset_uses_them(self, base,
-                                                                               written):
-        values = {'tool_stepdown': 0.15, 'tool_stepover': 0.09, 'tool_feedCutting': 800.0}
-        typed = {'tool_stepdown': '1.5 mm', 'tool_stepover': '0.9 mm'}
-        p = plan.preset_from_operation(base, values, typed, 'millimeters')
-        assert {k for k in ('stepdown', 'stepover') if k in p} == written
-        assert {e for e in p.get('expressions', {})} == {f'tool_{k}' for k in written}
-        assert {k: v for k, v in p.items() if k.startswith('use-')} == {
-            k: v for k, v in (base or {}).items() if k.startswith('use-')}
+    OFF = {'name': 'x', 'use-stepdown': False, 'use-stepover': False}
+
+    def test_a_stepdown_is_always_written_and_turns_its_flag_on(self):
+        p = plan.preset_from_operation(self.OFF, {'tool_stepdown': 0.15}, {}, 'millimeters', 8.0)
+        assert p['stepdown'] == pytest.approx(1.5) and p['use-stepdown'] is True
+        assert p['use-stepover'] is False and 'stepover' not in p
+
+    def test_a_stepover_is_written_and_turns_its_flag_on(self):
+        p = plan.preset_from_operation(self.OFF, {'tool_stepover': 0.24}, {}, 'millimeters', 8.0)
+        assert p['stepover'] == pytest.approx(2.4) and p['use-stepover'] is True
+
+    @pytest.mark.parametrize('stepover_cm', [0.8, 0.8 * (1 + 0.9e-3), 0.8 * (1 - 0.9e-3)])
+    def test_a_full_width_stepover_is_not_written_and_turns_its_flag_off(self, stepover_cm):
+        base = dict(self.OFF, stepover=2.0, **{'use-stepover': True})
+        p = plan.preset_from_operation(base, {'tool_stepover': stepover_cm},
+                                       {'tool_stepover': '8 mm'}, 'millimeters', 8.0)
+        assert 'stepover' not in p and p['use-stepover'] is False and 'expressions' not in p
+
+    def test_a_stepover_just_past_the_tolerance_is_written(self):
+        p = plan.preset_from_operation(self.OFF, {'tool_stepover': 0.8 * (1 + 1.1e-3)}, {},
+                                       'millimeters', 8.0)
+        assert p['use-stepover'] is True and p['stepover'] == pytest.approx(8.0088)
+
+    @pytest.mark.parametrize('unit, diameter, full', [('inches', 0.25, True),
+                                                      ('millimeters', 6.35, True),
+                                                      ('millimeters', 0.25, False)])
+    def test_the_stepover_is_compared_with_the_diameter_in_the_tools_unit(self, unit, diameter,
+                                                                         full):
+        assert plan.full_width_stepover({'tool_stepover': 0.635}, unit, diameter) is full
+
+    def test_without_a_value_on_the_operation_the_flags_stay_as_the_base_has_them(self):
+        base = dict(self.OFF, **{'use-stepdown': True})
+        p = plan.preset_from_operation(base, {'tool_feedCutting': 800.0}, {}, 'millimeters', 8.0)
+        assert (p['use-stepdown'], p['use-stepover']) == (True, False)
 
     def test_only_typed_values_become_expressions_not_fusion_default_formulas(self):
         expressions = {

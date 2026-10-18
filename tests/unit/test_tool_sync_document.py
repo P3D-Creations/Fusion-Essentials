@@ -336,9 +336,13 @@ def _by_key(plan_):
 
 
 class TestPresetSave:
-    def test_a_new_preset_saved_from_an_operation_reads_back_as_written(self, from_json):
+    @pytest.mark.parametrize('share, notes, stepover', [
+        ('0.3', [], 1.8),
+        ('1', ['Stepover equals the tool diameter and is not saved.'], None)])
+    def test_a_new_preset_saved_from_an_operation_reads_back_as_written(self, from_json, share,
+                                                                        notes, stepover):
         cam, shelf = _world([tool('a')], [])
-        knobs = _cutting_knobs() + [_Knob('tool_stepover', 'tool_diameter * 0.3'),
+        knobs = _cutting_knobs() + [_Knob('tool_stepover', f'tool_diameter * {share}'),
                                     _Knob('tool_feedRetract', '350')]
         op = _Job('Face', 1, knobs, shelf, tool_=shelf.tools[0], resets=_RESETS)
         shelf.ops.append(op)
@@ -346,14 +350,15 @@ class TestPresetSave:
         doc_json = json.loads(op.tool.toJson())
         plan_ = presets.plan_preset_save(doc_json, 'Slotting', values, expressions,
                                          new_name='Bore finish')
-        assert plan_['notes'] == ['Maximum stepdown 0.2 is not saved, as the preset does not '
-                                  'use it.']                       # the formula stepover: no note
+        assert plan_['notes'] == notes
         ok, why, _detail = library.write_operation_tool(
             cam, op, presets.apply_preset_save(doc_json, plan_), preset_name='Bore finish')
         assert ok and 'shows preset Slotting' in why
         saved = toolrecord.presets(shelf.tools[0].data)[1]
         assert saved['name'] == 'Bore finish' and saved['guid'] == plan_['preset']['guid']
-        assert not {'stepdown', 'stepover', 'use-stepdown', 'use-stepover'} & set(saved)
+        assert (saved['stepdown'], saved['use-stepdown']) == (pytest.approx(2.0), True)
+        assert (saved.get('stepover'), saved['use-stepover']) == (
+            pytest.approx(stepover) if stepover else None, stepover is not None)
 
     def test_the_diff_lists_only_fields_with_a_label(self, capsys):
         base = dict(PRESET, description='', material={'category': 'all'},
