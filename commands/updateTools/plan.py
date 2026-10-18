@@ -41,11 +41,14 @@ def plan_pull(operations, library_tools, method, groups):
 
     operations:    [{'ref': op_ref, 'name': str, 'tool': tool_json, 'preset': preset_name or ''}]
     library_tools: [(lib_ref, tool_json)] - the chosen library's tools
-    groups:        sync groups to copy from the library tool onto the document tool
+    groups:        sync groups previewed for every candidate (the user re-ticks them on the page;
+                   the write recomputes with the final groups)
 
-    Returns rows: {'tool': doc_json, 'operations': [op dicts], 'candidates': [lib_ref...],
-                   'chosen': lib_ref or None, 'status': 'match'|'ambiguous'|'none',
-                   'after': json or None, 'changes': [...], 'presets_missing': [names]}
+    Returns rows: {'tool': doc_json, 'summary', 'operations': [op dicts], 'status':
+                   'match'|'ambiguous'|'none'|'no_tool', 'chosen': lib_ref or None,
+                   'candidates': [{'ref', 'json', 'summary', 'after', 'changes', 'refused',
+                                   'presets_missing'}]}
+    A single match is pre-chosen; several are left for the user; none is reported.
     """
     rows = []
     # An operation with no tool cannot be matched; it gets its own row so it is reported, never
@@ -53,40 +56,46 @@ def plan_pull(operations, library_tools, method, groups):
     for op in operations:
         if not op.get('tool'):
             rows.append({'tool': None, 'summary': {'name': f"{op['name']} (no tool)", 'presets': []},
-                         'operations': [op], 'candidates': [], 'chosen': None, 'status': 'no_tool',
-                         'after': None, 'changes': [], 'presets_missing': [], 'refused': ''})
+                         'operations': [op], 'candidates': [], 'chosen': None, 'status': 'no_tool'})
     per_tool = _rows_by_guid((op['ref'], op['tool']) for op in operations if op.get('tool'))
     ops_by_ref = {op['ref']: op for op in operations}
     lib_by_ref = dict(library_tools)
     for _guid, members in per_tool:
         doc_json = members[0][1]
         ops = [ops_by_ref[ref] for ref, _ in members]
-        candidates = matching.find(doc_json, library_tools, method)
-        row = {'tool': doc_json, 'summary': toolrecord.summarize(doc_json), 'operations': ops,
-               'candidates': candidates, 'chosen': None, 'status': 'none', 'after': None,
-               'changes': [], 'presets_missing': [], 'refused': ''}
-        if len(candidates) == 1:
-            choose(row, candidates[0], lib_by_ref[candidates[0]], groups)
-        elif candidates:
-            row['status'] = 'ambiguous'
-        rows.append(row)
+        refs = matching.find(doc_json, library_tools, method)
+        candidates = [candidate(doc_json, ops, ref, lib_by_ref[ref], groups) for ref in refs]
+        status = 'match' if len(refs) == 1 else ('ambiguous' if refs else 'none')
+        rows.append({'tool': doc_json, 'summary': toolrecord.summarize(doc_json), 'operations': ops,
+                     'candidates': candidates, 'chosen': refs[0] if len(refs) == 1 else None,
+                     'status': status})
     return rows
 
 
-def choose(row, lib_ref, lib_json, groups):
-    """Resolve a pull row to one library tool (the user's pick, or the single match)."""
-    row['chosen'] = lib_ref
-    row['status'] = 'match'
-    row['library_summary'] = toolrecord.summarize(lib_json)
+def candidate(doc_json, ops, ref, lib_json, groups):
+    """One library tool as a pull candidate: what the document tool becomes with it."""
+    out = {'ref': ref, 'json': lib_json, 'summary': toolrecord.summarize(lib_json), 'after': None,
+           'changes': [], 'refused': '', 'presets_missing': []}
     try:
-        row['after'], row['changes'] = sync.apply(row['tool'], lib_json, groups)
-        row['refused'] = ''
+        out['after'], out['changes'] = sync.apply(doc_json, lib_json, groups)
     except sync.SyncRefused as refusal:
-        row['after'], row['changes'], row['refused'] = None, [], str(refusal)
-    have = {p.casefold() for p in toolrecord.summarize(lib_json)['presets']}
-    wanted = {op.get('preset') for op in row['operations'] if op.get('preset')}
-    row['presets_missing'] = sorted(p for p in wanted if p.casefold() not in have)
-    return row
+        out['refused'] = str(refusal)
+    have = {p.casefold() for p in out['summary']['presets']}
+    wanted = {op.get('preset') for op in ops if op.get('preset')}
+    out['presets_missing'] = sorted(p for p in wanted if p.casefold() not in have)
+    return out
+
+
+def resolve_pull(row, ref, groups):
+    """The document tool JSON for a chosen candidate with the final groups, or (None, why)."""
+    cand = next((c for c in row['candidates'] if str(c['ref']) == str(ref)), None)
+    if cand is None:
+        return None, f'candidate {ref!r} is not a match for this tool'
+    try:
+        after, _changes = sync.apply(row['tool'], cand['json'], groups)
+    except sync.SyncRefused as refusal:
+        return None, str(refusal)
+    return after, ''
 
 
 def plan_push(doc_json, libraries, method, groups, rpm_settings):
@@ -108,7 +117,8 @@ def plan_push(doc_json, libraries, method, groups, rpm_settings):
             before = dict(candidates)[index]
             row = {'url': url, 'index': index, 'before': before, 'after': None, 'changes': [],
                    'rpm_changes': [], 'rpm_cap': cap, 'machine': machine[1] if machine else '',
-                   'enabled': True, 'refused': '', 'summary': toolrecord.summarize(before)}
+                   'enabled': True, 'refused': '', 'summary': toolrecord.summarize(before),
+                   'groups': list(groups)}
             try:
                 after, changes = sync.apply(before, doc_json, groups)
             except sync.SyncRefused as refusal:
@@ -121,6 +131,17 @@ def plan_push(doc_json, libraries, method, groups, rpm_settings):
             row['after'], row['changes'] = after, changes
             rows.append(row)
     return rows
+
+
+def resolve_push(row, doc_json, groups):
+    """A push row's library tool JSON with the final groups (and its rpm clamp), or (None, why)."""
+    try:
+        after, _changes = sync.apply(row['before'], doc_json, groups)
+    except sync.SyncRefused as refusal:
+        return None, str(refusal)
+    if row.get('rpm_cap'):
+        after, _rpm = rpm.clamp_tool(after, row['rpm_cap'])
+    return after, ''
 
 
 def plan_rpm_audit(libraries, rpm_settings):

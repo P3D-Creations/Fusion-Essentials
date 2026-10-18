@@ -166,13 +166,21 @@ def operations_in(entities):
 
 
 def operation_rows(operations):
-    """[{'ref': op, 'name', 'tool': tool_json or None, 'preset': name}] for plan_pull."""
+    """[{'ref': operationId, 'op': op, 'name', 'tool': tool_json or None, 'preset': name,
+    'setup': setup name}] for plan_pull. 'ref' is the id (an Operation object is not hashable)."""
     rows = []
     for op in operations:
         tool = op.tool
         tool_json = json.loads(tool.toJson()) if tool else None
         preset = op.toolPreset.name if op.toolPreset else ''
-        rows.append({'ref': op, 'name': op.name, 'tool': tool_json, 'preset': preset})
+        setup = ''
+        try:
+            parent = op.parentSetup
+            setup = parent.name if parent else ''
+        except Exception:
+            pass
+        rows.append({'ref': op.operationId, 'op': op, 'name': op.name, 'tool': tool_json,
+                     'preset': preset, 'setup': setup})
     return rows
 
 
