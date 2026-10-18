@@ -1,0 +1,694 @@
+# Copyright (c) Fusion-Essentials contributors
+# Dual-licensed under the MIT and Apache-2.0 licenses; see LICENSE-MIT and LICENSE-APACHE.
+
+"""Tool Sync's document-library functions: clean unused tools, merge duplicates (keeping every
+operation's cutting values), and save an operation's values as a preset.
+
+The pure modules (document_tools, presets) take synthetic tool JSON. The Fusion side (library) runs
+against small doubles built on the shared CAM fakes: an operation whose cutting parameters RESET when
+its tool changes (the behaviour relink_preserving must undo), and a document tool library whose
+remove() can be made to lie.
+"""
+
+import copy
+import importlib
+import json
+import os
+import sys
+import types
+
+import pytest
+
+from conftest import FakeCAMParameter, FakeCAMParameters, FakeOperation, FakeTool, _NamedCollection
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+_ROOT = 'fetoolsyncdoc'
+_LOG = []
+
+
+def _package(name, path):
+    if name not in sys.modules:
+        module = types.ModuleType(name)
+        module.__path__ = [path] if path else []
+        sys.modules[name] = module
+    return sys.modules[name]
+
+
+def _load(name):
+    """commands/updateTools/<name> as <root>.commands.updateTools.<name>, so library.py's
+    `from ...lib import fusion360utils` resolves (to a stub that records log lines)."""
+    _package(_ROOT, REPO_ROOT)
+    _package(f'{_ROOT}.commands', os.path.join(REPO_ROOT, 'commands'))
+    _package(f'{_ROOT}.commands.updateTools', os.path.join(REPO_ROOT, 'commands', 'updateTools'))
+    _package(f'{_ROOT}.lib', '')
+    utils = _package(f'{_ROOT}.lib.fusion360utils', '')
+    utils.log = _LOG.append
+    return importlib.import_module(f'{_ROOT}.commands.updateTools.{name}')
+
+
+document_tools, presets, library, toolrecord = (
+    _load(n) for n in ('document_tools', 'presets', 'library', 'toolrecord'))
+
+# A synthetic 6 mm flat end mill in the shape Tool.toJson() returns, and its exact inch twin.
+PRESET = {'name': 'Slotting', 'guid': 'p-1', 'n': 9000.0, 'v_c': 170.0, 'v_f': 1200.0,
+          'v_f_plunge': 360.0, 'f_z': 0.044, 'expressions': {'tool_surfaceSpeed': '170 m/min'}}
+TOOL = {
+    'guid': 'g-1', 'type': 'flat end mill', 'unit': 'millimeters', 'description': '6mm 3FL',
+    'vendor': 'ACME', 'product-id': 'AC-600',
+    'geometry': {'DC': 6.0, 'NOF': 3, 'RE': 0.0, 'LCF': 12.0, 'OAL': 57.0, 'LB': 20.0,
+                 'SFDM': 6.0, 'tip-diameter': 0, 'assemblyGaugeLength': 79.38},
+    'holder': {'description': 'HSK40-ER16', 'guid': 'h-1', 'unit': 'millimeters',
+               'gaugeLength': 60.0},
+    'post-process': {'number': 5, 'length-offset': 5, 'diameter-offset': 5, 'comment': ''},
+    'start-values': {'presets': [PRESET]},
+}
+
+
+def tool(guid='g-1', number=5, **changes):
+    t = copy.deepcopy(TOOL)
+    t['guid'] = guid
+    t['post-process'].update({'number': number, 'length-offset': number,
+                              'diameter-offset': number})
+    for k, v in changes.items():
+        t[k] = v
+    return t
+
+
+def geo(**changes):
+    return dict(TOOL['geometry'], **changes)
+
+
+def inch_twin(guid='g-in'):
+    t = tool(guid=guid, unit='inches', vendor=' acme', **{'product-id': 'ac 600'})
+    t['geometry'] = {k: (v / 25.4 if k in toolrecord.LENGTH_KEYS else v)
+                     for k, v in TOOL['geometry'].items()}
+    t['start-values'] = {'presets': [dict(PRESET, guid='p-in', v_c=170.0 / 0.3048,
+                                          v_f=1200.0 / 25.4, v_f_plunge=360.0 / 25.4,
+                                          f_z=0.044 / 25.4,
+                                          expressions={'tool_surfaceSpeed': '557.7 fpm'})]}
+    return t
+
+
+# ---------------------------------------------------------------------------------------------
+# Function 1: clean
+# ---------------------------------------------------------------------------------------------
+class TestPlanClean:
+    def test_only_unused_tools_are_listed_and_a_used_tool_never_is(self):
+        tools = [(0, tool('a')), (1, tool('b')), (2, tool('c'))]
+        rows = document_tools.plan_clean(tools, {0: ['Face'], 1: [], 2: ['Pocket', 'Drill']})
+        assert [(r['index'], r['guid'], r['status'], r['enabled']) for r in rows] == \
+            [(1, 'b', 'unused', True)]
+
+    def test_unreadable_usage_is_unknown_and_disabled_never_unused(self):
+        rows = document_tools.plan_clean([(0, tool('a')), (1, tool('b'))], {0: []})
+        assert [(r['index'], r['status'], r['enabled']) for r in rows] == \
+            [(0, 'unused', True), (1, 'unknown', False)]
+        assert 'could not be read' in rows[1]['why']
+
+    def test_removal_runs_from_the_highest_index_down(self):
+        assert document_tools.removal_order([1, 4, 2, 4]) == [4, 2, 1]
+
+    def test_verify_removal_names_survivors_and_lost_tools(self):
+        check = document_tools.verify_removal(['a', 'b', 'c', 'd'], ['a', 'c'], ['b', 'd'], ['a'])
+        assert check == {'removed': ['b', 'd'], 'still_there': [], 'lost': []}
+        check = document_tools.verify_removal(['a', 'b', 'c'], ['b'], ['b'], ['a'])
+        assert check['still_there'] == ['b'] and check['lost'] == ['a', 'c']
+
+
+# ---------------------------------------------------------------------------------------------
+# Function 2: identical vs near
+# ---------------------------------------------------------------------------------------------
+class TestClassification:
+    def test_an_inch_copy_with_respelled_vendor_and_id_is_identical(self):
+        assert document_tools.compare(tool(), inch_twin())['relation'] == 'identical'
+
+    def test_float_noise_and_save_filled_fields_are_not_differences(self):
+        noisy = tool('n', geometry=geo(DC=6.0000000000001, **{'tip-diameter': 6.0,
+                                                               'shoulder-diameter': 6.0,
+                                                               'assemblyGaugeLength': 79.379999}))
+        assert document_tools.compare(tool(), noisy)['relation'] == 'identical'
+
+    def test_a_blank_product_id_is_not_compared_but_a_different_one_splits(self):
+        blank = tool('b', **{'product-id': '  ', 'vendor': ''})
+        assert document_tools.compare(tool(), blank)['relation'] == 'identical'
+        other = tool('o', **{'product-id': 'AC-601'})
+        result = document_tools.compare(tool(), other)
+        assert result['relation'] == 'different' and 'product-id' in result['reasons'][0]
+
+    def test_a_cutter_geometry_difference_is_a_different_tool(self):
+        assert document_tools.compare(tool(), tool('x', geometry=geo(RE=0.5)))['relation'] == \
+            'different'
+        assert document_tools.compare(tool(), tool('x', type='ball end mill'))['relation'] == \
+            'different'
+
+    def test_a_different_tool_number_is_still_identical(self):
+        assert document_tools.compare(tool(number=5), tool('x', number=12))['relation'] == \
+            'identical'
+
+    @pytest.mark.parametrize('changes, field', [
+        ({'holder': {'description': 'HSK40-ER32', 'guid': 'h-2'}}, 'holder'),
+        ({'geometry': geo(LB=25.0)}, 'LB'),
+        ({'start-values': {'presets': [dict(PRESET, v_f=1300.0)]}}, 'presets'),
+        ({'start-values': {'presets': [PRESET, dict(PRESET, name='Finish')]}}, 'presets'),
+    ])
+    def test_the_same_cutter_in_another_assembly_is_near(self, changes, field):
+        result = document_tools.compare(tool(), tool('x', **changes))
+        assert result['relation'] == 'near' and result['differences'] == [field]
+
+    def test_holder_matches_by_description_or_guid(self):
+        same_desc = tool('x', holder={'description': ' hsk40-er16', 'guid': 'other'})
+        same_guid = tool('y', holder={'description': 'renamed', 'guid': 'h-1'})
+        for other in (same_desc, same_guid):
+            assert document_tools.compare(tool(), other)['relation'] == 'identical'
+
+    def test_lb_tolerance_is_a_hundredth_of_a_millimetre(self):
+        assert document_tools.compare(tool(), tool('x', geometry=geo(LB=20.009)))['relation'] == \
+            'identical'
+        assert document_tools.compare(tool(), tool('x', geometry=geo(LB=20.02)))['relation'] == \
+            'near'
+
+    def test_a_preset_value_reports_which_key_differs(self):
+        other = tool('x', **{'start-values': {'presets': [dict(PRESET, f_z=0.05)]}})
+        assert document_tools.compare(tool(), other)['reasons'] == ['presets: Slotting / f_z']
+
+
+class TestFindDuplicates:
+    def test_identical_and_near_members_form_one_group_with_classes(self):
+        tools = [(0, tool('a')), (1, tool('b', number=7)), (2, tool('c', geometry=geo(LB=30.0))),
+                 (3, tool('d', geometry=geo(DC=8.0)))]
+        groups = document_tools.find_duplicates(tools)
+        assert len(groups) == 1
+        assert groups[0]['members'] == [0, 1, 2] and groups[0]['classes'] == [[0, 1], [2]]
+        assert groups[0]['kind'] == 'near'
+
+    def test_no_chain_through_a_blank_product_id(self):
+        tools = [(0, tool('a')), (1, tool('b', **{'product-id': ''})),
+                 (2, tool('c', **{'product-id': 'ZZ-9'}))]
+        groups = document_tools.find_duplicates(tools)
+        assert [g['members'] for g in groups] == [[0, 1]]
+
+    def test_unique_tools_make_no_group(self):
+        assert document_tools.find_duplicates([(0, tool('a')), (1, tool('b', geometry=geo(
+            DC=3.0)))]) == []
+
+
+class TestPlanDedupe:
+    def _rows(self, tools, usage, numbers=()):
+        return document_tools.plan_dedupe(document_tools.find_duplicates(tools), usage, numbers)
+
+    def test_the_tool_more_operations_use_is_kept_and_the_others_relinked(self):
+        rows = self._rows([(0, tool('a', number=5)), (1, tool('b', number=7))],
+                          {0: ['Face'], 1: ['Pocket', 'Contour']})
+        (row,) = rows
+        assert row['kind'] == 'identical' and row['enabled']
+        assert row['keep']['guid'] == 'b' and [m['guid'] for m in row['replace']] == ['a']
+        assert [(r['operation'], r['from_guid'], r['to_guid']) for r in row['relink']] == \
+            [('Face', 'a', 'b')]
+        assert any('will post as T7 instead of T5' in n for n in row['notes'])
+
+    def test_a_tie_goes_to_the_lower_number_then_the_lower_index(self):
+        rows = self._rows([(0, tool('a', number=9)), (1, tool('b', number=4))],
+                          {0: ['x'], 1: ['y']})
+        assert rows[0]['keep']['guid'] == 'b'
+        rows = self._rows([(0, tool('a', number=4)), (1, tool('b', number=4))], {0: [], 1: []})
+        assert rows[0]['keep']['guid'] == 'a'
+
+    def test_unknown_usage_disables_the_merge(self):
+        rows = self._rows([(0, tool('a')), (1, tool('b'))], {0: []})
+        assert rows[0]['enabled'] is False and 'not merged by default' in rows[0]['notes'][-1]
+
+    def test_near_group_offers_merge_and_renumber_and_selects_nothing(self):
+        tools = [(0, tool('a', number=5)), (1, tool('b', number=5, geometry=geo(LB=35.0)))]
+        (row,) = self._rows(tools, {0: ['Rough'], 1: ['Finish']}, numbers=[1, 2, 3, 4, 5, 7])
+        assert row['kind'] == 'near' and row['enabled'] is False and row['choice'] is None
+        assert [m['differs'] for m in row['members']] == [['LB'], ['LB']]
+        merges = [r for r in row['resolutions'] if r['action'] == 'merge']
+        renumbers = [r for r in row['resolutions'] if r['action'] == 'renumber']
+        assert [r['keep_guid'] for r in merges] == ['a', 'b']
+        assert [(r['guid'], r['number']) for r in renumbers] == [('a', 6), ('b', 8)]
+
+    def test_identical_pairs_inside_a_near_group_merge_first_and_the_keeper_joins_the_near_row(self):
+        tools = [(0, tool('a')), (1, tool('b')), (2, tool('c', number=9, holder={
+            'description': 'Shrink 6', 'guid': 'h-9'}))]
+        rows = self._rows(tools, {0: [], 1: ['Op'], 2: ['Op2']})
+        assert [r['kind'] for r in rows] == ['identical', 'near']
+        assert rows[0]['keep']['guid'] == 'b'
+        assert [m['guid'] for m in rows[1]['members']] == ['b', 'c']
+        assert not [r for r in rows[1]['resolutions'] if r['action'] == 'renumber']
+
+    def test_next_free_number(self):
+        assert document_tools.next_free_number([1, 2, 4]) == 3
+        assert document_tools.next_free_number([]) == 1
+
+
+class TestResolveDedupe:
+    def _rows(self):
+        tools = [(0, tool('a')), (1, tool('b')), (2, tool('c', geometry=geo(LB=40.0)))]
+        return document_tools.plan_dedupe(document_tools.find_duplicates(tools),
+                                          {0: ['x'], 1: [], 2: []}, [5])
+
+    def test_identical_follows_the_plan_and_near_needs_a_decision(self):
+        out = document_tools.resolve_dedupe(self._rows(), {})
+        assert out['merges'] == [{'row': 'dup-0-0', 'kind': 'identical', 'keep_guid': 'a',
+                                  'remove_guids': ['b']}]
+        assert out['skipped'] == ['near-0'] and out['errors'] == []
+
+    def test_user_decisions_override_and_bad_ones_are_errors(self):
+        decisions = {'dup-0-0': {'keep_guid': 'b'}, 'near-0': {'action': 'renumber', 'guid': 'c',
+                                                               'number': 11}}
+        out = document_tools.resolve_dedupe(self._rows(), decisions)
+        assert out['merges'][0]['keep_guid'] == 'b' and out['merges'][0]['remove_guids'] == ['a']
+        assert out['renumbers'] == [{'row': 'near-0', 'guid': 'c', 'number': 11}]
+        out = document_tools.resolve_dedupe(self._rows(), {
+            'dup-0-0': {'enabled': False}, 'near-0': {'action': 'merge', 'keep_guid': 'zz'}})
+        assert out['skipped'] == ['dup-0-0'] and "'zz' is not in this group" in out['errors'][0]['why']
+
+    def test_check_merge_refuses_a_pair_that_drifted(self):
+        assert document_tools.check_merge('identical', tool(), tool('b')) == ''
+        assert 'no longer identical' in document_tools.check_merge(
+            'identical', tool(), tool('b', geometry=geo(LB=30.0)))
+        assert document_tools.check_merge('near', tool(), tool('b', geometry=geo(LB=30.0))) == ''
+        assert 'same cutter' in document_tools.check_merge('near', tool(), tool('b', geometry=geo(
+            DC=2.0)))
+
+    def test_renumbered_sets_number_and_both_offsets(self):
+        out = document_tools.renumbered(tool(), 14)
+        assert out['post-process'] == {'number': 14, 'length-offset': 14, 'diameter-offset': 14,
+                                       'comment': ''}
+        assert TOOL['post-process']['number'] == 5
+
+
+class TestRestoreLogic:
+    def test_to_restore_lists_moved_values_and_expressions(self):
+        values, expressions = {'a': 1.0, 'b': 2.0, 'c': 'flood'}, {'a': '1', 'b': '2', 'c': "'flood'"}
+        assert document_tools.to_restore(values, expressions, dict(values), dict(expressions)) == []
+        assert document_tools.to_restore(values, expressions, {'a': 1.0, 'b': 3.0, 'c': 'mist'},
+                                         dict(expressions, a='0.5*2')) == ['a', 'b', 'c']
+
+    def test_mismatches_use_a_tight_relative_tolerance(self):
+        assert document_tools.cutting_mismatches({'f': 1500.0}, {'f': 1500.0 * (1 + 1e-12)}) == []
+        assert document_tools.cutting_mismatches({'f': 1500.0}, {'f': 1500.001}) == \
+            [{'param': 'f', 'before': 1500.0, 'after': 1500.001}]
+        assert document_tools.cutting_mismatches({'f': 1.0}, {})[0]['after'] == '(missing)'
+
+
+# ---------------------------------------------------------------------------------------------
+# Function 3: save preset from an operation
+# ---------------------------------------------------------------------------------------------
+def _by_key(plan_):
+    return {r['key']: r for r in plan_['diff']}
+
+
+class TestPresetSave:
+    def test_update_lists_each_changed_key_in_the_tools_units(self):
+        p = presets.plan_preset_save(tool(), 'Slotting', {'tool_spindleSpeed': 10000.0,
+                                                          'tool_feedCutting': 1500.0}, {})
+        assert p['mode'] == 'update' and p['name'] == 'Slotting' and p['error'] == ''
+        rows = _by_key(p)
+        assert (rows['n']['before_text'], rows['n']['after_text']) == ('9000 rpm', '10000 rpm')
+        assert (rows['v_f']['before_text'], rows['v_f']['after_text']) == ('1200 mm/min',
+                                                                           '1500 mm/min')
+        assert rows['v_c']['before_text'] == '170 m/min' and not rows['v_c']['changed']
+        assert rows['expressions.tool_surfaceSpeed']['after'] is None   # no typed value sent
+        assert p['unchanged'] is False and p['preset']['guid'] == 'p-1'
+
+    def test_values_equal_to_the_preset_are_unchanged(self):
+        values = {'tool_spindleSpeed': 9000.0, 'tool_feedCutting': 1200.0}
+        p = presets.plan_preset_save(tool(), 'Slotting', values,
+                                     {'tool_surfaceSpeed': '170 m/min'})
+        assert p['unchanged'] is True
+
+    def test_inch_tool_units(self):
+        p = presets.plan_preset_save(inch_twin(), 'Slotting', {'tool_feedPerTooth': 0.0127}, {})
+        assert p['units'] == {'n': 'rpm', 'v_c': 'fpm', 'feed': 'in/min', 'length': 'in'}
+        rows = _by_key(p)
+        assert rows['f_z']['after_text'] == '0.005 in' and rows['v_f']['unit'] == 'in/min'
+        assert rows['v_c']['before_text'].endswith(' fpm')
+
+    def test_a_new_name_adds_a_preset_without_the_base_preset_id(self):
+        p = presets.plan_preset_save(tool(), 'Slotting', {'tool_feedCutting': 900.0}, {},
+                                     new_name='  Finishing ')
+        assert p['mode'] == 'new' and p['name'] == 'Finishing' and p['target'] is None
+        assert 'guid' not in p['preset'] and _by_key(p)['v_f']['before'] is None
+        out = presets.apply_preset_save(tool(), p)
+        assert [x['name'] for x in toolrecord.presets(out)] == ['Slotting', 'Finishing']
+
+    def test_naming_an_existing_preset_updates_it_whatever_the_case(self):
+        p = presets.plan_preset_save(tool(), 'Slotting', {}, {}, new_name='SLOTTING')
+        assert p['mode'] == 'update' and p['name'] == 'Slotting' and p['notes'] == []
+
+    def test_naming_another_existing_preset_says_it_overwrites_it(self):
+        t = tool(**{'start-values': {'presets': [PRESET, dict(PRESET, name='Finish', guid='p-2')]}})
+        p = presets.plan_preset_save(t, 'Slotting', {'tool_feedCutting': 800.0}, {},
+                                     new_name='finish')
+        assert p['mode'] == 'update' and p['preset']['guid'] == 'p-2'
+        assert "overwrites preset 'Finish'" in p['notes'][0]
+        out = presets.apply_preset_save(t, p)
+        by_name = {x['name']: x for x in toolrecord.presets(out)}
+        assert by_name['Finish']['v_f'] == 800.0 and by_name['Slotting']['v_f'] == 1200.0
+
+    def test_an_operation_without_a_preset_needs_a_name(self):
+        p = presets.plan_preset_save(tool(), '', {'tool_feedCutting': 800.0}, {})
+        assert p['mode'] is None and 'give the new preset a name' in p['error']
+        with pytest.raises(ValueError):
+            presets.apply_preset_save(tool(), p)
+        p = presets.plan_preset_save(tool(), '', {'tool_feedCutting': 800.0}, {}, new_name='Mine')
+        assert p['mode'] == 'new' and p['preset']['v_f'] == 800.0
+
+    def test_two_presets_sharing_the_name_are_refused(self):
+        t = tool(**{'start-values': {'presets': [PRESET, dict(PRESET, guid='p-2')]}})
+        p = presets.plan_preset_save(t, 'Slotting', {}, {})
+        assert '2 presets named' in p['error']
+
+    def test_apply_update_keeps_the_preset_id_and_refuses_another_tool(self):
+        p = presets.plan_preset_save(tool(), 'Slotting', {'tool_spindleSpeed': 7000.0}, {})
+        out = presets.apply_preset_save(tool(), p)
+        (written,) = toolrecord.presets(out)
+        assert written['guid'] == 'p-1' and written['n'] == 7000.0
+        assert TOOL['start-values']['presets'][0]['n'] == 9000.0
+        with pytest.raises(ValueError, match='made for tool'):
+            presets.apply_preset_save(tool('other'), p)
+
+    def test_rename_collision_and_free_name(self):
+        names = ['Slotting', 'Finish 2']
+        assert presets.rename_collision(' slotting', names) == 'Slotting'
+        assert presets.rename_collision('Roughing', names) is None
+        assert presets.rename_collision('  ', names) is None
+        assert presets.free_name('Slotting', names) == 'Slotting 2'
+        assert presets.free_name('Finish', names) == 'Finish'
+
+
+# ---------------------------------------------------------------------------------------------
+# The Fusion side, on doubles built from the shared CAM fakes
+# ---------------------------------------------------------------------------------------------
+def _evaluate(expression):
+    text = str(expression).strip()
+    if text.startswith("'"):
+        return text.strip("'")
+    return float(text.split()[0])
+
+
+class _Knob(FakeCAMParameter):
+    """A cutting parameter whose value follows its expression; stuck=True drops writes silently
+    (Fusion answering success without a change), raises=True makes a write throw."""
+    def __init__(self, name, expression, stuck=False, raises=False):
+        super().__init__(name, expression=expression, value=_evaluate(expression))
+        self.stuck, self.raises = stuck, raises
+
+    @FakeCAMParameter.expression.setter
+    def expression(self, value):
+        if self.raises:
+            raise RuntimeError('parameter is read-only')
+        if not self.stuck:
+            self._expression = value
+            self.value.value = _evaluate(value)
+
+    def reset(self, expression):
+        self._expression = expression
+        self.value.value = _evaluate(expression)
+
+
+class _PresetShelf(_NamedCollection):
+    def itemsByName(self, name):
+        return [p for p in self._items if p.name == name]
+
+
+class _Cutter(FakeTool):
+    def __init__(self, data):
+        super().__init__(description=data.get('description', ''))
+        self.data = data
+        self.presets = _PresetShelf([types.SimpleNamespace(name=p['name'])
+                                     for p in toolrecord.presets(data)])
+
+    def toJson(self):
+        return json.dumps(self.data)
+
+
+class _Job(FakeOperation):
+    """An operation whose cutting parameters reset to `resets` whenever its tool changes."""
+    def __init__(self, name, op_id, knobs, shelf, tool_=None, preset='Slotting', resets=None):
+        self._tool, self._shelf, self._resets = None, shelf, resets or {}
+        super().__init__(name, parameters=FakeCAMParameters(knobs), tool=tool_)
+        self.operationId = op_id
+        self.toolPreset = types.SimpleNamespace(name=preset) if preset else None
+
+    @property
+    def tool(self):
+        return self._tool
+
+    @tool.setter
+    def tool(self, value):
+        changed = self._tool is not None and value is not self._tool
+        if value is not None and self._shelf is not None and value not in self._shelf.tools:
+            self._shelf.tools.append(value)        # Fusion files a new tool into the document
+        self._tool = value
+        if changed:
+            for name, expression in self._resets.items():
+                self.parameters.itemByName(name).reset(expression)
+
+
+class _CopyingJob(_Job):
+    """Fusion filing a COPY of the tool it is given instead of linking that document tool."""
+    @_Job.tool.setter
+    def tool(self, value):
+        if self._tool is not None:
+            value = _Cutter(copy.deepcopy(value.data))
+        _Job.tool.fset(self, value)
+
+
+class _ToolShelf:
+    """The document tool library: count/item/remove/operationsByTool/updateTool."""
+    def __init__(self, tools):
+        self.tools = [_Cutter(t) for t in tools]
+        self.ops = []
+        self.removed = []
+        self.remove_noop = False
+        self.remove_also = None
+        self.unreadable = set()
+        self.update_raises = False
+
+    @property
+    def count(self):
+        return len(self.tools)
+
+    def item(self, i):
+        return self.tools[i]
+
+    def remove(self, i):
+        self.removed.append(i)
+        if self.remove_noop:
+            return True
+        guid = self.tools[i].data['guid']
+        del self.tools[i]
+        if self.remove_also:
+            self.tools = [t for t in self.tools if t.data['guid'] != self.remove_also]
+        return guid is not None
+
+    def operationsByTool(self, tool_):
+        if tool_ not in self.tools:
+            raise RuntimeError('the tool is not in the document')
+        if tool_.data['guid'] in self.unreadable:
+            raise RuntimeError('operationsByTool failed')
+        return [op for op in self.ops if op.tool is tool_]
+
+    def updateTool(self, tool_):
+        if self.update_raises:
+            raise RuntimeError('updateTool needs a library URL')
+        for held in self.tools:
+            if held.data['guid'] == tool_.data['guid']:
+                held.data = tool_.data
+                return True
+        return False
+
+
+def _cutting_knobs(spindle='12000', feed='1500', coolant="'flood'", **flags):
+    return [_Knob('tool_spindleSpeed', spindle, **flags.get('tool_spindleSpeed', {})),
+            _Knob('tool_feedCutting', feed, **flags.get('tool_feedCutting', {})),
+            _Knob('tool_coolant', coolant, **flags.get('tool_coolant', {})),
+            _Knob('tool_diameter', '0.6')]
+
+
+_RESETS = {'tool_spindleSpeed': '8000', 'tool_feedCutting': '900', 'tool_coolant': "'mist'"}
+
+
+def _world(tools, users):
+    """A shelf of tools and one operation per (name, tool index) in users."""
+    shelf = _ToolShelf(tools)
+    for n, (name, index) in enumerate(users):
+        shelf.ops.append(_Job(name, 100 + n, _cutting_knobs(), shelf, tool_=shelf.tools[index],
+                              resets=_RESETS))
+    return types.SimpleNamespace(documentToolLibrary=shelf), shelf
+
+
+@pytest.fixture
+def from_json(monkeypatch):
+    monkeypatch.setattr(library.adsk.cam, 'Tool',
+                        types.SimpleNamespace(createFromJson=lambda text: _Cutter(json.loads(text))))
+
+
+class TestUsageAndRemoval:
+    def test_usage_leaves_out_a_tool_it_cannot_read_and_logs_it(self):
+        cam, shelf = _world([tool('a'), tool('b'), tool('c')], [('Face', 0)])
+        shelf.unreadable.add('c')
+        _LOG.clear()
+        usage = library.document_tool_usage(cam)
+        assert usage == {0: ['Face'], 1: []}
+        assert 'document tool 2' in _LOG[0]
+        rows = document_tools.plan_clean(library.read_document_tools(cam), usage)
+        assert [(r['guid'], r['status']) for r in rows] == [('b', 'unused'), ('c', 'unknown')]
+
+    def test_removal_goes_highest_first_and_is_verified_by_guid(self):
+        cam, shelf = _world([tool('a'), tool('b'), tool('c'), tool('d')], [('Face', 0)])
+        removed, failed = library.remove_document_tools(cam, [1, 3])
+        assert shelf.removed == [3, 1] and failed == []
+        assert sorted(r['guid'] for r in removed) == ['b', 'd']
+        assert [t.data['guid'] for t in shelf.tools] == ['a', 'c']
+
+    def test_a_used_tool_is_refused_and_nothing_else_happens(self):
+        cam, shelf = _world([tool('a'), tool('b')], [('Face', 0)])
+        removed, failed = library.remove_document_tools(cam, [0])
+        assert removed == [] and shelf.removed == []
+        assert failed[0]['why'] == 'used by 1 operation(s): Face'
+
+    def test_a_remove_that_reports_success_but_changes_nothing_is_a_failure(self):
+        cam, shelf = _world([tool('a'), tool('b')], [])
+        shelf.remove_noop = True
+        removed, failed = library.remove_document_tools(cam, [1])
+        assert removed == []
+        assert failed[0]['guid'] == 'b' and 'still in the library' in failed[0]['why']
+
+    def test_a_tool_that_vanishes_without_being_asked_for_is_reported_lost(self):
+        cam, shelf = _world([tool('a'), tool('b'), tool('c')], [('Face', 0)])
+        shelf.remove_also = 'a'
+        removed, failed = library.remove_document_tools(cam, [2])
+        assert [r['guid'] for r in removed] == ['c']
+        assert failed[0]['guid'] == 'a' and failed[0]['lost'] is True
+
+    def test_an_index_outside_the_library_is_refused(self):
+        cam, _shelf = _world([tool('a')], [])
+        removed, failed = library.remove_document_tools(cam, [4])
+        assert removed == [] and 'index 4 is not in the document tool library' in failed[0]['why']
+
+
+class TestRelinkPreserving:
+    def test_values_fusion_resets_on_a_tool_change_are_written_back(self):
+        cam, shelf = _world([tool('a'), tool('b')], [('Face', 0)])
+        op = shelf.ops[0]
+        assert library.capture_cutting(op) == {'tool_spindleSpeed': '12000',
+                                               'tool_feedCutting': '1500',
+                                               'tool_coolant': "'flood'"}
+        ok, why, restored = library.relink_preserving(op, 1, 'Slotting', cam=cam)
+        assert ok and why == ''
+        assert op.tool is shelf.tools[1] and op.toolPreset.name == 'Slotting'
+        assert library.operation_cutting_values(op)[0] == {
+            'tool_spindleSpeed': 12000.0, 'tool_feedCutting': 1500.0, 'tool_coolant': 'flood'}
+        assert {r['param']: (r['reset_to'], r['after']) for r in restored} == {
+            'tool_spindleSpeed': (8000.0, 12000.0), 'tool_feedCutting': (900.0, 1500.0),
+            'tool_coolant': ('mist', 'flood')}
+
+    def test_a_parameter_that_will_not_take_its_value_back_fails_by_name(self):
+        shelf = _ToolShelf([tool('a'), tool('b')])
+        op = _Job('Face', 7, _cutting_knobs(**{'tool_feedCutting': {'stuck': True}}), shelf,
+                  tool_=shelf.tools[0], resets=_RESETS)
+        shelf.ops.append(op)
+        ok, why, _restored = library.relink_preserving(
+            op, 1, 'Slotting', cam=types.SimpleNamespace(documentToolLibrary=shelf))
+        assert not ok
+        assert 'tool_feedCutting was 1500.0, now 900.0' in why
+        assert 'tool_spindleSpeed' not in why
+
+    def test_a_write_that_raises_is_named_with_the_error(self):
+        shelf = _ToolShelf([tool('a'), tool('b')])
+        op = _Job('Face', 7, _cutting_knobs(**{'tool_coolant': {'raises': True}}), shelf,
+                  tool_=shelf.tools[0], resets=_RESETS)
+        shelf.ops.append(op)
+        ok, why, _ = library.relink_preserving(op, 1, '', cam=types.SimpleNamespace(
+            documentToolLibrary=shelf))
+        assert not ok and "tool_coolant was 'flood', now 'mist'" in why and 'read-only' in why
+
+    def test_a_missing_preset_is_a_note_not_a_failure(self):
+        cam, shelf = _world([tool('a'), tool('b', **{'start-values': {'presets': []}})],
+                            [('Face', 0)])
+        ok, why, _ = library.relink_preserving(shelf.ops[0], 1, 'Slotting', cam=cam)
+        assert ok and "no preset 'Slotting'" in why
+
+    def test_fusion_adding_a_copy_instead_of_linking_is_a_failure(self):
+        shelf = _ToolShelf([tool('a'), tool('b')])
+        op = _CopyingJob('Face', 7, _cutting_knobs(), shelf, tool_=shelf.tools[0])
+        shelf.ops.append(op)
+        ok, why, _ = library.relink_preserving(op, 1, 'Slotting', cam=types.SimpleNamespace(
+            documentToolLibrary=shelf))
+        assert not ok and 'added a document tool instead of linking' in why
+
+    def test_a_bad_index_is_refused_before_anything_changes(self):
+        cam, shelf = _world([tool('a')], [('Face', 0)])
+        ok, why, restored = library.relink_preserving(shelf.ops[0], 3, 'Slotting', cam=cam)
+        assert not ok and 'index 3 does not exist' in why and restored == []
+        assert shelf.ops[0].tool is shelf.tools[0]
+
+
+class TestApplyDedupe:
+    def test_identical_copy_is_relinked_with_values_kept_then_removed(self):
+        cam, shelf = _world([tool('a', number=5), tool('b', number=7)],
+                            [('Face', 0), ('Pocket', 1), ('Contour', 1)])
+        rows = document_tools.plan_dedupe(document_tools.find_duplicates(
+            library.read_document_tools(cam)), library.document_tool_usage(cam), [5, 7])
+        report = library.apply_dedupe(cam, rows, {})
+        assert report['ok'], report
+        (merge,) = report['merges']
+        assert merge['keep_guid'] == 'b' and [r['guid'] for r in merge['removed']] == ['a']
+        assert [(o['operation'], o['ok']) for o in merge['operations']] == [('Face', True)]
+        assert [t.data['guid'] for t in shelf.tools] == ['b']
+        face = shelf.ops[0]
+        assert face.tool is shelf.tools[0]
+        assert library.operation_cutting_values(face)[0]['tool_feedCutting'] == 1500.0
+
+    def test_a_failed_relink_keeps_the_copy_and_reports_it(self):
+        shelf = _ToolShelf([tool('a'), tool('b')])
+        stuck = _Job('Face', 1, _cutting_knobs(**{'tool_spindleSpeed': {'stuck': True}}), shelf,
+                     tool_=shelf.tools[0], resets=_RESETS)
+        shelf.ops += [stuck, _Job('Pocket', 2, _cutting_knobs(), shelf, tool_=shelf.tools[1])]
+        cam = types.SimpleNamespace(documentToolLibrary=shelf)
+        rows = document_tools.plan_dedupe(document_tools.find_duplicates(
+            library.read_document_tools(cam)), library.document_tool_usage(cam), [])
+        report = library.apply_dedupe(cam, rows, {rows[0]['key']: {'keep_guid': 'b'}})
+        assert not report['ok']
+        (merge,) = report['merges']
+        assert merge['removed'] == [] and [t.data['guid'] for t in shelf.tools] == ['a', 'b']
+        assert 'tool_spindleSpeed was 12000.0, now 8000.0' in merge['operations'][0]['why']
+        assert 'not every operation' in merge['failed'][0]['why']
+
+    def test_a_pair_that_drifted_since_the_plan_is_refused(self):
+        cam, shelf = _world([tool('a'), tool('b')], [('Face', 0)])
+        rows = document_tools.plan_dedupe(document_tools.find_duplicates(
+            library.read_document_tools(cam)), library.document_tool_usage(cam), [])
+        shelf.tools[1].data = tool('b', geometry=geo(LB=33.0))
+        report = library.apply_dedupe(cam, rows, {})
+        assert not report['ok'] and 'no longer identical' in report['merges'][0]['failed'][0]['why']
+        assert len(shelf.tools) == 2
+
+
+class TestRenumber:
+    def test_update_tool_path_renumbers_in_place(self, from_json):
+        cam, shelf = _world([tool('a', number=5)], [('Face', 0)])
+        ok, why, detail = library.renumber_document_tool(cam, 0, 12)
+        assert ok, why
+        assert detail['path'] == 'updateTool'
+        assert shelf.tools[0].data['post-process']['number'] == 12
+        assert shelf.tools[0].data['post-process']['length-offset'] == 12
+
+    def test_relink_path_when_update_tool_is_refused(self, from_json):
+        cam, shelf = _world([tool('a', number=5)], [('Face', 0), ('Pocket', 0)])
+        shelf.update_raises = True
+        ok, why, detail = library.renumber_document_tool(cam, 0, 12)
+        assert ok, why
+        assert detail['path'] == 'relink' and 'updateTool raised' in detail['attempts'][0]
+        assert all(op.tool.data['post-process']['number'] == 12 for op in shelf.ops)
+        assert library.operation_cutting_values(shelf.ops[0])[0]['tool_spindleSpeed'] == 12000.0
+
+    def test_an_unused_tool_with_no_update_path_fails_honestly(self, from_json):
+        cam, shelf = _world([tool('a', number=5)], [])
+        shelf.update_raises = True
+        ok, why, _detail = library.renumber_document_tool(cam, 0, 12)
+        assert not ok and 'updateTool raised' in why
+        assert shelf.tools[0].data['post-process']['number'] == 5
