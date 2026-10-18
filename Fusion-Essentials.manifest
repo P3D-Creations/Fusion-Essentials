@@ -6,7 +6,7 @@
 	"description":	{
 		"":	"A small set of QoL improvements for your Fusion workflow"
 	},
-	"version":	"",
+	"version":	"1.0.0",
 	"runOnStartup":	true,
 	"supportedOS":	"windows|mac",
 	"editEnabled":	true

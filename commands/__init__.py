@@ -16,6 +16,7 @@ from .surfaceOffsetTool import entry as surfaceOffsetTool
 from .setupSheets import entry as setupSheets
 from .backupManager import entry as backupManager
 from .addinManager import entry as addinManager
+from .autoUpdate import entry as autoUpdate
 from .mcpServer import entry as mcpServer
 
 commands = [
@@ -32,6 +33,7 @@ commands = [
     setupSheets,
     backupManager,
     addinManager,
+    autoUpdate,
     mcpServer
 ]
 

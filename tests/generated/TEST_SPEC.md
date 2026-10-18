@@ -4,7 +4,7 @@ _Auto-generated from the test suite by `tests/gen_spec.py`. Do not edit by
 hand — every line below is pinned by a passing test. Re-run the generator
 after changing tests._
 
-**Tools with a test file:** 172  |  **Behaviors pinned:** 3317
+**Tools with a test file:** 175  |  **Behaviors pinned:** 3353
 
 ## `_cam_common`
 
@@ -297,6 +297,27 @@ after changing tests._
 - an explicit root still wins
 - the real addins folder classifies as a rescanned folder
 
+## `addin_removal`
+
+> What Add-in Manager's Remove does for each kind of add-in (addinManager.removal).
+
+- user added is unlinked and files untouched
+- default folder addin goes to trash
+- bundle trashes the whole bundle folder
+- shipped addins are refused
+- self is refused even if user added
+- never trashes the scan root itself
+- never trashes outside the scan roots
+- missing folder is refused with reason
+- folder containing self is refused
+- prefix sibling is not inside
+- move to trash refuses a missing path
+- link in addins folder trashes only the link
+- unlinked user path removes its scan link
+- unlinked user path without a link is refused
+- find scan link
+- move to trash moves a symlink not its target
+
 ## `appearance_set`
 
 > Unit tests for ``appearance_set.py`` — set a body/occurrence/component color.
@@ -549,6 +570,27 @@ after changing tests._
 
 **AssertStrength**
 - no test relies on a bare iserror flag alone
+
+## `auto_update`
+
+> The self-updater's pure engine (commands/autoUpdate/updater.py).
+
+**Versions**
+- is newer
+- installed version reads the manifest
+**LatestRelease**
+- prefers a zip asset
+- falls back to the zipball
+- no releases is none
+**StageAndSwap**
+- stage then swap replaces the install and keeps the old
+- zip slip is refused
+- an archive without the addin is refused
+- swap with nothing staged raises and changes nothing
+**NeverTouchADevInstall**
+- git checkout is blocked
+- symlinked install is blocked
+- plain install is allowed
 
 ## `axis_vectors_shared`
 
@@ -3945,6 +3987,9 @@ after changing tests._
 - the repair keeps the user values
 **TheDialogOpens**
 - command created builds every tab without a failure box
+- design tools share one page with headings and dividers
+- feature page is two columns
+- a change saves to the right module even with shared key names
 - each setting type becomes its input
 - it opens even straight off the stale file
 - a malformed block costs its own tab only
@@ -3964,6 +4009,16 @@ after changing tests._
 - empty or missing img path falls back
 - splits on the last commands segment
 - a commands substring is not a split point
+
+## `settings_layout`
+
+> How the Settings dialog groups modules into pages (commands/settings/layout.py).
+
+- feature page first and design tools combined
+- combined page keeps only present members
+- no combined page without members
+- two columns fill down then across
+- wrap rows
 
 ## `sketch_constrain`
 
