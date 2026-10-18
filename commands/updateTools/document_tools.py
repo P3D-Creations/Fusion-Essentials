@@ -34,7 +34,7 @@ THE KEEPER
 import copy
 import re
 
-from . import toolrecord
+from . import sync, toolrecord
 
 #: The geometry that identifies a cutter (matching.py uses the same list). LB is the assembly's.
 IDENTITY_GEOMETRY = ('DC', 'NOF', 'RE', 'LCF', 'OAL', 'SFDM', 'TA', 'SIG', 'NT', 'TP')
@@ -75,6 +75,35 @@ def _is_number(value):
 def _close(a, b, rel, floor):
     a, b = float(a), float(b)
     return abs(a - b) <= max(floor, rel * max(abs(a), abs(b)))
+
+
+#: Fusion's clone of a document tool carries a brace-style guid ('{c94afbd9-...}') - measured live
+#: when an operation's preset is set to one Fusion did not auto-select.
+_BRACE_GUID = re.compile(r'^\{[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\}$')
+
+
+def is_brace_guid(guid):
+    return bool(_BRACE_GUID.match(str(guid or '')))
+
+
+def same_apart_from_guid(a, b):
+    """True when two tool JSONs are equal (float noise aside) once their guids are set aside."""
+    def strip(tool_json):
+        return {k: v for k, v in tool_json.items() if k != 'guid'}
+    return sync.same_value(strip(a), strip(b))
+
+
+def clones_in(indices, tools):
+    """{clone index: [original index]} - a brace-guid entry whose JSON equals a non-brace entry's
+    apart from the guid is Fusion's clone of it (every such original is listed)."""
+    originals = [i for i in indices if not is_brace_guid(tools[i].get('guid'))]
+    out = {}
+    for i in indices:
+        if is_brace_guid(tools[i].get('guid')):
+            source = [o for o in originals if same_apart_from_guid(tools[o], tools[i])]
+            if source:
+                out[i] = source
+    return out
 
 
 def number_of(tool_json):
@@ -338,20 +367,25 @@ def next_free_number(number_in_use, start=1):
     return number
 
 
-def _keeper(indices, tools, usage):
-    """More operations first, then the lower tool number (none sorts last), then the lower index."""
+def _keeper(indices, tools, usage, clones=None):
+    """Never a Fusion clone while its original is in the set (the clone took the operations, so
+    'more operations' would otherwise keep it); then more operations, then the lower tool number
+    (none sorts last), then the lower index."""
+    clones = clones or {}
+
     def rank(index):
         number = number_of(tools[index])
-        return (-len(usage.get(index) or []), number if number is not None else float('inf'),
-                index)
+        return (index in clones, -len(usage.get(index) or []),
+                number if number is not None else float('inf'), index)
     return min(indices, key=rank)
 
 
-def _member(index, tool_json, usage):
+def _member(index, tool_json, usage, clones=None):
+    clone_of = (clones or {}).get(index) or []
     return {'index': index, 'guid': tool_json.get('guid', ''), 'number': number_of(tool_json),
             'summary': toolrecord.summarize(tool_json),
             'operations': list(usage.get(index) or []),
-            'usage_known': index in usage}
+            'usage_known': index in usage, 'clone': bool(clone_of), 'clone_of': clone_of}
 
 
 def _label(member):
@@ -378,7 +412,10 @@ def plan_dedupe(groups, usage, number_in_use):
                                'reasons': [str]}],
          'differences': [field], 'resolutions': [{'action': 'merge', 'keep_index', 'keep_guid',
          'label'} | {'action': 'renumber', 'index', 'guid', 'number', 'label'}], 'notes': [str]}
-    member: {'index', 'guid', 'number', 'summary', 'operations', 'usage_known'}
+    member: {'index', 'guid', 'number', 'summary', 'operations', 'usage_known', 'clone',
+             'clone_of': [index]}
+    A brace-guid entry identical to another apart from its guid is Fusion's clone of it (clones_in);
+    it is never the keeper while its original is in the class, so collapsing it is the default.
     """
     taken = {int(n) for n in number_in_use if _is_number(n)}
     rows = []
@@ -386,13 +423,19 @@ def plan_dedupe(groups, usage, number_in_use):
         tools = group['tools']
         keepers = []
         for c, cls in enumerate(group['classes']):
-            keep = _keeper(cls, tools, usage)
+            clones = clones_in(cls, tools)
+            keep = _keeper(cls, tools, usage, clones)
             keepers.append(keep)
             if len(cls) < 2:
                 continue
-            keep_m = _member(keep, tools[keep], usage)
-            replace = [_member(i, tools[i], usage) for i in cls if i != keep]
+            keep_m = _member(keep, tools[keep], usage, clones)
+            replace = [_member(i, tools[i], usage, clones) for i in cls if i != keep]
             relink, notes = [], list(group.get('notes') or [])
+            for m in replace:
+                if m['clone']:
+                    notes.append(f"{_label(m)} is Fusion's clone of {_label(keep_m)} (made when an "
+                                 "operation's preset was selected) - its operations go back to "
+                                 'the original with their cutting values kept')
             for m in replace:
                 for op in m['operations']:
                     relink.append({'operation': op, 'from_index': m['index'],

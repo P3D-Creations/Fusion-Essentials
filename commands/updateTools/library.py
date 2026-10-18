@@ -272,70 +272,36 @@ def operation_cutting_values(op):
     return values, expressions
 
 
-def _select_preset(op, preset_name):
-    if not preset_name:
-        return
-    matches = op.tool.presets.itemsByName(preset_name)
-    if not matches:
-        raise ValueError(f"preset '{preset_name}' is not on the new tool")
-    op.toolPreset = matches[0]
-
-
-def _verify_relink(op, tool_json, preset_name):
-    """'' when the operation reads back tool_json's synced fields and the preset, else why not.
-    The guid is not compared: Fusion may give a tool a new id when an operation takes it."""
-    tool = _safe(lambda: op.tool)
-    back = json.loads(tool.toJson()) if tool else {}
-    if not back or not _same_tool(back, tool_json):
-        return 'the operation reads back a different tool than was set'
-    current = _safe(lambda: op.toolPreset.name, '')
-    if preset_name and current != preset_name:
-        return f'the operation reads back preset {current!r}, not {preset_name!r}'
-    return ''
-
-
-def _relink_via_tool_json(op, tool_json, preset_name):
-    """The second path (unsupported Operation.toolJson): the tool is imported into the document
-    tool library, and Fusion no longer selects it, so the newest library entry is selected."""
+def _relink_via_tool_json(op, tool_json):
+    """The second way to hand an operation a tool (unsupported Operation.toolJson): the tool is
+    imported into the document tool library and Fusion no longer selects it, so the newest library
+    entry is linked. No preset is selected (see relink_preserving)."""
     cam = get_cam()
     doc_lib = cam.documentToolLibrary
     before = doc_lib.count
     op.toolJson = json.dumps(tool_json)
     if doc_lib.count > before:
         op.tool = doc_lib.item(doc_lib.count - 1)
-    _select_preset(op, preset_name)
 
 
 def relink_operation(op, tool_json, preset_name):
-    """Give an operation a tool built from tool_json and its preset by name. Returns (ok, why).
+    """Give an operation a tool built from tool_json, keeping its cutting values. Returns (ok, why).
 
-    Tool.createFromJson + op.tool first; when that raises or does not read back, the
-    Operation.toolJson path is tried once. Either way the operation is read back.
+    Now relink_preserving: measured live, op.toolPreset = <a preset other than the one Fusion
+    auto-selected> makes Fusion CLONE the tool into the document library, so no preset is
+    selected. The operation keeps its own cutting values (restored and verified); when the preset
+    Fusion shows is not preset_name, why says so while ok stays True.
     """
-    first = ''
-    try:
-        op.tool = adsk.cam.Tool.createFromJson(json.dumps(tool_json))
-        _select_preset(op, preset_name)
-        first = _verify_relink(op, tool_json, preset_name)
-    except Exception as e:
-        first = f'{type(e).__name__}: {e}'
-    if not first:
-        return True, ''
-    try:
-        _relink_via_tool_json(op, tool_json, preset_name)
-        second = _verify_relink(op, tool_json, preset_name)
-    except Exception as e:
-        second = f'{type(e).__name__}: {e}'
-    if not second:
-        futil.log(f'Tool sync: {op.name} relinked through toolJson (Tool.createFromJson: {first})')
-        return True, ''
-    return False, f'relink failed ({first}); toolJson fallback failed ({second})'
+    ok, why, _restored = relink_preserving(op, tool_json, preset_name)
+    return ok, why
 
 
 def update_document_tool(op, tool_json):
-    """Replace an operation's document tool with tool_json (same guid), keeping its preset."""
-    preset = op.toolPreset.name if op.toolPreset else ''
-    return relink_operation(op, tool_json, preset)
+    """Write tool_json (same guid) over the operation's document tool, keeping every operation's
+    cutting values and never selecting a preset (write_operation_tool). Returns (ok, why)."""
+    preset = _safe(lambda: op.toolPreset.name, '')
+    ok, why, _detail = write_operation_tool(get_cam(), op, tool_json, preset_name=preset)
+    return ok, why
 
 
 # ---------------------------------------------------------------------------------------------
@@ -516,11 +482,17 @@ def relink_preserving(op, tool_index_or_json, preset_name, cam=None):
 
     tool_index_or_json: an index into the document tool library (links that existing tool), or a
     tool JSON dict / string (Tool.createFromJson, as relink_operation does).
-    Every cutting parameter's expression is captured first; after the tool and preset are set,
-    every one that reads back differently is written back, and the values are verified within
-    document_tools.CUTTING_REL_TOL. Returns (ok, why, restored): on ok=False why names each
-    parameter that could not be restored with its before / after value, or the link that failed;
-    on ok=True why is '' or an advisory note (e.g. the preset is not on the new tool).
+    Every cutting parameter's expression is captured first; after the tool is set (Fusion then
+    auto-selects a preset of the new tool and writes its literals - measured live), every one that
+    reads back differently is written back EXACTLY, and the values are verified within
+    document_tools.CUTTING_REL_TOL.
+    NO PRESET IS EVER SELECTED: measured live, op.toolPreset = <a preset other than Fusion's
+    auto choice> clones the tool into a new document-library entry and moves the operation onto
+    the clone, and op.tool (a transient tool) cannot list presets at all. preset_name is only
+    compared with the preset Fusion shows; a difference is a note ("values preserved; preset shown
+    as X instead of Y"), not a failure.
+    Returns (ok, why, restored): on ok=False why names each parameter that could not be restored
+    with its before / after value, or the link that failed; on ok=True why is '' or that note.
     The tool is NOT set back on a failure - setting it back could reset the values again.
     """
     values0, expressions0 = operation_cutting_values(op)
@@ -539,23 +511,19 @@ def relink_preserving(op, tool_index_or_json, preset_name, cam=None):
         else:
             target_json = (json.loads(tool_index_or_json) if isinstance(tool_index_or_json, str)
                            else tool_index_or_json)
-            op.tool = adsk.cam.Tool.createFromJson(json.dumps(target_json))
+            try:
+                op.tool = adsk.cam.Tool.createFromJson(json.dumps(target_json))
+            except Exception as first:
+                try:
+                    _relink_via_tool_json(op, target_json)
+                except Exception as second:
+                    raise RuntimeError(f'Tool.createFromJson: {first}; toolJson fallback: '
+                                       f'{second}') from second
+                futil.log(f"Tool sync: {_safe(lambda: op.name, '')} relinked through toolJson "
+                          f'(Tool.createFromJson: {first})')
     except Exception as e:
         failures.append(f'setting the tool raised {type(e).__name__}: {e}')
     tool_set = not failures
-    if tool_set and preset_name:
-        try:
-            matches = as_list(op.tool.presets.itemsByName(preset_name))
-            if len(matches) == 1:
-                op.toolPreset = matches[0]
-            elif not matches:
-                notes.append(f'the new tool has no preset {preset_name!r}; the cutting values '
-                             'were kept as they were')
-            else:
-                notes.append(f'the new tool has {len(matches)} presets named {preset_name!r}; '
-                             'none was selected and the cutting values were kept as they were')
-        except Exception as e:
-            failures.append(f'selecting preset {preset_name!r} raised {type(e).__name__}: {e}')
     ok, why, restored = _restore_cutting(op, values0, expressions0)
     if not ok:
         failures.append(why)
@@ -563,9 +531,17 @@ def relink_preserving(op, tool_index_or_json, preset_name, cam=None):
         link = _verify_link(op, lib, target, target_json, count_before)
         if link:
             failures.append(link)
+        shown = _safe(lambda: op.toolPreset.name, '') or ''
+        if preset_name and _preset_key(shown) != _preset_key(preset_name):
+            notes.append(f"values preserved; preset shown as {shown or '(none)'!r} instead of "
+                         f'{preset_name!r} - selecting it would make Fusion clone the tool')
     if failures:
         return False, '; '.join(failures), restored
     return True, '; '.join(notes), restored
+
+
+def _preset_key(name):
+    return ' '.join(str(name or '').split()).casefold()
 
 
 def _verify_link(op, lib, target, target_json, count_before):
@@ -584,6 +560,10 @@ def _verify_link(op, lib, target, target_json, count_before):
             if any(str(_safe(lambda: u.operationId, '')) == mine for u in users):
                 return ''
             return "the operation is not among the kept tool's users after the relink"
+    count_after = _safe(lambda: lib.count) if lib is not None else None
+    if count_before is not None and count_after is not None and count_after > count_before + 1:
+        return (f'Fusion filed {count_after - count_before} document tools for one relink '
+                '(a clone) - expected at most one')
     tool = _safe(lambda: op.tool)
     back = json.loads(tool.toJson()) if tool else {}
     if not back or not _same_tool(back, target_json):
@@ -811,10 +791,21 @@ def operation_tool_index(cam, op):
     return _index_of(cam.documentToolLibrary, guid)
 
 
-def write_operation_tool(cam, op, tool_json):
+def write_operation_tool(cam, op, tool_json, preset_name=None):
     """Write tool_json over the document tool an operation uses - the save-preset write
-    (presets.apply_preset_save's result). Returns write_document_tool's (ok, why, detail)."""
+    (presets.apply_preset_save's result). Returns write_document_tool's (ok, why, detail).
+
+    The saved preset is NOT selected on the operation: measured live, selecting a preset other
+    than the one Fusion shows clones the tool. The operation keeps its cutting values (they are
+    the ones just saved). When preset_name is given and the operation shows another preset, why
+    carries that note while ok stays True.
+    """
     index, why = operation_tool_index(cam, op)
     if index is None:
         return False, why, {'path': '', 'attempts': [], 'operations': [], 'removed_old': False}
-    return write_document_tool(cam, index, tool_json)
+    ok, why, detail = write_document_tool(cam, index, tool_json)
+    shown = _safe(lambda: op.toolPreset.name, '') or ''
+    if ok and preset_name and _preset_key(shown) != _preset_key(preset_name):
+        why = (f"values preserved; the operation shows preset {shown or '(none)'!r}, not the "
+               f'saved {preset_name!r} - selecting it would make Fusion clone the tool')
+    return ok, why, detail
