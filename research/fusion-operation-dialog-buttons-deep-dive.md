@@ -187,3 +187,18 @@ Still impossible by any route found: more than the 5 native slots, different tex
 officially supported way to remove "Powered by CoroPlus" (it is unconditional UI built by `Ui_SandvikIntegrationCommandInput`).
 Suggested next step: one scratch-doc live test of option 2 (override `Get Cutting Data`, open an Operation dialog, confirm
 button text changes, confirm clicks still arrive as `getCuttingData`).
+
+## Live probe of option 2 (2026-10-18, Insider build, arm64)
+
+Calling `libIronUtils10.dylib` from Fusion's Python through ctypes (dlsym names WITHOUT the Mach-O
+leading underscore, e.g. `_ZN4Iron14LocaleRegistry3getEv`):
+- `Iron::LocaleRegistry::get()` returns a live pointer (0x79cd324000); `getCurrentLocale()` on it
+  returns a Locale pointer. Fusion stayed stable.
+- `getRegisteredMessage(string_view)` returned 0 for "Get Cutting Data", "Select Assembly...",
+  "Powered by CoroPlus%1" and a nonsense key alike; `registerMessage(key, text)` returned a
+  stack-looking value (0x16fc4c900) for every call - the signs of a struct returned through
+  memory (sret / hidden x8 pointer) that a blind ctypes prototype does not supply. No header for
+  LocaleRegistry ships in `Libraries/Neutron/CPP/include`, so the exact return types are unknown.
+- Continuing blind risks writing a result through an undefined pointer (memory corruption, a
+  later crash). A safe continuation needs the real signatures from disassembly (otool -tv on the
+  two functions, read the prologue for x8 use) before another call is made. Paused here.
