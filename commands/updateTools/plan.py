@@ -5,7 +5,7 @@
 
 Pure - no adsk. A plan is a list of rows the review page shows. Every candidate carries its field
 changes GROUP BY GROUP (sync.preview) and the groups that cannot be copied with the reason, so the
-page can show exactly the ticked groups' changes. The write is recomputed from the final ticks by
+page can show exactly the checked groups' changes. The write is recomputed from the final choices by
 resolve_pull / resolve_push with the same sync.apply, so the preview and the write cannot disagree.
 
 PULL - every operation's document tool is matched against the chosen library. Exactly one match is
@@ -14,10 +14,10 @@ miss. A preset an operation uses that the library tool lacks is noted - the docu
 of that name is kept by the by-name merge, so nothing is silently dropped.
 
 PUSH - one document tool is matched against every library the user picked; EVERY match becomes a
-candidate, enabled by default (the user unticks any). Each copies the ticked groups onto the library
+candidate, enabled by default (the user clears any). Each copies the checked groups onto the library
 tool, then clamps its presets to the machine's rpm cap when the library sits in a machine folder
 with one. Clamping touches presets only, so a candidate carries two clamp lists - with and without
-the Presets group - and the page shows the one matching the tick.
+the Presets group - and the page shows the one matching the Presets check box.
 """
 
 import copy
@@ -92,7 +92,7 @@ def resolve_pull(row, ref, groups):
     """(document tool JSON for the chosen candidate with the final groups, '') or (None, why)."""
     cand = next((c for c in row['candidates'] if str(c['ref']) == str(ref)), None)
     if cand is None:
-        return None, f'candidate {ref!r} is not a match for this tool'
+        return None, 'The selected library tool is not a match for this tool. Select Preview again.'
     why = _refusal(cand.get('refused') or {}, groups)
     if why:
         return None, why

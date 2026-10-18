@@ -34,7 +34,7 @@ THE KEEPER
 import copy
 import re
 
-from . import sync, toolrecord
+from . import app_data, sync, toolrecord
 
 #: The geometry that identifies a cutter (matching.py uses the same list). LB is the assembly's.
 IDENTITY_GEOMETRY = ('DC', 'NOF', 'RE', 'LCF', 'OAL', 'SFDM', 'TA', 'SIG', 'NT', 'TP')
@@ -42,6 +42,8 @@ GEOMETRY_TOL_MM = 1e-6
 LB_TOL_MM = 0.01
 PRESET_REL_TOL = 1e-6
 PRESET_ABS_TOL = 1e-9
+#: The words the page shows for compare()'s difference keys.
+DIFFERENCE_WORDS = {'holder': 'holder', 'LB': 'length below holder', 'presets': 'presets'}
 #: Preset values compared between two copies; feeds and lengths are converted to mm units first.
 PRESET_NUMBER_KEYS = ('n', 'n_ramp', 'v_c', 'v_f', 'v_f_plunge', 'v_f_ramp', 'v_f_leadIn',
                       'v_f_leadOut', 'v_f_transition', 'v_f_retract', 'f_z', 'f_n', 'stepdown',
@@ -123,19 +125,27 @@ def same_cutter(a, b):
     """
     reasons = []
     if (a.get('type') or '') != (b.get('type') or ''):
-        reasons.append(f"type {a.get('type')!r} vs {b.get('type')!r}")
+        reasons.append(f"type {a.get('type') or 'None'} vs {b.get('type') or 'None'}")
     ga, gb = toolrecord.geometry_mm(a), toolrecord.geometry_mm(b)
     for key in IDENTITY_GEOMETRY:
         va, vb = ga.get(key), gb.get(key)
         if va is None and vb is None:
             continue
         if va is None or vb is None or abs(float(va) - float(vb)) > GEOMETRY_TOL_MM:
-            reasons.append(f'{key} {va} vs {vb}')
+            label, unit = app_data.field_label(f'geometry.{key}', False)
+            reasons.append(f'{label} {_fmt_value(va, unit)} vs {_fmt_value(vb, unit)}')
     for field in ('vendor', 'product-id'):
         ka, kb = norm_id(a.get(field)), norm_id(b.get(field))
         if ka and kb and ka != kb:
-            reasons.append(f'{field} {a.get(field)!r} vs {b.get(field)!r}')
+            reasons.append(f'{app_data.TOOL_FIELDS[field]} {a.get(field)} vs {b.get(field)}')
     return not reasons, reasons
+
+
+def _fmt_value(value, unit):
+    """A compared number for a reason: 6 significant digits and its unit, or 'None'."""
+    if value is None:
+        return 'None'
+    return f'{float(value):.6g} {unit}'.strip()
 
 
 def _same_holder(a, b):
@@ -185,14 +195,14 @@ def _preset_in_mm(preset, tool_json):
 
 
 def preset_differences(a, b):
-    """['presets: <name> / <key>' ...] - empty when both tools carry the same presets."""
+    """['Preset <name>: <field label>' ...] - empty when both tools carry the same presets."""
     pa = sorted(toolrecord.presets(a), key=lambda p: _norm_name(p.get('name')))
     pb = sorted(toolrecord.presets(b), key=lambda p: _norm_name(p.get('name')))
     names_a = [_norm_name(p.get('name')) for p in pa]
     names_b = [_norm_name(p.get('name')) for p in pb]
     if names_a != names_b:
-        return ['presets: names ' + ', '.join(p.get('name', '') for p in pa) + ' vs '
-                + ', '.join(p.get('name', '') for p in pb)]
+        return ['presets ' + (', '.join(p.get('name', '') for p in pa) or 'None') + ' vs '
+                + (', '.join(p.get('name', '') for p in pb) or 'None')]
     same_unit = toolrecord.unit_factor(a) == toolrecord.unit_factor(b)
     out = []
     for preset_a, preset_b in zip(pa, pb):
@@ -207,12 +217,12 @@ def preset_differences(a, b):
                     continue
             elif x == y:
                 continue
-            out.append(f'presets: {name} / {key}')
+            out.append(f'preset {name}: {app_data.preset_field(key, False)[0]}')
         for key in PRESET_TEXT_KEYS:
             if preset_a.get(key) != preset_b.get(key):
-                out.append(f'presets: {name} / {key}')
+                out.append(f'preset {name}: {app_data.preset_field(key, False)[0]}')
         if same_unit and (preset_a.get('expressions') or {}) != (preset_b.get('expressions') or {}):
-            out.append(f'presets: {name} / expressions')
+            out.append(f'preset {name}: expressions')
     return out
 
 
@@ -228,10 +238,10 @@ def compare(a, b):
     differences, reasons = [], []
     if not _same_holder(a, b):
         differences.append('holder')
-        reasons.append(f'holder {holder_label(a)!r} vs {holder_label(b)!r}')
+        reasons.append(f'holder {holder_label(a)} vs {holder_label(b)}')
     if not _same_lb(a, b):
         differences.append('LB')
-        reasons.append(f'LB {_fmt_mm(lb_mm(a))} vs {_fmt_mm(lb_mm(b))}')
+        reasons.append(f'length below holder {_fmt_mm(lb_mm(a))} vs {_fmt_mm(lb_mm(b))}')
     presets = preset_differences(a, b)
     if presets:
         differences.append('presets')
@@ -241,7 +251,7 @@ def compare(a, b):
 
 
 def _fmt_mm(value):
-    return 'none' if value is None else f'{value:.3f} mm'
+    return _fmt_value(value, 'mm')
 
 
 # ---------------------------------------------------------------------------------------------
@@ -261,7 +271,8 @@ def plan_clean(doc_tools, usage):
                 'summary': toolrecord.summarize(tool_json)}
         if index not in usage:
             rows.append(dict(base, status='unknown', enabled=False,
-                             why='which operations use this tool could not be read'))
+                             why='Which operations use this tool could not be read, so it is not '
+                                 'removed.'))
         elif not usage[index]:
             rows.append(dict(base, status='unused', enabled=True, why=''))
     return rows
@@ -351,8 +362,8 @@ def find_duplicates(doc_tools):
         notes = []
         names = {_norm_name(tools[m].get('description')) for m in members}
         if len(names) > 1:
-            notes.append('names differ: ' + ', '.join(
-                repr(tools[m].get('description', '')) for m in members))
+            notes.append('The descriptions differ: ' + ', '.join(
+                tools[m].get('description', '') or 'None' for m in members) + '.')
         out.append({'members': list(members), 'tools': dict(tools), 'classes': classes,
                     'kind': 'identical' if len(classes) == 1 else 'near', 'pairs': pairs,
                     'notes': notes})
@@ -391,8 +402,12 @@ def _member(index, tool_json, usage, clones=None):
 
 def _label(member):
     number = member['number']
-    name = member['summary'].get('name') or '(unnamed)'
-    return f"T{number} {name}" if number is not None else f'{name} (index {member["index"]})'
+    name = member['summary'].get('name') or '(unnamed tool)'
+    return f'T{number} {name}' if number is not None else f'{name} (no tool number)'
+
+
+def _posts_as(number):
+    return f'T{number}' if number is not None else 'a tool without a number'
 
 
 def plan_dedupe(groups, usage, number_in_use):
@@ -434,9 +449,9 @@ def plan_dedupe(groups, usage, number_in_use):
             relink, notes = [], list(group.get('notes') or [])
             for m in replace:
                 if m['clone']:
-                    notes.append(f"{_label(m)} is Fusion's clone of {_label(keep_m)} (made when an "
-                                 "operation's preset was selected) - its operations go back to "
-                                 'the original with their cutting values kept')
+                    notes.append(f'{_label(m)} is a copy Fusion made of {_label(keep_m)} when a '
+                                 f'preset was selected. Its operations move to {_label(keep_m)} '
+                                 'and keep their cutting values.')
             for m in replace:
                 for op in m['operations']:
                     relink.append({'operation': op, 'from_index': m['index'],
@@ -444,12 +459,13 @@ def plan_dedupe(groups, usage, number_in_use):
                                    'to_guid': keep_m['guid'], 'number_before': m['number'],
                                    'number_after': keep_m['number']})
                 if m['operations'] and m['number'] != keep_m['number']:
-                    notes.append(f"{len(m['operations'])} operation(s) of {_label(m)} will post "
-                                 f"as T{keep_m['number']} instead of T{m['number']}")
+                    n = len(m['operations'])
+                    notes.append(f"{n} {'operation' if n == 1 else 'operations'} of {_label(m)} "
+                                 f"will post as {_posts_as(keep_m['number'])}.")
             unknown = [m for m in [keep_m] + replace if not m['usage_known']]
             if unknown:
-                notes.append('usage could not be read for ' + ', '.join(_label(m) for m in unknown)
-                             + ' - not merged by default')
+                notes.append('Which operations use ' + ', '.join(_label(m) for m in unknown)
+                             + ' could not be read, so the tools are not merged.')
             rows.append({'key': f'dup-{g}-{c}', 'kind': 'identical', 'status': 'identical',
                          'enabled': not unknown, 'keep': keep_m, 'replace': replace,
                          'relink': relink, 'notes': notes})
@@ -484,7 +500,7 @@ def _near_row(key, group, keepers, usage, taken):
                        'differs': differs, 'reasons': reasons})
         members.append(member)
     resolutions = [{'action': 'merge', 'keep_index': m['index'], 'keep_guid': m['guid'],
-                    'label': f'merge into {_label(m)}'} for m in members]
+                    'label': f'Merge into {_label(m)}'} for m in members]
     by_number = {}
     for m in members:
         if m['number'] is not None:
@@ -497,13 +513,17 @@ def _near_row(key, group, keepers, usage, taken):
             taken.add(free)
             resolutions.append({'action': 'renumber', 'index': m['index'], 'guid': m['guid'],
                                 'number': free,
-                                'label': f'renumber {_label(m)} to T{free}'})
+                                'label': f'Renumber {_label(m)} to T{free}'})
     notes = list(group.get('notes') or [])
-    notes.append('the same cutter in different assemblies (' + ', '.join(differences)
-                 + ' differ) - choose a resolution; nothing is selected')
+    words = [DIFFERENCE_WORDS.get(d, d) for d in differences]
+    differ = words[0] if len(words) == 1 else ', '.join(words[:-1]) + ' and ' + words[-1]
+    notes.append(f'The same cutter with a different {differ}.' if words else 'The same cutter.')
     return {'key': key, 'kind': 'near', 'status': 'near', 'enabled': False, 'choice': None,
             'members': members, 'differences': differences, 'resolutions': resolutions,
             'notes': notes}
+
+
+_NOT_IN_GROUP = 'The selected tool is not in this group. Select Preview again.'
 
 
 def resolve_dedupe(rows, decisions):
@@ -534,7 +554,7 @@ def resolve_dedupe(rows, decisions):
                 continue
             keep = decision.get('keep_guid') or row['keep']['guid']
             if keep not in guids:
-                out['errors'].append({'row': key, 'why': f'tool {keep!r} is not in this group'})
+                out['errors'].append({'row': key, 'why': _NOT_IN_GROUP})
                 continue
             out['merges'].append({'row': key, 'kind': 'identical', 'keep_guid': keep,
                                   'remove_guids': [g for g in guids if g != keep]})
@@ -547,17 +567,17 @@ def resolve_dedupe(rows, decisions):
         if action == 'merge':
             keep = decision.get('keep_guid')
             if keep not in guids:
-                out['errors'].append({'row': key, 'why': f'tool {keep!r} is not in this group'})
+                out['errors'].append({'row': key, 'why': _NOT_IN_GROUP})
                 continue
             out['merges'].append({'row': key, 'kind': 'near', 'keep_guid': keep,
                                   'remove_guids': [g for g in guids if g != keep]})
         elif action == 'renumber':
             guid, number = decision.get('guid'), decision.get('number')
             if guid not in guids:
-                out['errors'].append({'row': key, 'why': f'tool {guid!r} is not in this group'})
+                out['errors'].append({'row': key, 'why': _NOT_IN_GROUP})
             elif not isinstance(number, int) or isinstance(number, bool) or number < 0:
-                out['errors'].append({'row': key, 'why': f'tool number {number!r} is not a '
-                                                         'whole number >= 0'})
+                out['errors'].append({'row': key, 'why': f'Tool number {number} is not a whole '
+                                                         'number of 0 or more.'})
             else:
                 out['renumbers'].append({'row': key, 'guid': guid, 'number': number})
         else:
@@ -574,9 +594,11 @@ def check_merge(kind, keep_json, remove_json):
     """
     result = compare(keep_json, remove_json)
     if result['relation'] == 'different':
-        return 'no longer the same cutter: ' + '; '.join(result['reasons'])
+        return ('The tools are no longer the same cutter (' + '; '.join(result['reasons'])
+                + '). Select Preview again.')
     if kind == 'identical' and result['relation'] != 'identical':
-        return 'no longer identical: ' + '; '.join(result['reasons'])
+        return ('The tools are no longer identical (' + '; '.join(result['reasons'])
+                + '). Select Preview again.')
     return ''
 
 

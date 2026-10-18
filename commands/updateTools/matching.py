@@ -8,16 +8,16 @@ EVERY MATCH IS RETURNED - NONE IS GUESSED
     description silently collapsed to whichever came last and an operation could be relinked to the
     wrong tool. Here a lookup returns EVERY candidate. The caller decides what a count means:
     pulling a tool into a document needs exactly one (more is shown to the user to choose), while
-    pushing changes upstream applies to all of them unless the user unticks one.
+    pushing changes upstream applies to all of them unless the user clears one.
 
 METHODS
     product_id   the vendor's product id (case- and space-insensitive) - the default
     guid         the tool's own id. Fusion gives a tool copied into a document a NEW guid, so a
                  document tool never shares one with its library original; guid only pairs two
-                 copies of the same library entry (library -> library), hence its label
+                 copies of the same library entry (library -> library)
     description  the tool's name ("Description" in Fusion), case- and space-insensitive
     geometry     tool type plus the cutting geometry within GEOMETRY_TOLERANCE_MM, ignoring length
-                 below holder (a stick-out change is exactly what a sync carries, not an identity)
+                 below holder (a length-below-holder change is exactly what a sync carries, not an identity)
                  and tip/shoulder diameter (Fusion fills tip-diameter = DC when a library saves,
                  while the document copy keeps 0, so they would split one tool into two)
     number       the tool number
@@ -29,12 +29,24 @@ from . import toolrecord
 METHODS = ('product_id', 'description', 'geometry', 'number', 'guid')
 DEFAULT_METHOD = 'product_id'
 METHOD_LABELS = {
-    'guid': 'Same library copy (guid)',
+    'guid': 'Library ID',
     'product_id': 'Product ID',
-    'description': 'Description (name)',
+    'description': 'Description',
     'geometry': 'Geometry',
     'number': 'Tool number',
 }
+
+
+def method_from_label(label, options=()):
+    """The method a Settings dropdown value names: a current label, else the method at the same
+    position in the stored options list (a list stored with earlier labels), else DEFAULT_METHOD."""
+    by_label = {text: key for key, text in METHOD_LABELS.items()}
+    if label in by_label:
+        return by_label[label]
+    options = list(options or ())
+    if label in options and len(options) == len(METHODS):
+        return METHODS[options.index(label)]
+    return DEFAULT_METHOD
 
 GEOMETRY_TOLERANCE_MM = 0.001
 #: The geometry that identifies a cutter. LB (length below holder) is deliberately absent.

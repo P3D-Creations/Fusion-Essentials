@@ -69,7 +69,9 @@ class TestChooseOperations:
     def test_selected_scope_keeps_the_given_ids_and_notes_missing_ones(self):
         rows, notes = app_data.choose_operations(self.OPS, 'selected', ['3', '9', '1', '3'])
         assert [r['ref'] for r in rows] == ['3', '1']
-        assert len(notes) == 1 and '9' in notes[0]
+        assert notes == ['1 selected operation is no longer in the document. Select Refresh.']
+        _rows, notes = app_data.choose_operations(self.OPS, 'selected', ['8', '9'])
+        assert notes == ['2 selected operations are no longer in the document. Select Refresh.']
 
     def test_unknown_scope_is_refused(self):
         with pytest.raises(app_data.PageError):
@@ -95,7 +97,7 @@ class TestLibraryTree:
 
     def test_only_the_machine_folder_carries_the_badge_with_its_cap(self):
         tree = app_data.library_tree(self.PAIRS, {KERN: {'default': 24000}})
-        assert [r['name'] for r in tree] == ['Hub', 'Local']
+        assert [r['name'] for r in tree] == ['Hub Libraries', 'Local']
         kern = self._find(tree, 'Kern')
         assert kern['machine'] == {'id': 'hub://Shop Hub/Kern', 'name': 'Kern', 'cap': 24000.0}
         assert self._find(tree, 'Shop Hub')['machine'] is None
@@ -141,8 +143,10 @@ class TestMachineSuggestions:
         datron = app_data.machine_key(DATRON)[0]
         assert list(got) == [datron, app_data.machine_key(self.KERN_M)[0]]   # no-machine: no entry
         assert [f['id'] for f in got[datron]['folders']] == ['hub://P3D/Datron']
-        assert got[datron]['text'] == 'Suggested: Datron - name matches the vendor'
-        assert got[datron]['line'] == 'Datron M8Cube: Datron - name matches the vendor'
+        assert got[datron]['text'] == \
+            'Suggested folder: Datron (folder name matches the machine vendor).'
+        assert got[datron]['line'] == \
+            'Datron M8Cube: Datron (folder name matches the machine vendor).'
         json.dumps(got)
         # The page finds the folder by the tree's machine badge id: they must be the same id.
         tree = app_data.library_tree(self.PAIRS, {})
@@ -162,7 +166,7 @@ class TestMachineSuggestions:
         settings[machines.match_key('hub://P3D/Kern')]['default'] = 'vf-2'
         entry = next(iter(app_data.machine_suggestions(ops, self.PAIRS, settings).values()))
         assert [f['id'] for f in entry['folders']] == ['hub://P3D/Kern']
-        assert 'your match term "vf-2"' in entry['text']
+        assert 'the machine contains the match term "vf-2"' in entry['text']
 
     def test_setups_on_different_machines_are_each_suggested_and_flagged(self):
         ops = [_op('1', 'A', tool(), machine=DATRON),
@@ -202,10 +206,10 @@ class TestPullPlan:
         # Cards carry a key; the one drawing both cards share crosses to the page once.
         assert thumbs.svgs == {row['left']['svg']: '<svg id="t"></svg>'}
         assert row['candidates'][0]['svg'] == row['left']['svg']
-        fields = {(c['group'], c['field']): (c['before'], c['after'])
+        fields = {(c['group'], c['key']): (c['field'], c['before'], c['after'])
                   for c in row['candidates'][0]['changes']}
-        assert fields[('name', 'description')] == ('1/4" 3FL Bull', 'Library name')
-        assert fields[('lbh', 'geometry.LB')] == ('1.5', '2')
+        assert fields[('name', 'description')] == ('Description', '1/4" 3FL Bull', 'Library name')
+        assert fields[('lbh', 'geometry.LB')] == ('Length below holder', '1.5 in', '2 in')
         assert json.loads(json.dumps(rows)) == rows        # the page payload is plain JSON
         assert set(state['rows']) == {'p0'}
 
@@ -249,10 +253,10 @@ class TestPullWrites:
         state = self._state(_lib_tool(unit='millimeters', geometry={'LB': 50.0}))
         for decision, status, text in (
                 ({'chosen': 'none', 'groups': ['lbh']}, 'skipped', 'None'),
-                ({'chosen': '0', 'groups': []}, 'skipped', 'Nothing selected'),
+                ({'chosen': '0', 'groups': []}, 'skipped', 'No fields are selected.'),
                 ({'chosen': '0', 'groups': ['colour']}, 'failed', 'colour'),
-                ({'chosen': '0', 'groups': ['presets']}, 'failed', 'clear Presets'),
-                ({'chosen': '7', 'groups': ['lbh']}, 'failed', '7')):
+                ({'chosen': '0', 'groups': ['presets']}, 'failed', 'Clear Presets.'),
+                ({'chosen': '7', 'groups': ['lbh']}, 'failed', 'Select Preview again.')):
             writes, results = app_data.pull_writes({'rows': [dict(decision, id='p0')]}, state)
             assert writes == [] and results[0]['status'] == status and text in results[0]['message']
 
@@ -325,7 +329,9 @@ class TestPushWrites:
         rows, state = self._plan(libs, {KERN: {'default': 6000}})
         cand = rows[0]['candidates'][0]
         assert cand['cap'] == 6000 and cand['machine'] == 'Kern'
-        assert cand['clamps']['with_presets'][0]['line'].startswith('9167 -> 6000 rpm')
+        assert cand['clamps']['with_presets'][0]['line'] == \
+            'Spindle speed 9167 -> 6000 rpm, Cutting feedrate 82.506 -> 54.0001 in/min'
+        assert cand['clamps']['with_presets'][0]['expressions'][0][0] == 'Surface speed (expression)'
         by_url, _docs, _ = app_data.push_writes({'rows': [{'id': 's0', 'candidates': [
             {'ref': '0', 'enabled': True, 'groups': ['presets']}]}]}, state)
         assert by_url[KERN_URL][0]['after']['start-values']['presets'][0]['n'] == 6000
@@ -339,7 +345,23 @@ class TestPushWrites:
         by_url, _docs, results = app_data.push_writes(
             {'rows': [{'id': 's0', 'candidates': pick}, {'id': 's1', 'candidates': pick}]}, state)
         assert len(by_url[KERN_URL]) == 1
-        assert results[0]['status'] == 'failed' and 'also the target' in results[0]['message']
+        assert (results[0]['status'], results[0]['message']) == (
+            'failed', 'Another document tool also updates this library tool. Clear one of them '
+                      'and try again.')
+
+    def test_result_targets_name_the_library_by_its_display_path_never_its_url(self):
+        lib = {'url': KERN_URL, 'tools': [(0, _lib_tool())]}
+        sources = app_data.push_sources([_entry('1', 'A', tool(description='One'))], False)
+        _rows, state = app_data.push_plan(sources, [lib], 'product_id', {},
+                                          {KERN_URL: 'hub/Shop Hub/Kern/Fraisa'})
+        by_url, _docs, results = app_data.push_writes({'rows': [{'id': 's0', 'candidates': [
+            {'ref': '0', 'enabled': False, 'groups': ['name']}]}]}, state)
+        assert results[0]['target'] == '1/4" 3FL Bull in hub/Shop Hub/Kern/Fraisa'
+        _rows, state = app_data.push_plan(sources, [lib], 'product_id', {}, {})
+        by_url, _docs, _results = app_data.push_writes({'rows': [{'id': 's0', 'candidates': [
+            {'ref': '0', 'enabled': True, 'groups': ['name']}]}]}, state)
+        assert by_url[KERN_URL][0]['target'] == '1/4" 3FL Bull in Shop Hub/Kern/Fraisa.hub'
+        assert 'hub://' not in app_data.library_label({}, 'hub://Shop%20Hub/Kern/F.hub')
 
     def test_document_update_only_when_asked_and_once_per_tool(self):
         sources = app_data.push_sources([_entry('1', 'Face', tool()), _entry('2', 'Pocket', tool())],
@@ -403,17 +425,72 @@ class TestAudit:
 
 class TestFormatting:
     def test_values_read_plainly(self):
-        assert app_data.fmt(None) == '(none)' and app_data.fmt(59.379999999999995) == '59.38'
-        assert app_data.fmt({'b': 1, 'a': 2}) == '{"a": 2, "b": 1}' and app_data.fmt(True) == 'yes'
+        assert app_data.fmt(None) == 'None' and app_data.fmt(59.379999999999995) == '59.38'
+        assert app_data.fmt(True) == 'Yes' and app_data.fmt(False) == 'No'
+        assert '{' not in app_data.fmt({'b': 1, 'a': 2})
 
     def test_inch_tool_facts_stay_in_inches(self):
         facts = app_data.facts(_load('toolrecord').summarize(tool()))
-        assert 'D 0.2500 in' in facts and 'T78' in facts and '3 fl' in facts
+        assert facts == ['Bull nose end mill', 'Diameter 0.25 in', 'Flute length 0.375 in',
+                         'Length below holder 1.5 in', 'Overall length 4 in',
+                         'Corner radius 0.01 in', '3 flutes', 'T78', 'Product ID AC-3156', 'ACME',
+                         'Holder HSK40E-SF.25', 'Presets: Slotting']
+        one = app_data.facts({'unit': 'millimeters', 'diameter_mm': 6.0, 'flutes': 1})
+        assert one == ['Diameter 6 mm', '1 flute']
 
     def test_summary_counts_each_outcome(self):
         lines = [app_data.result_line('r', s, '') for s in ('done', 'done', 'failed', 'skipped')]
-        assert app_data.summary(lines) == '2 done, 1 failed, 1 skipped'
-        assert app_data.summary([]) == 'Nothing to apply'
+        assert app_data.summary(lines) == '2 updated, 1 failed, 1 skipped'
+        assert app_data.summary([]) == 'Nothing was applied'
+
+
+class TestLabels:
+    """One label table per kind: preset fields (PRESET_FIELDS) and change-table fields."""
+
+    def test_every_preset_key_the_engine_can_emit_has_a_fusion_label(self):
+        plan_ = _load('plan')
+        keys = (set(document_tools.PRESET_NUMBER_KEYS) | set(document_tools.PRESET_TEXT_KEYS)
+                | set(presets.DIFF_KEYS) | set(plan_._PRESET_VALUE_KEYS.values())
+                | set(plan_._PRESET_TEXT_KEYS.values()))
+        assert keys <= set(app_data.PRESET_FIELDS), keys - set(app_data.PRESET_FIELDS)
+        for param in list(plan_._PRESET_VALUE_KEYS) + list(plan_._PRESET_TEXT_KEYS):
+            label, _unit = app_data.preset_field(param, False)
+            assert label in {v[0] for v in app_data.PRESET_FIELDS.values()}, param
+        assert app_data.PRESET_FIELDS['v_c'][1] == 'ft/min'
+        assert presets.units(tool())['v_c'] == 'ft/min'
+        assert not hasattr(presets, 'KEY_LABELS')
+
+    def test_every_field_a_default_group_can_change_reads_as_a_fusion_label(self):
+        groups = sorted({g for gs in sync.DEFAULT_GROUPS.values() for g in gs} | {'number'})
+        geometry = {k: 1.0 for k in _load('toolrecord').LENGTH_KEYS}
+        geometry.update({k: 7.0 for k in ('NOF', 'TA', 'SIG', 'NT')})
+        everything = tool(geometry=geometry, shaft=[{'d': 1}], BMC='carbide', GRADE='K10',
+                          **{'product-link': 'x', 'post-process': {
+                              'number': 5, 'length-offset': 5, 'diameter-offset': 5,
+                              'comment': 'c'}})
+        target = tool(type='flat end mill', description='Other', vendor='Other', **{'product-id': 'B',
+                      'post-process': {'number': 1}, 'holder': {'description': 'Other'}},
+                      **{'start-values': {'presets': [dict(PRESET, n=1.0, expressions={
+                          'tool_feedPlunge': 'tool_feedCutting*.4'})]}})
+        _out, changes = sync.apply(target, everything, groups)
+        rows = app_data.change_rows(changes, inch=True)
+        raw = {c['field'] for c in changes}
+        assert {'type', 'shaft', 'BMC', 'GRADE', 'comment', 'number', 'geometry.DC'} <= raw
+        known = (set(app_data.GEOMETRY_LABELS.values()) | set(app_data.TOOL_FIELDS.values())
+                 | {v[0] for v in app_data.PRESET_FIELDS.values()})
+        known |= {f'{label} (expression)' for label in known}
+        for row in rows:
+            assert row['field'].split(': ')[-1] in known, row
+        by_key = {r['key']: r for r in rows}
+        assert (by_key['geometry.DC']['field'], by_key['geometry.DC']['after']) == \
+            ('Diameter', '1 in')
+        assert (by_key['geometry.SIG']['field'], by_key['geometry.SIG']['after']) == \
+            ('Tip angle', '7 deg')
+        assert by_key['shaft']['after'] == 'Changed' and by_key['product-id']['field'] == 'Product ID'
+        assert by_key['preset Slotting / n']['field'] == 'Slotting: Spindle speed'
+        assert by_key['preset Slotting / n']['after'] == '9167.32 rpm'
+        assert by_key['preset Slotting / expression tool_feedPlunge']['field'] == \
+            'Slotting: Plunge feedrate (expression)'
 
 
 # ---------------------------------------------------------------------------------------------
@@ -459,7 +536,7 @@ class TestDialogRoute:
         route = self._route('pull', ['2'])
         assert (route['view'], route['auto_plan'], route['library']) == \
             ('review', True, 'hub://P3D/Kern/Mills.hub')
-        assert route['title'] == 'Update tool from library'
+        assert route['title'] == 'Update Tool from Library'
 
     def test_a_folder_with_several_libraries_shows_the_picker_first(self):
         route = self._route('pull', ['1'])
@@ -476,7 +553,7 @@ class TestDialogRoute:
     def test_get_cutting_data_opens_save_preset_for_exactly_one_operation(self):
         route = self._route('preset', ['1'])
         assert (route['view'], route['auto_plan'], route['operation_ids'], route['title']) == \
-            ('preset', True, ['1'], 'Save preset')
+            ('preset', True, ['1'], 'Save Preset')
         two = self._route('preset', ['1', '2'], source='context_menu')
         assert two['view'] == 'choose' and not two['auto_plan'] and '2 operations' in two['note']
         missing = self._route('preset', ['99'])
@@ -488,10 +565,11 @@ class TestDialogRoute:
         assert app_data.dialog_route(None, facts_out, {}, []) is None
 
     def test_the_page_states_the_fixed_button_labels_exactly(self):
-        assert app_data.DIALOG_BUTTONS == (('Select Assembly...', 'Update tool from library'),
-                                           ('Get Cutting Data', 'Save preset'))
-        assert ("The two operation-dialog buttons carry Fusion's fixed labels (Select Assembly... "
-                "= Update tool from library; Get Cutting Data = Save preset).") in _page()
+        assert app_data.DIALOG_BUTTONS == (('Select Assembly...', 'Update Tool from Library'),
+                                           ('Get Cutting Data', 'Save Preset'))
+        entry_py = (_PAGE.parents[1] / 'entry.py').read_text(encoding='utf-8')
+        for button, view in app_data.DIALOG_BUTTONS:
+            assert f'{button} opens' in entry_py and view in entry_py
 
 
 _PAGE = Path(__file__).parents[2] / 'commands' / 'updateTools' / 'resources' / 'toolsync.html'
@@ -514,6 +592,12 @@ def test_the_page_copy_uses_fusion_wording():
     assert not re.search(r'[A-Za-z.)]!(\s|$|\')', shown), 'exclamation mark'
     for trope in ('badge', 'banner', 'box-shadow', 'gradient', 'border-radius: 6', 'border-radius: 8'):
         assert trope not in _page(), trope
+    # One term per concept: the tabs, the Copy legend, length below holder, spindle speed.
+    for retired in (r'>Pull<', r'>Push<', r'Audit RPM', r'>Sync<', r"'Sync'", r'stick-out',
+                    r'RPM limit', r'Push to libraries'):
+        assert not re.search(retired, shown), retired
+    assert "'Save Preset' : 'Update Preset'" in script     # buttons in Title Case
+    assert all(ord(c) < 128 for c in _page())
 
 
 # ---------------------------------------------------------------------------------------------
@@ -536,10 +620,11 @@ class TestClean:
     def test_unused_rows_are_checked_and_unknown_usage_rows_disabled_with_the_reason(self):
         rows, _state, notes = _clean_plan({0: ['Face'], 1: []})          # d2's usage unreadable
         assert [(r['guid'], r['title'], r['number'], r['diameter'], r['checked'], r['disabled'])
-                for r in rows] == [('d1', 'Spare', 'T12', '0.2500 in', True, False),
-                                   ('d2', '6mm Drill', 'T3', '6.000 mm', False, True)]
+                for r in rows] == [('d1', 'Spare', 'T12', '0.25 in', True, False),
+                                   ('d2', '6mm Drill', 'T3', '6 mm', False, True)]
         assert rows[0]['note'] == '' and \
-            rows[1]['note'] == 'Which operations use this tool could not be read.'
+            rows[1]['note'] == ('Which operations use this tool could not be read, so it is not '
+                                'removed.')
         assert notes == [] and json.loads(json.dumps(rows)) == rows
 
     def test_a_row_the_preview_disabled_is_refused_whatever_the_page_sends(self):
@@ -570,15 +655,18 @@ class TestClean:
         targets = [{'row': f'c{n}', 'guid': g, 'name': g, 'index': n}
                    for n, g in enumerate(('d1', 'd2', 'd3'))]
         removed = [{'index': 1, 'guid': 'd1', 'name': 'Spare'}]
-        failed = [{'index': 2, 'guid': 'd2', 'name': 'Drill', 'why': 'used by 1 operation(s): Face'},
+        failed = [{'index': 2, 'guid': 'd2', 'name': 'Drill',
+                   'why': 'Used by 1 operation: Face. Not removed.'},
                   {'index': 0, 'guid': 'd0', 'name': 'Bull', 'lost': True,
-                   'why': 'this tool was not meant to be removed but is gone from the library'}]
+                   'why': 'This tool was not checked for removal but is no longer in the document.'}]
         out = app_data.clean_results(targets, removed, failed)
         assert [(r['row'], r['status'], r['message']) for r in out] == [
             ('c0', 'done', 'Removed from the document.'),
-            ('c1', 'failed', 'Used by 1 operation(s): Face.'),
-            ('c2', 'failed', 'The removal reported no result for this tool.'),
-            ('', 'failed', 'This tool was not meant to be removed but is gone from the library.')]
+            ('c1', 'failed', 'Used by 1 operation: Face. Not removed.'),
+            ('c2', 'failed', 'Fusion reported no result for this tool. Select Preview to read the '
+                             'document tools again.'),
+            ('', 'failed', 'This tool was not checked for removal but is no longer in the '
+                           'document.')]
 
 
 # ---------------------------------------------------------------------------------------------
@@ -615,9 +703,10 @@ class TestDedupe:
         assert [(t['guid'], t['uses']) for t in ident['tools']] == [('d0', 2), ('d1', 1)]
         assert ident['relink'] == [{'op_name': 'Contour', 'from': 'T12 1/4" 3FL Bull',
                                     'to': 'T78 1/4" 3FL Bull'}]
-        assert any('will post as T78 instead of T12' in n for n in ident['notes'])
+        assert '1 operation of T12 1/4" 3FL Bull will post as T78.' in ident['notes']
         assert [t['guid'] for t in near['tools']] == ['d0', 'd2']
-        assert near['tools'][1]['differences'][0].startswith('LB ')
+        assert near['tools'][1]['differences'][0] == 'Length below holder 76.2 mm vs 38.1 mm.'
+        assert near['notes'][-1] == 'The same cutter with a different length below holder.'
         assert [(o['guid'], o['number']) for o in near['renumber_options']] == [('d0', 1), ('d2', 2)]
         assert json.loads(json.dumps(page)) == page
 
@@ -642,8 +731,8 @@ class TestDedupe:
         for row_id, decision, text in (
                 ('near-0', {'action': 'merge', 'keep': 'zz'}, 'not in this group'),
                 ('near-0', {'action': 'renumber', 'renumber': {'d2': '12'}}, 'already in use'),
-                ('near-0', {'action': 'renumber', 'renumber': {'d2': '0'}}, 'positive'),
-                ('near-0', {'action': 'renumber', 'renumber': {'d2': '1.5'}}, 'positive'),
+                ('near-0', {'action': 'renumber', 'renumber': {'d2': '0'}}, 'greater than 0'),
+                ('near-0', {'action': 'renumber', 'renumber': {'d2': '1.5'}}, 'greater than 0'),
                 ('near-0', {'action': 'renumber', 'renumber': {}}, 'Enter the new tool number'),
                 ('near-0', {'action': 'renumber', 'renumber': {'d0': '50', 'd2': '51'}},
                  'one tool at a time'),
@@ -688,7 +777,8 @@ class TestDedupe:
         out = app_data.dedupe_results({'merges': [], 'renumbers': []}, state, ['dup-0-0'])
         assert [(r['row'], r['status']) for r in out] == [('dup-0-0', 'failed')]
         out = app_data.dedupe_results('garbage', state, ['near-0'])
-        assert out[0]['status'] == 'failed' and 'Unreadable' in out[0]['message']
+        assert out[0]['status'] == 'failed' and 'cannot read' in out[0]['message']
+        assert 'garbage' not in out[0]['message']
 
 
 # ---------------------------------------------------------------------------------------------
@@ -752,7 +842,7 @@ class TestPreset:
             app_data.preset_check({'action': 'update'}, {'mode': 'preset', 'plan': result,
                                                          'action': 'update'})
         _result, view = self._view('new', preset='Ghost', new_name='Mine')
-        assert view['can_save'] and view['note'] == "The operation's preset 'Ghost' is not on its tool."
+        assert view['can_save'] and view['note'] == "The operation's preset Ghost is not on its tool."
 
     def test_nothing_to_save_when_unchanged_or_unnamed(self):
         result, view = self._view('update', values={'tool_spindleSpeed': 9167.32},

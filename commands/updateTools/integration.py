@@ -14,8 +14,8 @@ WHAT THE API IS
 WHAT WE CLAIM
     Only for an Operation dialog, two slots. Fusion draws them as "Select Assembly..." and "Get
     Cutting Data", each under "Powered by CoroPlus" - its fixed text, which an add-in cannot change.
-    Select Assembly... opens Update tool from library (Pull) for that operation; Get Cutting Data
-    opens Save preset (the operation's cutting values into its tool's preset). We only ever SET our
+    Select Assembly... opens Update Tool from Library (mode pull) for that operation; Get Cutting
+    Data opens Save Preset (the operation's cutting values into its tool's preset). We only ever SET our
     two flags to True and never write False, so another add-in on this API keeps the flags it set.
     The palette is modeless and nothing is written until the user selects Apply on the page.
 
@@ -28,7 +28,7 @@ import adsk.cam
 SLOT_FLAGS = ('showSetMaterial', 'showSelectToolAssembly', 'showEditToolAssembly',
               'showGetToolRecommendation', 'showGetCuttingData')
 #: The slots Tool Sync uses, and the Tool Sync mode each click opens (Select Assembly... ->
-#: Update tool from library, Get Cutting Data -> Save preset).
+#: Update Tool from Library, Get Cutting Data -> Save Preset).
 CLAIMED_FLAGS = ('showSelectToolAssembly', 'showGetCuttingData')
 ACTION_MODES = {'selectAssembly': 'pull', 'getCuttingData': 'preset'}
 OPERATION_TYPE = 'adsk::cam::Operation'

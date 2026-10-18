@@ -98,6 +98,15 @@ class TestMatching:
         assert matching.find(document_copy, [(0, library_original)], 'product_id') == [0]
         assert matching.DEFAULT_METHOD == 'product_id'
 
+    def test_a_settings_value_with_an_earlier_label_still_names_its_method(self):
+        stored = ['Product ID', 'Description (name)', 'Geometry', 'Tool number',
+                  'Same library copy (guid)']
+        assert matching.method_from_label('Description', stored) == 'description'
+        assert matching.method_from_label('Description (name)', stored) == 'description'
+        assert matching.method_from_label('Same library copy (guid)', stored) == 'guid'
+        assert matching.method_from_label('Description (name)', stored[:4]) == 'product_id'
+        assert matching.method_from_label('nonsense', stored) == 'product_id'
+
     def test_unknown_method_is_refused(self):
         with pytest.raises(ValueError):
             matching.key(tool(), 'colour')
@@ -182,7 +191,7 @@ class TestSync:
 
     def test_preview_reports_a_refused_group_and_keeps_the_others(self):
         by_group, refused = sync.preview(tool(unit='millimeters', geometry={'LB': 10.0}), tool())
-        assert set(refused) == {'presets'} and 'untick Presets' in refused['presets']
+        assert set(refused) == {'presets'} and 'Clear Presets.' in refused['presets']
         assert [c['field'] for c in by_group['lbh']] == ['geometry.LB']
 
     def test_inputs_are_not_mutated(self):
@@ -253,17 +262,31 @@ class TestMachines:
         assert machines.rpm_cap({}, 'hub://H/Kern') is None
 
     def test_settings_rows_are_labelled_by_folder_name_alone(self):
-        # The section heading says "max RPM"; the stored label keeps it, as the tooltip.
+        # The section heading names the setting; the stored label is the tooltip.
         stored = {machines.rpm_key('hub://H/Kern'): machines.rpm_row('Kern'),
                   machines.rpm_key('hub://H/KIA%20Lathe'): machines.rpm_row('KIA%20Lathe'),
                   machines.rpm_key('hub://H/datron'): {'label': 'datron max RPM', 'default': 0},
                   machines.match_key('hub://H/Kern'): machines.match_row('Kern'),
                   'match_method': {'default': 'x'}}
-        assert machines.rpm_row('Kern')['label'] == 'Kern max RPM'
+        assert machines.rpm_row('Kern')['label'] == \
+            'Maximum spindle speed for the Kern folder, in rpm. 0 = no limit.'
         assert [label for _k, label in machines.section_items(stored, machines.RPM_KEY_PREFIX)] == \
             ['datron', 'Kern', 'KIA Lathe']
         assert machines.section_items(stored, machines.MATCH_KEY_PREFIX) == \
             [(machines.match_key('hub://H/Kern'), 'Kern')]
+
+    def test_relabel_gives_stored_rows_the_current_tooltip_and_leaves_values(self):
+        stored = {machines.rpm_key('hub://H/KIA%20Lathe'): {'label': 'KIA Lathe max RPM',
+                                                           'default': 24000},
+                  machines.match_key('hub://H/Kern'): {'label': 'old', 'default': 'kmc'},
+                  'match_method': {'label': 'Match tools by', 'default': 'x'}}
+        assert machines.relabel(stored) is True
+        assert stored[machines.rpm_key('hub://H/KIA%20Lathe')] == {
+            'label': machines.rpm_label('KIA Lathe'), 'default': 24000}
+        assert stored[machines.match_key('hub://H/Kern')] == {
+            'label': machines.match_label('Kern'), 'default': 'kmc'}
+        assert stored['match_method']['label'] == 'Match tools by'
+        assert machines.relabel(stored) is False
 
     def test_match_rows_are_blank_text_and_only_non_blank_ones_override(self):
         row = machines.match_row('Kern')
@@ -334,7 +357,8 @@ class TestSuggestMachines:
         machine = {'vendor': 'Datron', 'model': 'M8Cube', 'description': ''}
         overrides = {'hub://P/zDev': 'm8 cube, neo'}
         ranked = machines.suggest_machines(machine, SHOP, overrides)
-        assert ranked[0] == ('hub://P/zDev', machines.OVERRIDE_SCORE, 'your match term "m8 cube"')
+        assert ranked[0] == ('hub://P/zDev', machines.OVERRIDE_SCORE,
+                             'the machine contains the match term "m8 cube"')
         assert _best(machine, overrides=overrides) == ['hub://P/zDev']
         # A term that does not match silences a false automatic match.
         assert _best(machine, overrides={'hub://P/Datron': 'Neo'}) == []
@@ -383,14 +407,14 @@ class TestPlanPull:
         rows = plan.plan_pull([{'ref': 'o', 'name': 'x', 'tool': tool(), 'preset': ''}],
                               [(0, _lib_tool())], 'product_id')
         after, why = plan.resolve_pull(rows[0], 5, ['lbh'])
-        assert after is None and '5' in why
+        assert after is None and why.endswith('Select Preview again.')
 
     def test_resolving_with_a_refused_group_ticked_is_refused(self):
         metric = _lib_tool(unit='millimeters')
         rows = plan.plan_pull([{'ref': 'o', 'name': 'x', 'tool': tool(), 'preset': ''}],
                               [(0, metric)], 'product_id')
         after, why = plan.resolve_pull(rows[0], 0, ['lbh', 'presets'])
-        assert after is None and 'untick Presets' in why
+        assert after is None and 'Clear Presets.' in why
         assert plan.resolve_pull(rows[0], 0, ['lbh'])[0] is not None
 
     def test_a_toolless_operation_is_reported_and_the_rest_still_planned(self):
@@ -444,7 +468,7 @@ class TestPlanPush:
         metric = _lib_tool(unit='millimeters')
         row = plan.plan_push(tool(), [{'url': 'hub://H/K/L.hub', 'tools': [(0, metric)]}],
                              'description', {})[0]
-        assert 'untick Presets' in row['refused']['presets']
+        assert 'Clear Presets.' in row['refused']['presets']
         assert plan.resolve_push(row, tool(), ['presets'])[0] is None
         assert plan.resolve_push(row, tool(), ['lbh'])[0] is not None
 
