@@ -33,10 +33,12 @@ library of ~80 real tools, see tests/unit/test_setup_sheet_tool_renderer.py):
   axis).  The cone runs until it reaches ``shoulder_diameter``.
 - dovetail: ``diameter`` is the widest (bottom) diameter; the cutter narrows
   upward at ``taper_angle``.
-- chamfer mill: a cone from ``tip_diameter`` at ``taper_angle`` (half angle
-  from the axis) up to ``diameter``.
+- chamfer mill: a cone from ``tip_diameter`` at ``taper_angle`` up to
+  ``diameter``.
 - center drill: a ``tip_angle`` point on a ``tip_diameter`` pilot of
-  ``tip_length``, then a ``taper_angle`` (INCLUDED angle) countersink cone.
+  ``tip_length``, then a ``taper_angle`` countersink cone.
+- angles: ``tip_angle`` is the full point angle and ``taper_angle`` the half
+  angle from the axis for every type (``tool_json.taper_half_angle``).
 - radius (corner-rounding) mill: ``diameter`` is the pilot at the tip; a
   concave ``corner_radius`` arc flares out to ``diameter + 2 * radius``.
 - probe: a ruby ball of ``diameter`` on a stem of ``shaft_diameter``.
@@ -69,6 +71,7 @@ from typing import TYPE_CHECKING
 from xml.sax.saxutils import escape as _xml_escape
 
 from .formatters import cm_to_mm, format_dim
+from .sheet_data import drawing_key
 from .tool_json import INSERT_ANGLES
 
 if TYPE_CHECKING:
@@ -420,7 +423,7 @@ def _head(g: _Geo) -> tuple[list, float | None]:
         pts = _cone(0.0, rp, (g.SIG or 118) / 2)
         z = max(pts[-1][0], lp)
         pts.append((z, rp))
-        pts += _cone(rp, R, (g.TA or 60) / 2, z)[1:]
+        pts += _cone(rp, R, g.TA or 30, z)[1:]
         return pts + [(LCF, R)], None
     if k in ("chamfer", "engrave"):
         r_tip = g.tipD / 2 if 0 < g.tipD < g.D else 0.0
@@ -740,8 +743,8 @@ def _render_holder_only_svg(tool: "ToolInfo", height_px: int = 200,
         dia = max(_mm(tool.diameter), 10.0)
         segs = [(dia * 2, dia, dia)]
     half = _holder_outline(segs, 0.0)
-    z_vis = half[-1][0]
-    r_max = max(r for _, r in half)
+    z_vis = max(half[-1][0], 1e-6)
+    r_max = max([r for _, r in half] + [0.5])
     pad = 6.0
     scale = min((height_px - 2 * pad) / z_vis, (max_w - 2 * pad) / (2 * r_max))
     width, height = max(2 * r_max * scale + 2 * pad, 40.0), z_vis * scale + 2 * pad
@@ -1314,12 +1317,12 @@ def save_tool_svg(tool: "ToolInfo", output_dir: str, doc_name: str,
                   height_px: int = 200, units: str = "mm") -> str:
     svg = tool_svg_markup(tool, height_px, units)
     os.makedirs(output_dir, exist_ok=True)
-    uid = tool.uid or f"T{tool.tool_number}"
+    key = drawing_key(tool)
     desc_slug = _safe(tool.description)[:30] if tool.description else ""
     if desc_slug:
-        safe = _safe(f"{doc_name}_{uid}_{desc_slug}")
+        safe = _safe(f"{doc_name}_{key}_{desc_slug}")
     else:
-        safe = _safe(f"{doc_name}_{uid}")
+        safe = _safe(f"{doc_name}_{key}")
     path = os.path.join(output_dir, f"{safe}.svg")
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(svg)
@@ -1328,12 +1331,21 @@ def save_tool_svg(tool: "ToolInfo", output_dir: str, doc_name: str,
 
 def save_all_tool_svgs(tools: list["ToolInfo"], output_dir: str,
                        doc_name: str, height_px: int = 200,
-                       units: str = "mm") -> dict[str, str]:
+                       units: str = "mm") -> tuple[dict[str, str], list[str]]:
+    """Save each tool's drawing on its own.  Returns ``({drawing_key: path}, failures)``,
+    one failure line per tool whose drawing could not be made."""
     paths: dict[str, str] = {}
+    failures: list[str] = []
     for t in tools:
-        uid = t.uid or f"T{t.tool_number}"
-        paths[uid] = save_tool_svg(t, output_dir, doc_name, height_px, units)
-    return paths
+        key = drawing_key(t)
+        if key in paths:
+            continue
+        try:
+            paths[key] = save_tool_svg(t, output_dir, doc_name, height_px, units)
+        except Exception as exc:
+            label = f"T{t.tool_number} {t.description}".strip()
+            failures.append(f"{label}: {type(exc).__name__}: {exc}")
+    return paths, failures
 
 
 def _safe(name: str) -> str:

@@ -15,11 +15,10 @@ from typing import TYPE_CHECKING
 
 from . import formatters as _fmt
 from . import tool_renderer as _tool_renderer
+from .sheet_data import drawing_key
 detect_units = _fmt.detect_units
 resolve_units = _fmt.resolve_units
 format_dim = _fmt.format_dim
-format_feedrate = _fmt.format_feedrate
-format_rpm = _fmt.format_rpm
 seconds_to_hms = _fmt.seconds_to_hms
 
 if TYPE_CHECKING:
@@ -131,11 +130,11 @@ def write_pdf(
 
     # --- Per-setup sections -------------------------------------------------
     for si in sheet.setups:
-        _pdf_setup_section(pdf, si, image_paths, tool_units, combine, svg_map)
+        _pdf_setup_section(pdf, si, image_paths, tool_units, combine, svg_map, doc_units)
 
     # --- Combined tool lists ------------------------------------------------
     if combine:
-        _pdf_combined_tools(pdf, sheet, tool_units, svg_map)
+        _pdf_combined_tools(pdf, sheet, tool_units, svg_map, doc_units)
 
     pdf.output(pdf_path)
     return pdf_path
@@ -164,7 +163,8 @@ def _pdf_header_table(pdf, sheet: "SheetData") -> None:
         pdf.cell(col_w[1], 6, val, border=1, ln=True)
 
 
-def _pdf_setup_section(pdf, si: "SetupInfo", image_paths, units, combine, svg_map) -> None:
+def _pdf_setup_section(pdf, si: "SetupInfo", image_paths, units, combine, svg_map,
+                       doc_units: str = "mm") -> None:
     pdf.ln(4)
     pdf.set_font("Helvetica", "B", 13)
     pdf.cell(0, 8, si.name, ln=True)
@@ -203,10 +203,11 @@ def _pdf_setup_section(pdf, si: "SetupInfo", image_paths, units, combine, svg_ma
     pdf.ln(3)
 
     if not combine and si.tools:
-        _pdf_tool_cards(pdf, si.tools, si.machine_name, units, svg_map)
+        _pdf_tool_cards(pdf, si.tools, si.machine_name, units, svg_map, doc_units)
 
 
-def _pdf_tool_cards(pdf, tools: list, machine: str, units: str, svg_map: dict) -> None:
+def _pdf_tool_cards(pdf, tools: list, machine: str, units: str, svg_map: dict,
+                    doc_units: str = "mm") -> None:
     """Draw tool cards in a 2-column grid layout.
 
     A milling tool's side profile sits at the right edge of its card; a
@@ -227,9 +228,8 @@ def _pdf_tool_cards(pdf, tools: list, machine: str, units: str, svg_map: dict) -
     start_y = pdf.get_y()
 
     for idx, t in enumerate(tools):
-        rows = _card_rows(t, units)
-        uid = t.uid or f"T{t.tool_number}"
-        svg_path = svg_map.get(uid)
+        rows = _card_rows(t, units, doc_units)
+        svg_path = svg_map.get(drawing_key(t))
         if svg_path and not os.path.isfile(svg_path):
             svg_path = None
         turning = getattr(t, "is_turning_tool", False)
@@ -287,7 +287,7 @@ def _pdf_tool_cards(pdf, tools: list, machine: str, units: str, svg_map: dict) -
     pdf.ln(3)
 
 
-def _card_rows(t, units: str) -> list:
+def _card_rows(t, units: str, doc_units: str = "mm") -> list:
     """Label / value rows for one PDF tool card."""
     offsets = _offsets_str(t)
     if getattr(t, "is_turning_tool", False):
@@ -324,32 +324,8 @@ def _card_rows(t, units: str) -> list:
         ("Part #", (t.part_number or "—")[:18]),
     ])
 
-    # Speed/feed — CSS-aware for turning tools.
-    if getattr(t, "is_css", False) and getattr(t, "surface_speed", 0) > 0:
-        ss = t.surface_speed
-        if units == "mm":
-            ss_display = f"{ss / 1000:.0f} m/min"
-        else:
-            ss_display = f"{ss / 12:.1f} ft/min"
-        rows.append(("Sfc Spd", ss_display))
-        fpr = getattr(t, "feed_per_rev", 0)
-        if fpr > 0:
-            fpr_unit = "mm/rev" if units == "mm" else "in/rev"
-            rows.append(("Feed/Rev", f"{fpr:.3f} {fpr_unit}"))
-        mss = getattr(t, "max_spindle_speed", 0)
-        if mss > 0:
-            rows.append(("Max RPM", format_rpm(mss)))
-    elif getattr(t, "is_turning_tool", False):
-        rows.append(("Max RPM", format_rpm(t.max_rpm)))
-        fpr = getattr(t, "feed_per_rev", 0)
-        if fpr > 0:
-            fpr_unit = "mm/rev" if units == "mm" else "in/rev"
-            rows.append(("Feed/Rev", f"{fpr:.3f} {fpr_unit}"))
-        else:
-            rows.append(("Max Feed", format_feedrate(t.max_feedrate, units)))
-    else:
-        rows.append(("Max RPM", format_rpm(t.max_rpm)))
-        rows.append(("Max Feed", format_feedrate(t.max_feedrate, units)))
+    # Speed/feed - CSS-aware for turning tools, shared with the markdown writer.
+    rows.extend(_fmt.speed_feed_rows(t, units, doc_units))
 
     rows.append(("Time", seconds_to_hms(t.cycle_time_seconds)))
     return rows
@@ -407,7 +383,8 @@ def _centred(pdf, cx: float, baseline_y: float, text: str) -> None:
     pdf.text(cx - pdf.get_string_width(text) / 2, baseline_y, text)
 
 
-def _pdf_combined_tools(pdf, sheet: "SheetData", units: str, svg_map: dict) -> None:
+def _pdf_combined_tools(pdf, sheet: "SheetData", units: str, svg_map: dict,
+                        doc_units: str = "mm") -> None:
     """Merged tool card grids per machine."""
     from copy import deepcopy
 
@@ -432,7 +409,7 @@ def _pdf_combined_tools(pdf, sheet: "SheetData", units: str, svg_map: dict) -> N
         pdf.add_page()
         sorted_tools = sorted(tmap.values(),
                               key=lambda t: (t.tool_number, t.uid))
-        _pdf_tool_cards(pdf, sorted_tools, machine, units, svg_map)
+        _pdf_tool_cards(pdf, sorted_tools, machine, units, svg_map, doc_units)
 
 
 # ---------------------------------------------------------------------------

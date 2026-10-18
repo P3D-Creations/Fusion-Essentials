@@ -5,6 +5,7 @@ read and maintain without adding any external dependency.
 """
 
 from __future__ import annotations
+import hashlib
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -18,8 +19,9 @@ class ToolInfo:
     description: str = ""
     vendor: str = ""
     part_number: str = ""
-    # Unique identifier for dedup & SVG keying.  Assigned by
-    # ``_assign_uids_and_detect_conflicts`` after extraction.
+    guid: str = ""  # toolJson "guid": the tool's library identity
+    # Per-machine label ("T5", "T5_v2") for conflicts and the combined lists, assigned by
+    # cam_data._assign_uids_and_detect_conflicts.  Drawings are filed by drawing_key().
     uid: str = ""
     is_conflict: bool = False       # True when tool_number is reused with different geometry
     conflict_reason: str = ""       # human-readable description of what differs
@@ -88,10 +90,38 @@ class ToolInfo:
     # the 3-D block only as opaque geometry, so this is captured Fusion-side.
     block_image: str = ""
     # --- Turning feed/speed properties ---
-    surface_speed: float = 0.0    # mm/min (or in/min) — CSS surface speed
-    feed_per_rev: float = 0.0     # mm/rev (or in/rev) — feed per revolution
+    surface_speed: float = 0.0    # mm/min - CSS surface speed (formatters.surface_speed_mm_per_min)
+    feed_per_rev: float = 0.0     # mm/rev - feed per revolution (formatters.feed_per_rev_mm)
     max_spindle_speed: float = 0.0  # RPM — CSS max spindle speed limit
     is_css: bool = False          # True when constant surface speed mode is active
+
+
+def geometry_fingerprint(t: ToolInfo) -> tuple:
+    """Key geometry of *t*, rounded so float noise does not split one tool in two."""
+    return (
+        round(t.diameter, 5),
+        round(t.corner_radius, 5),
+        round(t.flute_length, 4),
+        round(t.overall_length, 4),
+        round(t.length_below_holder, 4),
+        round(t.tip_angle, 1),
+        round(t.taper_angle, 1),
+        t.holder_description,
+        t.description,
+    )
+
+
+def drawing_key(t: ToolInfo) -> str:
+    """The key a tool's drawing is filed under: tool number, identity and drawn geometry.
+
+    Identity is the toolJson guid, else product id + vendor + number + description, so the
+    same T-number holding different tools (two machines) never shares a drawing.
+    """
+    ident = (t.guid,) if t.guid else (t.part_number, t.vendor, t.tool_number, t.description)
+    drawn = (t.tool_type, t.is_turning_tool, t.is_solid_tool, t.insert_shape,
+             tuple(map(tuple, t.holder_segments)), tuple(map(tuple, t.shaft_sections)))
+    digest = hashlib.sha1(repr((ident, geometry_fingerprint(t), drawn)).encode("utf-8"))
+    return f"T{t.tool_number}_{digest.hexdigest()[:10]}"
 
 
 @dataclass

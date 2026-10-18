@@ -117,22 +117,7 @@ def _rename_default_setups(sheet: SheetData) -> None:
 # Tool-number conflict detection
 # ---------------------------------------------------------------------------
 
-def _geometry_fingerprint(t: ToolInfo) -> tuple:
-    """Return a tuple of key geometry values for dedup / conflict detection.
-
-    Rounds aggressively to avoid false positives from float noise.
-    """
-    return (
-        round(t.diameter, 5),
-        round(t.corner_radius, 5),
-        round(t.flute_length, 4),
-        round(t.overall_length, 4),
-        round(t.length_below_holder, 4),
-        round(t.tip_angle, 1),
-        round(t.taper_angle, 1),
-        t.holder_description,
-        t.description,
-    )
+_geometry_fingerprint = _sheet_data_mod.geometry_fingerprint
 
 
 def _assign_uids_and_detect_conflicts(sheet: SheetData) -> None:
@@ -578,17 +563,10 @@ def _read_tool(op, units: str) -> ToolInfo:
             or _kw_float(tool_p, "overalllength")
             or _safe_float_attr(tool, "overallLength")
         )
-        shaft_length = (
-            _get_float(op_p, "tool_shaftLength")
-            or _get_float(tool_p, "tool_shaftLength", "shaftLength")
-            or _safe_float_attr(tool, "shaftLength")
-        )
-        t.length_below_holder = (
-            (t.body_length + shaft_length) if shaft_length else t.body_length
-        )
-        # Sanity: stickout can never exceed overall tool length.
-        if t.overall_length > 0 and t.length_below_holder > t.overall_length:
-            t.length_below_holder = t.overall_length
+        # Stickout is the body length (LB), shaft included, as from_tool_json reads it.
+        # LIVE CHECK: on a tool with shaft segments, tool_bodyLength should equal toolJson
+        # geometry.LB and assemblyGaugeLength - holder.gaugeLength (shaft inside LB).
+        t.length_below_holder = t.body_length
 
         # --- Holder --------------------------------------------------------
         # tool.holder does NOT exist as an attribute — read from parameters.
@@ -623,13 +601,15 @@ def _read_tool(op, units: str) -> ToolInfo:
         # segment profiles, tip / taper / shoulder geometry and, for a lathe
         # tool, the insert and holder.  tool_json.apply_tool_json is the one
         # decoder shared with the tool-library sync UI, so a sheet and a
-        # library preview draw the same tool the same way.
+        # library preview draw the same tool the same way.  The overlay is all or
+        # nothing: a JSON that fails to decode leaves the parameter reads intact.
         try:
             json_str = getattr(op, "toolJson", None)
             if json_str:
                 _tool_json.apply_tool_json(t, _tool_json.load(json_str))
         except Exception:
             pass
+        _tool_json.clamp_length_below_holder(t)
 
         # Shaft sections from operation parameters (only if toolJson didn't
         # provide segments).  Parameter values are cm; sections are mm.
@@ -658,7 +638,7 @@ def _read_tool(op, units: str) -> ToolInfo:
             # Fusion may store this in radians — convert if small.
             if param_tip < math.pi * 1.1:
                 param_tip = math.degrees(param_tip)
-            t.tip_angle = param_tip
+            t.tip_angle = _tool_json.tip_full_angle(param_tip)
 
         # If parameter didn't provide tip_angle, toolJson geometry values
         # (SIG, tip-angle, CSA) were already extracted above.
@@ -672,6 +652,7 @@ def _read_tool(op, units: str) -> ToolInfo:
             )
             if 0 < t.taper_angle < math.pi * 1.1:
                 t.taper_angle = math.degrees(t.taper_angle)
+            t.taper_angle = _tool_json.taper_half_angle(t.taper_angle, t.tool_type)
 
         # --- Turning / lathe tool properties ---
         # Detect turning tool from type string or API method or attribute.
@@ -862,8 +843,9 @@ def _extract_turning_data(t: ToolInfo, tool, op_p: dict, tool_p: dict) -> None:
     )
 
     # --- Constant Surface Speed (CSS) detection ---
-    # tool.surfaceSpeed is in mm/min or in/min depending on document units.
-    # tool.getSpindleMode() returns 0 for RPM, 1 for CSS.
+    # tool.getSpindleMode() returns 0 for RPM, 1 for CSS.  The operation's
+    # tool_useConstantSurfaceSpeed parameter (the CSS switch the live preset sweep
+    # writes) is read too.
     try:
         spindle_mode = None
         if hasattr(tool, "getSpindleMode") and callable(tool.getSpindleMode):
@@ -874,18 +856,19 @@ def _extract_turning_data(t: ToolInfo, tool, op_p: dict, tool_p: dict) -> None:
             t.is_css = True
     except Exception:
         pass
+    if _get_bool(op_p, "tool_useConstantSurfaceSpeed") or \
+            _get_bool(tool_p, "tool_useConstantSurfaceSpeed"):
+        t.is_css = True
 
-    # Surface speed (mm/min or in/min).
-    t.surface_speed = (
+    # Surface speed and feed per revolution, each through its one unit helper.
+    t.surface_speed = _fmt.surface_speed_mm_per_min(
         _safe_float_attr(tool, "surfaceSpeed")
         or _get_float(op_p, "tool_surfaceSpeed")
         or _get_float(tool_p, "tool_surfaceSpeed", "surfaceSpeed")
-        or _kw_float(op_p, "surfacespeed")
-        or _kw_float(tool_p, "surfacespeed")
+        or _kw_float(op_p, "surfacespeed", exclude="use")
+        or _kw_float(tool_p, "surfacespeed", exclude="use")
     )
-
-    # Feed per revolution (mm/rev or in/rev).
-    t.feed_per_rev = (
+    t.feed_per_rev = _fmt.feed_per_rev_mm(
         _get_float(op_p, "tool_feedCuttingRel")
         or _get_float(tool_p, "tool_feedCuttingRel", "feedCuttingRel")
         or _kw_float(op_p, "feedcuttingrel")
@@ -1240,6 +1223,14 @@ def _get_int(params: dict, *names) -> int:
                 except (ValueError, TypeError):
                     pass
     return 0
+
+
+def _get_bool(params: dict, name: str) -> bool:
+    """True when the boolean parameter *name* reads true."""
+    val = params.get(name, params.get(name.lower()))
+    if isinstance(val, str):
+        return val.strip().strip("'\"").lower() == "true"
+    return val is True
 
 
 def _get_str(params: dict, *names) -> str:
