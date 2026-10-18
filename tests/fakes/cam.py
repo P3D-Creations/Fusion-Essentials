@@ -29,6 +29,8 @@ class FakeOperation:
     than a measured live shape. Callers read the member through safe() with no default, so the facts
     carry operation_state None - every value operationState CAN answer is itself a state, so a
     coerced default would publish one of them off a read that never happened."""
+    toolJson = None
+
     def __init__(self, name, has_toolpath=True, valid=True, suppressed=False, shown=False,
                  operation_state=0, has_error=False, error="", has_warning=False, warning="",
                  state_readable=True, strategy="contour2d", parameters=None, tool=None,
@@ -38,8 +40,10 @@ class FakeOperation:
         # tool makes; `tool` unset answers None, the empty read a tool row has to survive.
         self.parameters = FakeCAMParameters() if parameters is None else parameters
         self.tool = tool
-        # Operation.toolJson - the operation's tool as JSON text; None when a test gives none.
-        self.toolJson = tool_json
+        # Operation.toolJson - the operation's tool as JSON text; the class default None stands
+        # when a test gives none, so a subclass may define toolJson as a property of its own.
+        if tool_json is not None:
+            self.toolJson = tool_json
         # Operation.strategy - 'manual' is the Manual NC pass-through, which carries no toolpath by
         # construction and is excluded from the empty-toolpath class.
         self.strategy = strategy
