@@ -18,11 +18,12 @@
     adsk.fusionSendData('apply',     {rid, plan_id, ...})
         pull: {replace_in, rows: [{id, chosen, groups}]}   push: {rows: [{id, update_document, candidates}]}
         audit / clean: {rows: [{id, enabled}]}
-        dedupe: {rows: [{id, action: 'merge'|'renumber'|'skip', keep, renumber: {index: number}}]}
+        dedupe: {rows: [{id, action: 'merge'|'renumber'|'skip', keep: guid, renumber: {guid: number}}]}
         preset: {action: 'update'|'new', name}
     adsk.fusionSendData('cancel',    {rid})
-  Python answers through returnData (the promise fusionSendData returns) AND
-  sendInfoToHTML('reply', json); whichever arrives first wins, the other is ignored by rid.
+  Python answers once, through returnData (the promise fusionSendData returns). A reply that
+  arrives after the wait has run out is still read: a late Apply reply shows its results.
+  A plan reply carries 'svgs' {key: svg}; a card's 'svg' is a key into it.
   Python may also push sendInfoToHTML('preselect', json) - the page then re-reads 'init'.
   'init' carries 'route' (app_data.dialog_route): an operation-dialog button or right-click entry
   that opens straight into Update tool from library (Pull review) or Save preset.
@@ -263,7 +264,7 @@ const MODE_INFO = {
   dedupe: {ops: false, libs: false, match: false, doc: true, title: 'Deduplicate Tools',
     desc: 'Lists identical and similar document tools. Changes are applied when you select Apply.',
     needs: ['library.document_tool_usage', 'document_tools.find_duplicates', 'document_tools.plan_dedupe',
-      'document_tools.apply_dedupe']},
+      'library.apply_dedupe']},
 };
 // The engine names this view needs that this build lacks (init.engine lists the missing ones).
 function missingEngine(mode) {
@@ -280,6 +281,7 @@ const S = {
   pullLibrary: null, pushLibraries: new Set(), auditLibraries: new Set(),
   open: new Set(), libFilter: '', opFilter: '',
   plan: null, lastRequest: null, dec: {}, results: null, replaceIn: 'selected',
+  svgs: {},                     // {key: svg} of the last plan reply; a card's svg is a key
   busy: false, chooseCollapsed: false,
   libsTouched: {pull: false, push: false}, // the user changed the selection: stop following suggestions
   suggestSig: null,
@@ -292,6 +294,7 @@ const S = {
 // ------------------------------------------------------------------------------------------------
 let nextRid = 0;
 const pending = {};
+const late = {};                // rid -> {action, planId}: requests whose wait ran out
 const TIMEOUT_MS = 300000;
 
 function deliver(text) {
@@ -300,7 +303,24 @@ function deliver(text) {
   try { m = JSON.parse(text); } catch (e) { return; }
   if (!m || m.rid == null) return;
   const done = pending[m.rid];
-  if (done) { delete pending[m.rid]; done(m); }
+  if (done) { delete pending[m.rid]; done(m); return; }
+  const was = late[m.rid];
+  if (was) { delete late[m.rid]; lateReply(was, m); }
+}
+
+// A reply after the wait ran out (a long hub replace): an Apply's results are still shown.
+function lateReply(was, m) {
+  if (was.action !== 'apply') return;
+  if (!m.ok) { setMsg(m.error || 'Apply failed.', 'bad'); return; }
+  const failed = (m.results || []).some(x => x.status === 'failed');
+  if (S.plan && S.plan.plan_id === was.planId && !S.results) {
+    S.results = m;
+    if (S.view === 'preset') { S.preset.next = m.next || null; renderPreset(); renderBar(); }
+    else renderReview();
+    setMsg('Applied: ' + m.summary + '.', failed ? 'bad' : 'ok');
+  } else {
+    setMsg('An earlier Apply finished: ' + m.summary + '. Its results are in the Text Commands log.', failed ? 'bad' : 'ok');
+  }
 }
 
 function call(action, payload) {
@@ -310,7 +330,12 @@ function call(action, payload) {
   return new Promise(resolve => {
     pending[id] = resolve;
     setTimeout(() => {
-      if (pending[id]) { delete pending[id]; resolve({ok: false, error: 'No reply from Fusion for ' + action + '. See the Text Commands log.'}); }
+      if (pending[id]) {
+        delete pending[id];
+        late[id] = {action: action, planId: payload.plan_id};
+        resolve({ok: false, error: 'No reply from Fusion for ' + action + ' yet.' +
+          (action === 'apply' ? ' The results are shown here when they arrive.' : '') + ' See the Text Commands log.'});
+      }
     }, TIMEOUT_MS);
     let r;
     try {
@@ -327,8 +352,7 @@ function call(action, payload) {
 window.fusionJavaScriptHandler = {
   handle: function (action, data) {
     try {
-      if (action === 'reply') deliver(data);
-      else if (action === 'preselect') loadInit(false);
+      if (action === 'preselect') loadInit(false);
     } catch (e) { setMsg('Page error: ' + e, 'bad'); }
     return 'OK';
   }
@@ -367,8 +391,9 @@ function groupLabel(key) {
 }
 function allGroups() { return ((S.init && S.init.settings.groups) || []).map(g => g.key); }
 
-function thumb(svg, small) {
+function thumb(key, small) {
   const box = h('div', {class: 'thumb' + (small ? ' small' : '')});
+  const svg = key ? S.svgs[key] : '';
   if (svg && svg.indexOf('<svg') !== -1) { box.innerHTML = svg; }
   else { box.appendChild(h('span', {class: 'none', text: 'No preview'})); }
   return box;
@@ -879,7 +904,7 @@ async function runPlan(req) {
   if (!r.ok) { setMsg(r.error, 'bad'); return; }
   if (req.mode === 'pull' && req.scope !== 'active') remember(scopeMachineKey(req), req.library);
   S.lastRequest = req;
-  S.plan = r; S.results = null; S.dec = {};
+  S.plan = r; S.results = null; S.dec = {}; S.svgs = r.svgs || {};
   S.replaceIn = 'selected';
   initDecisions();
   S.chooseCollapsed = true;
@@ -903,8 +928,8 @@ function initDecisions() {
     } else if (p.mode === 'dedupe') {
       const opt = (row.renumber_options || [])[0];
       S.dec[row.id] = row.status === 'identical'
-        ? {action: 'merge', keep: row.keep, renumberIndex: null, number: ''}
-        : {action: null, keep: null, renumberIndex: opt ? opt.index : null, number: opt && opt.number != null ? String(opt.number) : ''};
+        ? {action: row.enabled ? 'merge' : null, keep: row.keep, renumberGuid: null, number: ''}
+        : {action: null, keep: null, renumberGuid: opt ? opt.guid : null, number: opt && opt.number != null ? String(opt.number) : ''};
     } else {
       S.dec[row.id] = {enabled: p.mode === 'clean' ? row.checked : row.enabled};
     }
@@ -940,8 +965,8 @@ function numberProblem(row, d) {
 
 function dedupeActive(row) {
   const d = S.dec[row.id];
-  if (d.action === 'merge') return d.keep != null;
-  if (d.action === 'renumber') return d.renumberIndex != null && !numberProblem(row, d);
+  if (d.action === 'merge') return d.keep != null && (row.status !== 'identical' || row.enabled);
+  if (d.action === 'renumber') return d.renumberGuid != null && !numberProblem(row, d);
   return false;
 }
 
@@ -1139,6 +1164,7 @@ function pushStrip(row) {
         onchange: e => { cd.enabled = e.target.checked; renderReview(); }}), h('span', {text: 'Update this library tool'})),
       h('div', {class: 'title', text: c.title}),
       h('div', {class: 'muted', text: c.library}), machineText(c.machine, c.cap),
+      (c.notes || []).map(n => h('div', {class: 'warn', text: n})),
       thumb(c.svg), factLine(c.facts),
       h('div', {class: 'line', style: 'font-weight:600', text: 'Sync'}),
       groupBoxes(cd.groups, c.refused, () => renderReview()),
@@ -1164,7 +1190,8 @@ function auditRow(row) {
         h('span', {text: row.title})),
       thumb(row.svg)),
     h('div', {class: 'cands', style: 'display:block'},
-      h('div', {class: 'muted', text: row.library}), machineText(row.machine, row.cap), factLine(row.facts),
+      h('div', {class: 'muted', text: row.library}), machineText(row.machine, row.cap),
+      (row.notes || []).map(n => h('div', {class: 'warn', text: n})), factLine(row.facts),
       clampList(row.clamps, row.cap), outcomeFor(row.id)));
 }
 
@@ -1172,15 +1199,16 @@ function auditRow(row) {
 // Clean Unused Tools and Deduplicate Tools
 // ------------------------------------------------------------------------------------------------
 function cleanTable(rows) {
-  const all = rows.every(r => S.dec[r.id].enabled);
-  const head = h('input', {type: 'checkbox', checked: all, disabled: !!S.results, title: 'Select all', onchange: e => {
-    rows.forEach(r => { S.dec[r.id].enabled = e.target.checked; }); renderReview(); }});
-  head.indeterminate = !all && rows.some(r => S.dec[r.id].enabled);
+  const open = rows.filter(r => !r.disabled);   // a tool whose usage could not be read stays cleared
+  const all = open.length > 0 && open.every(r => S.dec[r.id].enabled);
+  const head = h('input', {type: 'checkbox', checked: all, disabled: !!S.results || !open.length, title: 'Select all', onchange: e => {
+    open.forEach(r => { S.dec[r.id].enabled = e.target.checked; }); renderReview(); }});
+  head.indeterminate = !all && open.some(r => S.dec[r.id].enabled);
   return h('table', {class: 'group', style: 'background:var(--panel)'},
     h('tr', {}, h('th', {}, head), h('th', {}), h('th', {text: 'Tool'}), h('th', {text: 'Number'}), h('th', {text: 'Diameter'}),
       S.results ? h('th', {text: 'Result'}) : null),
     rows.map(r => h('tr', {},
-      h('td', {}, h('input', {type: 'checkbox', checked: S.dec[r.id].enabled, disabled: !!S.results, onchange: e => {
+      h('td', {}, h('input', {type: 'checkbox', checked: S.dec[r.id].enabled, disabled: !!S.results || !!r.disabled, onchange: e => {
         S.dec[r.id].enabled = e.target.checked; renderReview(); }})),
       h('td', {}, thumb(r.svg, true)),
       h('td', {}, h('div', {text: r.title}), r.type ? h('div', {class: 'muted small', text: r.type}) : null,
@@ -1194,9 +1222,10 @@ function toolTitle(t) { return (t.number ? t.number + ' ' : '') + t.title; }
 function dedupeGroup(row) {
   const d = S.dec[row.id];
   const identical = row.status === 'identical';
-  const byIndex = {};
-  row.tools.forEach(t => { byIndex[t.index] = t; });
+  const byGuid = {};
+  row.tools.forEach(t => { byGuid[t.guid] = t; });
   const body = h('div', {class: 'group-body'});
+  noteLines(body, row.notes, 'muted');
   body.appendChild(h('table', {},
     h('tr', {}, h('th', {}), h('th', {text: 'Tool'}), h('th', {text: 'Number'}), h('th', {text: 'Operations'}), h('th', {})),
     row.tools.map(t => h('tr', {},
@@ -1205,26 +1234,27 @@ function dedupeGroup(row) {
         (t.differences || []).map(x => h('div', {class: 'muted small', text: x}))),
       h('td', {text: t.number}),
       h('td', {}, h('div', {text: String(t.uses)}), t.operations.length ? h('div', {class: 'muted small', text: t.operations.join(', ')}) : null),
-      h('td', {class: 'muted', text: (identical && t.index === row.keep) ? 'Kept' : ''})))));
+      h('td', {class: 'muted', text: (identical && t.guid === row.keep) ? 'Kept' : ''})))));
   const choices = h('div', {class: 'choices line'});
   if (identical) {
-    const keep = byIndex[row.keep];
-    choices.appendChild(h('label', {class: 'opt'}, h('input', {type: 'checkbox', checked: d.action === 'merge', disabled: !!S.results || !keep,
+    const keep = byGuid[row.keep];
+    choices.appendChild(h('label', {class: 'opt' + (row.enabled ? '' : ' dis')}, h('input', {type: 'checkbox', checked: d.action === 'merge',
+      disabled: !!S.results || !keep || !row.enabled,
       onchange: e => { d.action = e.target.checked ? 'merge' : 'skip'; renderReview(); }}),
       h('span', {text: keep ? 'Merge into ' + toolTitle(keep) : 'No tool to keep was identified.'})));
   } else {
     row.tools.forEach(t => choices.appendChild(h('label', {class: 'opt'},
-      h('input', {type: 'radio', name: 'dd-' + row.id, checked: d.action === 'merge' && d.keep === t.index, disabled: !!S.results,
-        onchange: () => { d.action = 'merge'; d.keep = t.index; renderReview(); }}),
+      h('input', {type: 'radio', name: 'dd-' + row.id, checked: d.action === 'merge' && d.keep === t.guid, disabled: !!S.results,
+        onchange: () => { d.action = 'merge'; d.keep = t.guid; renderReview(); }}),
       h('span', {text: 'Merge into ' + toolTitle(t)}))));
     (row.renumber_options || []).forEach(o => {
-      const on = d.action === 'renumber' && d.renumberIndex === o.index;
+      const on = d.action === 'renumber' && d.renumberGuid === o.guid;
       const num = h('input', {type: 'number', min: '1', step: '1', value: on ? d.number : (o.number != null ? String(o.number) : ''),
         disabled: !!S.results, title: 'Next free tool number. You can change it.',
-        oninput: e => { d.action = 'renumber'; d.renumberIndex = o.index; d.number = e.target.value; updateApply(); renderDedupeHint(row, hint); }});
+        oninput: e => { d.action = 'renumber'; d.renumberGuid = o.guid; d.number = e.target.value; updateApply(); renderDedupeHint(row, hint); }});
       choices.appendChild(h('label', {class: 'opt'},
         h('input', {type: 'radio', name: 'dd-' + row.id, checked: on, disabled: !!S.results,
-          onchange: () => { d.action = 'renumber'; d.renumberIndex = o.index; d.number = num.value; renderReview(); }}),
+          onchange: () => { d.action = 'renumber'; d.renumberGuid = o.guid; d.number = num.value; renderReview(); }}),
         h('span', {text: 'Renumber ' + o.title + ' to '}), num));
     });
   }
@@ -1243,15 +1273,17 @@ function dedupeGroup(row) {
 function renderDedupeHint(row, box) {
   clear(box);
   const d = S.dec[row.id];
-  if (d.action === 'merge' && d.keep != null) {
-    const keep = row.tools.find(t => t.index === d.keep);
-    const others = row.tools.filter(t => t.index !== d.keep);
+  if (row.status === 'identical' && !row.enabled) {
+    box.appendChild(h('div', {class: 'muted', text: 'Not merged: which operations use a tool of this group could not be read.'}));
+  } else if (d.action === 'merge' && d.keep != null) {
+    const keep = row.tools.find(t => t.guid === d.keep);
+    const others = row.tools.filter(t => t.guid !== d.keep);
     const engineOps = row.status === 'identical' ? row.relink.map(r => r.op_name) : [];
     const ops = engineOps.length ? engineOps : others.flatMap(t => t.operations);
     box.appendChild(h('div', {text: ops.length ? ('Operations relinked to ' + toolTitle(keep) + ': ' + ops.join(', ') + '.') : 'No operations to relink.'}));
     box.appendChild(h('div', {class: 'muted', text: "Each operation's cutting parameters are preserved."}));
     box.appendChild(h('div', {text: 'Removed: ' + others.map(toolTitle).join(', ') + '.'}));
-  } else if (d.action === 'renumber' && d.renumberIndex != null) {
+  } else if (d.action === 'renumber' && d.renumberGuid != null) {
     const problem = numberProblem(row, d);
     box.appendChild(h('div', {class: problem ? 'bad' : '', text: problem || 'The tool stays a separate assembly with number ' + String(d.number).trim() + '.'}));
   } else if (row.status === 'near') {
@@ -1273,17 +1305,17 @@ async function runPresetPlan() {
   const r = await call('plan', req);
   setBusy(false);
   if (!r.ok) { setMsg(r.error, 'bad'); return; }
-  S.plan = r; S.results = null; P.view = r.preset; P.next = null;
+  S.plan = r; S.results = null; P.view = r.preset; P.next = null; S.svgs = r.svgs || {};
   if (!P.action) P.action = r.preset.mode;
   renderPreset(); renderBar();
-  setMsg(r.preset.note || '', r.preset.collision ? 'bad' : '');
+  setMsg(r.preset.note || '', (r.preset.error || r.preset.collision) ? 'bad' : '');
 }
 
 function presetCollision() {
   const P = S.preset;
   if (P.action !== 'new' || !P.view) return '';
-  const name = P.name.trim().toLowerCase();
-  const hit = (P.view.existing || []).find(n => n.trim().toLowerCase() === name);
+  const name = oneSpace(P.name).toLowerCase();
+  const hit = (P.view.existing || []).find(n => oneSpace(n).toLowerCase() === name);
   return name && hit ? hit : (P.view.collision || '');
 }
 
@@ -1345,11 +1377,14 @@ function renderPresetHint() {
   else if (hit) box.appendChild(h('div', {class: 'bad', text: 'A preset named ' + hit + ' already exists on this tool.'}));
 }
 
+// A preset name as the engine keeps it: ends trimmed, inner spaces collapsed to one.
+function oneSpace(text) { return String(text || '').trim().split(/\s+/).join(' '); }
+
 function presetReady() {
   const P = S.preset, v = P.view;
   if (!v || S.results || S.busy) return false;
   if (P.action !== v.mode) return false;
-  if (P.action === 'new') return !!P.name.trim() && P.name.trim() === v.target && !presetCollision() && v.can_save;
+  if (P.action === 'new') return !!oneSpace(P.name) && oneSpace(P.name) === v.target && !presetCollision() && v.can_save;
   return v.can_save;
 }
 
@@ -1414,7 +1449,7 @@ function applyPayload() {
         groups: [...d.cands[c.ref].groups].filter(g => !(g in c.refused))}))});
     else if (p.mode === 'dedupe') {
       const renumber = {};
-      if (d.action === 'renumber' && d.renumberIndex != null) renumber[d.renumberIndex] = String(d.number).trim();
+      if (d.action === 'renumber' && d.renumberGuid != null) renumber[d.renumberGuid] = String(d.number).trim();
       out.rows.push({id: row.id, action: dedupeActive(row) ? d.action : 'skip', keep: d.keep, renumber: renumber});
     } else out.rows.push({id: row.id, enabled: d.enabled});
   });

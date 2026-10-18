@@ -44,10 +44,11 @@ PRESET_REL_TOL = 1e-6
 PRESET_ABS_TOL = 1e-9
 #: Preset values compared between two copies; feeds and lengths are converted to mm units first.
 PRESET_NUMBER_KEYS = ('n', 'n_ramp', 'v_c', 'v_f', 'v_f_plunge', 'v_f_ramp', 'v_f_leadIn',
-                      'v_f_leadOut', 'v_f_transition', 'f_z', 'f_n', 'stepdown', 'stepover',
-                      'ramp-angle')
+                      'v_f_leadOut', 'v_f_transition', 'v_f_retract', 'f_z', 'f_n', 'stepdown',
+                      'stepover', 'ramp-angle')
 PRESET_TEXT_KEYS = ('tool-coolant',)
-_PRESET_FEED_KEYS = ('v_f', 'v_f_plunge', 'v_f_ramp', 'v_f_leadIn', 'v_f_leadOut', 'v_f_transition')
+_PRESET_FEED_KEYS = ('v_f', 'v_f_plunge', 'v_f_ramp', 'v_f_leadIn', 'v_f_leadOut', 'v_f_transition',
+                     'v_f_retract')
 _PRESET_LENGTH_KEYS = ('f_z', 'f_n', 'stepdown', 'stepover')
 _FPM_TO_M_PER_MIN = 0.3048
 

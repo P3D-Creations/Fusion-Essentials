@@ -125,9 +125,10 @@ def _compact(text):
 
 
 def override_terms(text):
-    """[(term as typed, compacted)] for the non-blank comma-separated terms of an override."""
+    """[(term as typed, compacted)] for the comma-separated terms of an override; a term shorter
+    than MIN_CONTAINED once compacted ('5', 'X') is left out, as it would be inside any machine."""
     terms = ((part.strip(), _compact(part)) for part in str(text or '').split(','))
-    return [(typed, compact) for typed, compact in terms if compact]
+    return [(typed, compact) for typed, compact in terms if len(compact) >= MIN_CONTAINED]
 
 
 def _within(small, big):
@@ -187,9 +188,9 @@ def suggest_machines(setup_machine, machine_folders, overrides=None):
             continue
         seen.add(machine_id)
         name = unquote(str(display or folder_name(machine_id)))
-        if str(overrides.get(machine_id) or '').strip():
-            hit = next((typed for typed, term in override_terms(overrides[machine_id])
-                        if any(term in h for h in haystack)), None)
+        terms = override_terms(overrides.get(machine_id))
+        if terms:
+            hit = next((typed for typed, term in terms if any(term in h for h in haystack)), None)
             if hit is not None:
                 found.append((machine_id, OVERRIDE_SCORE, f'your match term "{hit}"', name))
             continue

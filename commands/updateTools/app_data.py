@@ -19,10 +19,12 @@ entry.py reads Fusion (operations, libraries, settings) and writes it; this modu
     clean_view / clean_writes, dedupe_view / dedupe_decisions, preset_view / preset_check
                         the document-library views (Clean Unused Tools, Deduplicate Tools, Save
                         preset) around the document_tools / presets engine rows
-Values reach the page already formatted (fmt), so the page never re-derives a number.
+Values reach the page already formatted (fmt), so the page never re-derives a number. A card's
+'svg' is a key into the reply's 'svgs' map (Thumbs), so a drawing crosses to the page once.
 """
 
 import copy
+import hashlib
 import json
 from urllib.parse import unquote
 
@@ -110,11 +112,13 @@ def clamp_rows(clamps):
     return out
 
 
-class _Thumbs:
-    """svg_fn wrapped so a renderer failure is '' (a placeholder), and each tool drawn once."""
+class Thumbs:
+    """svg_fn wrapped for one reply: each tool is drawn once, a renderer failure is '' (the page's
+    placeholder), and a card carries a KEY into .svgs ({key: svg}) rather than the drawing, so a
+    drawing many cards share crosses to the page once."""
 
     def __init__(self, svg_fn):
-        self._fn, self._cache = svg_fn, {}
+        self._fn, self._cache, self.svgs = svg_fn, {}, {}
 
     def __call__(self, tool_json):
         if not tool_json:
@@ -123,10 +127,28 @@ class _Thumbs:
         if key not in self._cache:
             try:
                 svg = self._fn(tool_json) if self._fn else ''
-                self._cache[key] = svg if isinstance(svg, str) else ''
             except Exception:
-                self._cache[key] = ''
+                svg = ''
+            svg = svg if isinstance(svg, str) else ''
+            ref = hashlib.sha1(svg.encode('utf-8')).hexdigest()[:16] if svg else ''
+            if ref:
+                self.svgs[ref] = svg
+            self._cache[key] = ref
         return self._cache[key]
+
+
+def _thumbs(svg_fn):
+    """svg_fn as a Thumbs (an existing one is shared, so one reply carries one drawing map)."""
+    return svg_fn if isinstance(svg_fn, Thumbs) else Thumbs(svg_fn)
+
+
+def sentence(text):
+    """An engine message as a sentence for the page: first letter upper case, a final period."""
+    text = fusion_words(str(text or '').strip())
+    if not text:
+        return ''
+    text = text[0].upper() + text[1:]
+    return text if text[-1] in '.?' else text + '.'
 
 
 def _card(tool_json, summary, thumbs):
@@ -452,7 +474,7 @@ def pull_plan(op_rows, all_op_rows, library_tools, method, svg_fn=None):
     """
     if method not in matching.METHODS:
         raise PageError(f'unknown match method {method!r}; expected one of {matching.METHODS}')
-    thumbs = _Thumbs(svg_fn)
+    thumbs = _thumbs(svg_fn)
     engine_rows = plan.plan_pull([dict(r) for r in op_rows], library_tools, method)
     by_guid = {}
     for r in all_op_rows:
@@ -521,7 +543,8 @@ def pull_writes(payload, state):
 
     payload: {'replace_in': 'all'|'selected', 'rows': [{'id', 'chosen': ref|'none'|None,
               'groups': [...]}]}
-    writes:  [{'row', 'ref', 'tool': document tool JSON, 'operations': [{'id', 'name', 'preset'}]}]
+    writes:  [{'row', 'ref', 'tool': document tool JSON, 'before': the tool JSON the preview
+              showed, 'operations': [{'id', 'name', 'preset'}]}]
     results: one line for each row decided before any write (skipped / failed)
     """
     if state.get('mode') != 'pull':
@@ -556,7 +579,8 @@ def pull_writes(payload, state):
                                    chosen))
             continue
         ops = held['all_ops'] if replace_in == 'all' else held['selected_ops']
-        writes.append({'row': row_id, 'ref': str(chosen), 'tool': after, 'operations': ops})
+        writes.append({'row': row_id, 'ref': str(chosen), 'tool': after, 'before': row['tool'],
+                       'operations': ops})
     return writes, results
 
 
@@ -595,12 +619,12 @@ def push_sources(entries, use_operation_values):
             src['notes'].append(f"Operation '{entry.get('name', '')}' uses no preset. Its "
                                 'cutting values are not pushed.')
             continue
+        key = sync.preset_key(preset_name)
         base = next((p for p in toolrecord.presets(tool)
-                     if p.get('name', '').casefold() == preset_name.casefold()), None)
+                     if sync.preset_key(p.get('name')) == key), None)
         edited = plan.preset_from_operation(base, entry.get('values') or {},
                                             entry.get('expressions') or {}, tool.get('unit'))
         edited['name'] = preset_name if base is None else base.get('name', preset_name)
-        key = preset_name.casefold()
         held = src['edited'].get(key)
         if held is None:
             src['edited'][key] = (entry.get('name', ''), edited)
@@ -626,15 +650,17 @@ def push_sources(entries, use_operation_values):
     return out
 
 
-def push_plan(sources, libraries, method, settings, library_labels, svg_fn=None):
+def push_plan(sources, libraries, method, settings, library_labels, svg_fn=None, note_fn=None):
     """(page rows, state) for pushing document tools into the picked libraries.
 
     libraries:      [{'url', 'tools': [(index, tool_json)]}] freshly loaded
     library_labels: {url: display path}
+    note_fn:        url -> the note a write to that library carries (library.write_note: the hub
+                    replace warning), shown on the candidate
     """
     if method not in matching.METHODS:
         raise PageError(f'unknown match method {method!r}; expected one of {matching.METHODS}')
-    thumbs = _Thumbs(svg_fn)
+    thumbs = _thumbs(svg_fn)
     page, state = [], {'mode': 'push', 'rows': {}}
     for n, src in enumerate(sources):
         row_id = f's{n}'
@@ -660,11 +686,16 @@ def push_plan(sources, libraries, method, settings, library_labels, svg_fn=None)
                 'refused': _refused(cand['refused']),
                 'clamps': {'with_presets': clamp_rows(cand['rpm_changes']['with_presets']),
                            'without_presets': clamp_rows(cand['rpm_changes']['without_presets'])},
-                'enabled': True, 'notes': []})
+                'enabled': True, 'notes': _write_notes(note_fn, cand['url'])})
             candidates.append(card)
         page.append({'id': row_id, 'status': 'match' if engine else 'none', 'left': left,
                      'candidates': candidates})
     return page, state
+
+
+def _write_notes(note_fn, url):
+    note = note_fn(url) if note_fn else ''
+    return [sentence(note)] if note else []
 
 
 def _library_write(row_id, ref, url, index, before, after, name):
@@ -677,6 +708,8 @@ def push_writes(payload, state):
 
     payload: {'rows': [{'id', 'update_document': bool, 'candidates': [{'ref', 'enabled',
               'groups'}]}]}
+    document_writes: [{'row', 'tool', 'before': the document tool JSON the preview showed,
+                      'operations'}] - one per source tool (guid), never one per operation.
     A library tool targeted by two rows in one Apply is written once; the second is refused,
     because the two pushes would overwrite each other.
     """
@@ -694,16 +727,16 @@ def push_writes(payload, state):
             if src['presets_refused']:
                 results.append(result_line(row_id, 'failed', src['presets_refused'], 'document'))
             elif src['preset_changes']:
-                documents.append({'row': row_id, 'tool': src['tool'],
+                documents.append({'row': row_id, 'tool': src['tool'], 'before': src['original'],
                                   'operations': src['operations']})
         for pick in decision.get('candidates') or []:
             ref = str(pick.get('ref'))
-            try:
-                cand = held['candidates'][int(ref)]
-            except (ValueError, IndexError):
+            k = _as_int(ref)
+            if k is None or not 0 <= k < len(held['candidates']):
                 results.append(result_line(row_id, 'failed', f'Candidate {ref!r} is not in the preview.',
                                        ref))
                 continue
+            cand = held['candidates'][k]
             target = f"{cand['summary']['name']} in {cand['url']}"
             if not pick.get('enabled'):
                 results.append(result_line(row_id, 'skipped', 'Not selected.', ref, target))
@@ -735,9 +768,10 @@ def push_writes(payload, state):
 # ---------------------------------------------------------------------------------------------
 # Audit
 # ---------------------------------------------------------------------------------------------
-def audit_plan(libraries, settings, library_labels, svg_fn=None):
-    """(page rows, state): every tool whose presets exceed its machine folder's rpm cap."""
-    thumbs = _Thumbs(svg_fn)
+def audit_plan(libraries, settings, library_labels, svg_fn=None, note_fn=None):
+    """(page rows, state): every tool whose presets exceed its machine folder's rpm cap; note_fn
+    as in push_plan."""
+    thumbs = _thumbs(svg_fn)
     page, state = [], {'mode': 'audit', 'rows': {}}
     for n, row in enumerate(plan.plan_rpm_audit(libraries, settings)):
         row_id = f'a{n}'
@@ -745,7 +779,8 @@ def audit_plan(libraries, settings, library_labels, svg_fn=None):
         card = _card(row['before'], row['summary'], thumbs)
         card.update({'id': row_id, 'library': library_labels.get(row['url'], row['url']),
                      'machine': row['machine'], 'cap': row['rpm_cap'],
-                     'clamps': clamp_rows(row['rpm_changes']), 'enabled': True})
+                     'clamps': clamp_rows(row['rpm_changes']), 'enabled': True,
+                     'notes': _write_notes(note_fn, row['url'])})
         page.append(card)
     return page, state
 
@@ -827,38 +862,44 @@ def _tool_columns(index, tool_json, thumbs):
             'facts': facts(s), 'svg': thumbs(tool_json)}
 
 
-def _row_index(row):
-    return row if isinstance(row, int) and not isinstance(row, bool) else (row or {}).get('index')
+#: The reason a tool whose usage could not be read is never removed or merged.
+USAGE_UNKNOWN = 'Which operations use this tool could not be read, so it is not removed.'
 
 
 def clean_view(engine_rows, doc_tools, svg_fn=None):
     """(page rows, state, notes) for Clean Unused Tools.
 
-    engine_rows: document_tools.plan_clean output, one row per unused document tool naming it by
-                 'index' (a bare int is read as the index); an index not in doc_tools is noted
-    page row:    {'id', 'index', 'title', 'number', 'diameter', 'type', 'facts', 'svg',
-                  'checked': True, 'note'}
+    engine_rows: document_tools.plan_clean output - {'index', 'guid', 'status': 'unused' |
+                 'unknown', 'enabled', 'why'}; a row whose index no longer holds its guid is
+                 noted, not listed
+    page row:    {'id', 'guid', 'index', 'title', 'number', 'diameter', 'type', 'facts', 'svg',
+                  'checked', 'disabled', 'note'}: an unused tool is checked; a tool whose usage
+                 could not be read is unchecked and disabled, its note the engine's reason
     """
-    thumbs = _Thumbs(svg_fn)
+    thumbs = _thumbs(svg_fn)
     by_index = dict(doc_tools or ())
     page, state, notes = [], {'mode': 'clean', 'rows': {}}, []
     for n, row in enumerate(engine_rows or ()):
-        index = _row_index(row)
+        index, guid = row.get('index'), row.get('guid', '')
         tool_json = by_index.get(index)
-        if tool_json is None:
-            notes.append(f'Tool {index!r} from the clean plan is not in the document tool library '
-                         'and is not listed.')
+        if tool_json is None or tool_json.get('guid', '') != guid:
+            notes.append(f'Tool {guid or index!r} from the clean plan is no longer in the document '
+                         'tool library and is not listed.')
             continue
         row_id = f'c{n}'
+        removable = row.get('status') == 'unused' and row.get('enabled') is True
         cols = _tool_columns(index, tool_json, thumbs)
-        state['rows'][row_id] = {'index': index, 'tool': tool_json, 'name': cols['title']}
-        note = (row.get('note') or row.get('reason') or '') if isinstance(row, dict) else ''
-        page.append(dict(cols, id=row_id, checked=True, note=fusion_words(note)))
+        state['rows'][row_id] = {'index': index, 'guid': guid, 'tool': tool_json,
+                                 'name': cols['title'], 'removable': removable}
+        note = '' if removable else (sentence(row.get('why')) or USAGE_UNKNOWN)
+        page.append(dict(cols, id=row_id, guid=guid, checked=removable, disabled=not removable,
+                         note=note))
     return page, state, notes
 
 
 def clean_writes(payload, state):
-    """(targets [{'row', 'index', 'tool', 'name'}], results) for the checked rows."""
+    """(targets [{'row', 'index', 'guid', 'tool', 'name'}], results) for the checked rows; a row
+    the preview showed disabled is refused, whatever the page sends."""
     if state.get('mode') != 'clean':
         raise PageError('The preview is not Clean Unused Tools. Select Preview again.')
     targets, results = [], []
@@ -869,55 +910,66 @@ def clean_writes(payload, state):
             results.append(result_line(row_id, 'failed', NOT_IN_PLAN))
         elif not decision.get('enabled'):
             results.append(result_line(row_id, 'skipped', 'Not selected.', None, held['name']))
+        elif not held['removable']:
+            results.append(result_line(row_id, 'failed', USAGE_UNKNOWN, None, held['name']))
         else:
-            targets.append(dict(held, row=row_id))
+            targets.append({'row': row_id, 'index': held['index'], 'guid': held['guid'],
+                            'tool': held['tool'], 'name': held['name']})
     return targets, results
 
 
+def _by_guid(doc_tools):
+    out = {}
+    for index, tool_json in doc_tools or ():
+        out.setdefault(tool_json.get('guid', ''), []).append((index, tool_json))
+    return out
+
+
 def clean_recheck(targets, doc_tools, usage):
-    """(targets still safe to remove, results for the rest), from the library re-read just
-    before removing: a tool that no longer reads the same, or that an operation now uses, is
-    refused rather than removed."""
-    current = dict(doc_tools or ())
+    """(targets still safe to remove, with their current index, and results for the rest), from
+    the library re-read just before removing. A tool is found by guid; one that no longer reads
+    the same, that an operation now uses, or whose usage cannot be read now is refused."""
+    current = _by_guid(doc_tools)
+    usage = usage or {}
     keep, results = [], []
     for t in targets:
-        now = current.get(t['index'])
-        if now is None or not sync.same_value(now, t['tool']):
+        hits = current.get(t['guid']) or []
+        if len(hits) != 1 or not sync.same_value(hits[0][1], t['tool']):
             results.append(result_line(t['row'], 'failed', 'The document tool changed since the '
                                        'preview. Select Preview again.', None, t['name']))
-        elif (usage or {}).get(t['index']):
-            used = ', '.join(usage[t['index']])
+            continue
+        index = hits[0][0]
+        if index not in usage:
+            results.append(result_line(t['row'], 'failed', USAGE_UNKNOWN, None, t['name']))
+        elif usage[index]:
+            used = ', '.join(usage[index])
             results.append(result_line(t['row'], 'failed', f'Now used by {used}. Not removed.',
                                        None, t['name']))
         else:
-            keep.append(t)
+            keep.append(dict(t, index=index))
     return keep, results
 
 
 def clean_results(targets, removed, failed):
-    """One result line per target from library.remove_document_tools' (removed, failed)."""
-    why = {index: reason for index, reason in failed or ()}
+    """One result line per target from library.remove_document_tools' (removed, failed) - both
+    lists of dicts keyed by 'guid' - plus a failure for every tool reported lost."""
+    done = {r.get('guid') for r in removed or ()}
+    why = {f.get('guid'): f.get('why', '') for f in failed or () if not f.get('lost')}
     out = []
     for t in targets:
-        if t['index'] in (removed or ()):
+        if t['guid'] in done:
             out.append(result_line(t['row'], 'done', 'Removed from the document.', None, t['name']))
-        elif t['index'] in why:
-            out.append(result_line(t['row'], 'failed', why[t['index']], None, t['name']))
+        elif t['guid'] in why:
+            out.append(result_line(t['row'], 'failed', sentence(why[t['guid']])
+                                   or 'Not removed.', None, t['name']))
         else:
             out.append(result_line(t['row'], 'failed', 'The removal reported no result for this '
                                    'tool.', None, t['name']))
+    for f in failed or ():
+        if f.get('lost'):
+            out.append(result_line('', 'failed', sentence(f.get('why')), None,
+                                   f.get('name') or f.get('guid', '')))
     return out
-
-
-def _difference_text(d):
-    if isinstance(d, dict):
-        field = d.get('field') or d.get('label') or ''
-        if 'value' in d:
-            return f"{field}: {fmt(d['value'])}"
-        if 'before' in d or 'after' in d:
-            return f"{field}: {fmt(d.get('before'))} -> {fmt(d.get('after'))}"
-        return field or fmt(d)
-    return fmt(d)
 
 
 def _as_int(value):
@@ -931,62 +983,77 @@ def _as_int(value):
 DEDUPE_ACTIONS = ('merge', 'renumber', 'skip')
 
 
-def dedupe_view(engine_rows, doc_tools, usage, svg_fn=None):
-    """(page rows, state, notes) for Deduplicate Tools.
+def _group_members(row):
+    if row.get('kind') == 'identical':
+        return [row.get('keep') or {}] + list(row.get('replace') or ())
+    return list(row.get('members') or ())
 
-    engine_rows: document_tools.plan_dedupe output: {'id'?, 'status': 'identical'|'near',
-                 'tools': [{'index', 'summary', 'uses', 'differences'}], 'keep', 'relink':
-                 [{'op_name', 'op_id', 'from_index', 'to_index'}], 'renumber_options':
-                 [{'index', 'number'}]}. A row without an 'id' gets 'd<n>'; the state keeps the
-                 engine row with that id, so apply_dedupe and the decisions agree.
-    usage:       library.document_tool_usage output {index: [operation names]}
+
+def dedupe_view(engine_rows, doc_tools, svg_fn=None):
+    """(page rows, state, notes) for Deduplicate Tools from document_tools.plan_dedupe rows.
+
+    identical row: {'key', 'kind': 'identical', 'enabled', 'keep': member, 'replace': [member],
+                    'relink': [{'operation', 'from_guid', 'to_guid', ...}], 'notes'}
+    near row:      {'key', 'kind': 'near', 'members': [member + {'reasons'}], 'resolutions':
+                    [{'action': 'merge', 'keep_guid'} | {'action': 'renumber', 'guid',
+                    'number'}], 'notes'}
+    member:        {'index', 'guid', 'number', 'summary', 'operations', 'usage_known', 'clone'}
+    page row:      {'id': key, 'status': kind, 'enabled', 'keep': guid or None, 'tools':
+                    [{'guid', 'index', 'title', 'number', 'diameter', 'type', 'facts', 'svg',
+                    'uses', 'operations', 'differences', 'clone'}], 'relink': [{'op_name', 'from',
+                    'to'}], 'renumber_options': [{'guid', 'title', 'number'}], 'notes'}
+    Tools are named by guid, as library.apply_dedupe finds them; a row whose members no longer
+    match the document tools is noted, not listed.
     """
-    thumbs = _Thumbs(svg_fn)
+    thumbs = _thumbs(svg_fn)
     by_index = dict(doc_tools or ())
     page, state, notes = [], {'mode': 'dedupe', 'rows': {}}, []
-    for n, row in enumerate(engine_rows or ()):
-        row_id = str(row.get('id') or f'd{n}')
-        tools, held = [], {}
-        for t in row.get('tools') or ():
-            index = t.get('index')
-            tool_json = by_index.get(index)
-            if tool_json is None:
-                continue
-            ops = list((usage or {}).get(index) or ())
-            uses = t.get('uses')
-            count = len(uses) if isinstance(uses, list) else (
-                uses if isinstance(uses, int) and not isinstance(uses, bool) else len(ops))
-            tools.append(dict(_tool_columns(index, tool_json, thumbs), uses=count, operations=ops,
-                              differences=[fusion_words(_difference_text(d))
-                                           for d in t.get('differences') or ()]))
-            held[index] = tool_json
-        if len(tools) < 2:
-            notes.append(f'Duplicate group {row_id} names fewer than two document tools and is '
-                         'not listed.')
+    for row in engine_rows or ():
+        key, kind = str(row.get('key', '')), row.get('kind')
+        members = _group_members(row)
+        tools, held, titles = [], {}, {}
+        for m in members:
+            tool_json = by_index.get(m.get('index'))
+            if tool_json is None or not m.get('guid') or tool_json.get('guid', '') != m['guid']:
+                break
+            cols = _tool_columns(m['index'], tool_json, thumbs)
+            ops = list(m.get('operations') or ())
+            tools.append(dict(cols, guid=m['guid'], uses=len(ops), operations=ops,
+                              differences=[sentence(r) for r in m.get('reasons') or ()],
+                              clone=bool(m.get('clone'))))
+            held[m['guid']] = tool_json
+            titles[m['guid']] = f"{cols['number']} {cols['title']}".strip()
+        if kind not in ('identical', 'near') or len(held) != len(members) or len(held) < 2:
+            notes.append(f'Duplicate group {key} no longer matches the document tools and is not '
+                         'listed. Select Preview again.')
             continue
-        status = row.get('status') if row.get('status') in ('identical', 'near') else 'near'
-        titles = {t['index']: f"{t['number']} {t['title']}".strip() for t in tools}
-        keep = row.get('keep') if row.get('keep') in held else None
-        relink = [{'op_name': r.get('op_name', ''), 'op_id': str(r.get('op_id', '')),
-                   'from': titles.get(r.get('from_index'), str(r.get('from_index'))),
-                   'to': titles.get(r.get('to_index'), str(r.get('to_index')))}
-                  for r in row.get('relink') or ()]
-        renumber = [{'index': o['index'], 'title': titles[o['index']], 'number': o.get('number')}
-                    for o in row.get('renumber_options') or () if o.get('index') in held]
-        state['rows'][row_id] = {'row': dict(row, id=row_id), 'tools': held, 'status': status,
-                                 'keep': keep, 'titles': titles}
-        page.append({'id': row_id, 'status': status, 'tools': tools, 'keep': keep,
-                     'relink': relink, 'renumber_options': renumber})
+        if kind == 'identical':
+            keep, enabled = row['keep']['guid'], bool(row.get('enabled'))
+            relink = [{'op_name': r.get('operation', ''), 'from': titles.get(r.get('from_guid'), ''),
+                       'to': titles.get(r.get('to_guid'), '')} for r in row.get('relink') or ()]
+            renumber = []
+        else:
+            keep, enabled, relink = None, True, []
+            renumber = [{'guid': r['guid'], 'title': titles[r['guid']], 'number': r.get('number')}
+                        for r in row.get('resolutions') or ()
+                        if r.get('action') == 'renumber' and r.get('guid') in held]
+        state['rows'][key] = {'row': row, 'kind': kind, 'tools': held, 'titles': titles,
+                              'keep': keep, 'enabled': enabled}
+        page.append({'id': key, 'status': kind, 'enabled': enabled, 'keep': keep, 'tools': tools,
+                     'relink': relink, 'renumber_options': renumber,
+                     'notes': [sentence(n) for n in row.get('notes') or ()]})
     return page, state, notes
 
 
 def dedupe_decisions(payload, state, numbers):
-    """(decisions {row_id: {'action', 'keep', 'renumber'}}, results) from the page's Apply.
+    """(decisions {row key: document_tools.resolve_dedupe decision}, results) from the Apply.
 
-    payload rows: [{'id', 'action': 'merge'|'renumber'|'skip'|None, 'keep': index,
-                    'renumber': {index: number}}]. A merge keeps one of the group's tools; a
-    renumber gives a group tool a positive number no document tool holds and no other row in
-    this Apply takes. Anything else is refused here, before the engine runs.
+    payload rows: [{'id', 'action': 'merge'|'renumber'|'skip'|None, 'keep': guid,
+                    'renumber': {guid: number}}]
+    identical merge -> {'keep_guid'} (refused when the row is disabled: usage unknown); near
+    merge -> {'action': 'merge', 'keep_guid'}; near renumber of ONE tool to a positive number no
+    document tool holds and no other row of this Apply takes -> {'action': 'renumber', 'guid',
+    'number'}. Anything else is refused here, before the engine runs; a skip is not a decision.
     """
     if state.get('mode') != 'dedupe':
         raise PageError('The preview is not Deduplicate Tools. Select Preview again.')
@@ -1004,47 +1071,52 @@ def dedupe_decisions(payload, state, numbers):
         if action == 'skip':
             results.append(result_line(row_id, 'skipped', 'Not changed (no resolution selected).'))
             continue
+        identical = held['kind'] == 'identical'
         if action == 'merge':
-            keep = _as_int(decision.get('keep'))
-            if keep is None and held['status'] == 'identical':
-                keep = held['keep']
+            keep = str(decision.get('keep') or held['keep'] or '')
             if keep not in held['tools']:
                 results.append(result_line(row_id, 'failed', f'Tool {decision.get("keep")!r} is '
                                            'not in this group. Select the tool to keep.'))
-                continue
-            decisions[row_id] = {'action': 'merge', 'keep': keep, 'renumber': {}}
+            elif identical and not held['enabled']:
+                results.append(result_line(row_id, 'failed', 'Which operations use a tool of this '
+                                           'group could not be read, so it is not merged.'))
+            else:
+                decisions[row_id] = ({'keep_guid': keep} if identical else
+                                     {'action': 'merge', 'keep_guid': keep})
             continue
-        wanted, why = {}, ''
-        for raw_index, raw_number in (decision.get('renumber') or {}).items():
-            index, number = _as_int(raw_index), _as_int(raw_number)
-            title = held['titles'].get(index, str(raw_index))
-            if index not in held['tools']:
-                why = f'Tool {raw_index!r} is not in this group.'
+        wanted, why, guid, number = decision.get('renumber') or {}, '', None, None
+        if identical:
+            why = 'Identical tools are merged, not renumbered.'
+        elif not wanted:
+            why = 'Enter the new tool number.'
+        elif len(wanted) > 1:
+            why = 'Renumber one tool at a time.'
+        else:
+            guid, raw = next(iter(wanted.items()))
+            number, title = _as_int(raw), held['titles'].get(guid, str(guid))
+            if guid not in held['tools']:
+                why = f'Tool {guid!r} is not in this group.'
             elif number is None or number <= 0:
-                why = f'{title}: enter a positive tool number, not {raw_number!r}.'
+                why = f'{title}: enter a positive tool number, not {raw!r}.'
             elif number in numbers or number in taken:
                 why = f'{title}: tool number {number} is already in use.'
-            if why:
-                break
-            wanted[index] = number
-        if not why and not wanted:
-            why = 'Enter the new tool number.'
         if why:
             results.append(result_line(row_id, 'failed', why))
             continue
-        taken.update(wanted.values())
-        decisions[row_id] = {'action': 'renumber', 'keep': None, 'renumber': wanted}
+        taken.add(number)
+        decisions[row_id] = {'action': 'renumber', 'guid': guid, 'number': number}
     return decisions, results
 
 
 def dedupe_recheck(decisions, state, doc_tools):
-    """(decisions whose tools still read as previewed, results for the rest)."""
-    current = dict(doc_tools or ())
+    """(decisions whose tools still read as previewed - found by guid - and results for the rest)."""
+    current = _by_guid(doc_tools)
     keep, results = {}, []
     for row_id, decision in decisions.items():
         held = state['rows'][row_id]
-        changed = [held['titles'][i] for i, tool_json in held['tools'].items()
-                   if i not in current or not sync.same_value(current[i], tool_json)]
+        changed = [held['titles'][g] for g, tool_json in held['tools'].items()
+                   if len(current.get(g) or ()) != 1
+                   or not sync.same_value(current[g][0][1], tool_json)]
         if changed:
             results.append(result_line(row_id, 'failed', 'Changed since the preview: '
                                        + ', '.join(changed) + '. Select Preview again.'))
@@ -1053,23 +1125,52 @@ def dedupe_recheck(decisions, state, doc_tools):
     return keep, results
 
 
-def engine_results(raw, decided_rows):
-    """document_tools.apply_dedupe output as result lines, plus a failure for each decided row
-    the engine reported nothing for. An entry without a readable status is a failure."""
+def dedupe_results(report, state, decided_rows):
+    """library.apply_dedupe's report as result lines: one per operation relinked, tool removed or
+    kept, renumber and error, plus a failure for each decided row the report says nothing about."""
+    if not isinstance(report, dict):
+        report = {'errors': [{'row': r, 'why': f'Unreadable result: {fmt(report)}'}
+                             for r in decided_rows]}
+
+    def title(row_id, guid):
+        return ((state['rows'].get(row_id) or {}).get('titles') or {}).get(guid) or str(guid or '')
+
+    def joined(*parts):
+        return ' '.join(p for p in parts if p)
+
     out = []
-    for r in raw or ():
-        if not isinstance(r, dict):
-            out.append(result_line('', 'failed', f'Unreadable result: {fmt(r)}'))
-            continue
-        status = r.get('status')
-        if status not in ('done', 'failed', 'skipped'):
-            status = ('done' if r['ok'] else 'failed') if isinstance(r.get('ok'), bool) else None
-        message = r.get('message') or r.get('why') or r.get('error') or ''
-        if status is None:
-            status, message = 'failed', message or 'No status was reported.'
-        target = r.get('target') or r.get('op_name') or r.get('tool') or ''
-        out.append(result_line(str(r.get('row') or r.get('row_id') or ''), status, message,
-                               r.get('ref'), str(target)))
+    for merge in report.get('merges') or ():
+        row_id = str(merge.get('row', ''))
+        keep = title(row_id, merge.get('keep_guid'))
+        for op in merge.get('operations') or ():
+            if op.get('ok'):
+                out.append(result_line(row_id, 'done', joined(f'Relinked to {keep}.',
+                                                              sentence(op.get('why'))),
+                                       None, op.get('operation', '')))
+            else:
+                out.append(result_line(row_id, 'failed', sentence(op.get('why'))
+                                       or 'The relink failed.', None, op.get('operation', '')))
+        for r in merge.get('removed') or ():
+            out.append(result_line(row_id, 'done', 'Removed from the document.', None,
+                                   title(row_id, r.get('guid'))))
+        for f in merge.get('failed') or ():
+            out.append(result_line(row_id, 'failed', sentence(f.get('why')) or 'Not merged.',
+                                   None, title(row_id, f.get('guid'))))
+    for r in report.get('renumbers') or ():
+        row_id = str(r.get('row', ''))
+        target = title(row_id, r.get('guid'))
+        if r.get('ok'):
+            out.append(result_line(row_id, 'done', joined(
+                f"Renumbered to T{r.get('number')}.", sentence(r.get('why')),
+                *((r.get('detail') or {}).get('notes') or ())), None, target))
+        else:
+            out.append(result_line(row_id, 'failed', sentence(r.get('why'))
+                                   or 'The renumber failed.', None, target))
+    for e in report.get('errors') or ():
+        out.append(result_line(str(e.get('row', '')), 'failed', sentence(e.get('why'))
+                               or 'The group could not be applied.'))
+    for key in report.get('skipped') or ():
+        out.append(result_line(str(key), 'skipped', 'Not changed.'))
     reported = {r['row'] for r in out}
     for row_id in decided_rows:
         if row_id not in reported:
@@ -1090,6 +1191,7 @@ PRESET_FIELDS = {
     'v_f_leadIn': ('Lead-in feedrate', 'in/min', 'mm/min'),
     'v_f_leadOut': ('Lead-out feedrate', 'in/min', 'mm/min'),
     'v_f_transition': ('Transition feedrate', 'in/min', 'mm/min'),
+    'v_f_retract': ('Retract feedrate', 'in/min', 'mm/min'),
     'f_z': ('Feed per tooth', 'in', 'mm'), 'f_n': ('Feed per revolution', 'in', 'mm'),
     'stepdown': ('Maximum stepdown', 'in', 'mm'), 'stepover': ('Maximum stepover', 'in', 'mm'),
     'tool-coolant': ('Coolant', '', ''), 'ramp-angle': ('Ramp angle', 'deg', 'deg'),
@@ -1110,49 +1212,61 @@ def preset_field(field, inch):
     return label, inch_unit if inch else mm_unit
 
 
-def _with_unit(value, unit):
-    if isinstance(value, (int, float)) and not isinstance(value, bool) and unit:
-        return f'{fmt(float(value))} {unit}'
-    return fmt(value)
+def blank_preset_plan():
+    """A Save preset plan in presets.plan_preset_save's shape while the new name is still blank."""
+    return {'mode': 'new', 'name': '', 'target': None, 'preset': None, 'base': None, 'diff': [],
+            'unchanged': False, 'notes': [], 'error': ''}
 
 
-def preset_view(result, op_row, tool_json, svg_fn=None):
+def _one_space(text):
+    return ' '.join(str(text or '').split())
+
+
+def preset_view(result, op_row, tool_json, svg_fn=None, requested=None):
     """The Save preset view from presets.plan_preset_save's result.
 
+    requested: the page's choice, 'update' or 'new' (default: the plan's mode). A 'new' request
+    whose name the engine resolves to an existing preset is a collision, never an overwrite.
     {'operation': {'id', 'name', 'setup', 'machine', 'preset'}, 'tool': card, 'unit',
-     'existing': [preset names], 'mode': 'update'|'new', 'target', 'unchanged', 'collision',
-     'diff': [{'field', 'label', 'before', 'after'}], 'can_update', 'can_save', 'note'}
+     'existing': [preset names], 'mode': requested, 'target': the preset name, 'unchanged',
+     'collision', 'error', 'notes', 'diff': [{'key', 'label', 'before', 'after'}] (changed keys
+     only, formatted by the engine), 'can_update', 'can_save', 'note'}
     """
-    mode = (result or {}).get('mode')
-    if mode not in ('update', 'new'):
+    result = result or {}
+    mode = result.get('mode')
+    requested = requested or mode
+    if requested not in ('update', 'new'):
         raise PageError(f'The preset plan has an unknown mode {mode!r}.')
     tool_summary = toolrecord.summarize(tool_json)
     inch = str(tool_summary.get('unit', '')).lower().startswith('inch')
-    diff = []
-    for d in result.get('diff') or ():
-        label, unit = preset_field(d.get('field'), inch)
-        diff.append({'field': str(d.get('field', '')), 'label': label,
-                     'before': _with_unit(d.get('before'), unit),
-                     'after': _with_unit(d.get('after'), unit)})
-    collision = result.get('collision') or None
-    unchanged = bool(result.get('unchanged'))
-    target = str(result.get('target') or '').strip()
-    if mode == 'update':
-        can_save = bool(target) and not unchanged
-        note = f"The operation's cutting values match preset {target}." if unchanged else ''
+    name = _one_space(result.get('name'))
+    error = sentence(result.get('error'))
+    collision = name if (requested == 'new' and mode == 'update' and name) else None
+    unchanged = mode == 'update' and bool(result.get('unchanged'))
+    diff = [{'key': str(d.get('key', '')), 'label': str(d.get('label') or d.get('key', '')),
+             'before': str(d.get('before_text', fmt(d.get('before')))),
+             'after': str(d.get('after_text', fmt(d.get('after'))))}
+            for d in result.get('diff') or () if d.get('changed')]
+    notes = [sentence(n) for n in result.get('notes') or ()]
+    if error:
+        can_save, note = False, error
+    elif collision:
+        can_save, note = False, f'A preset named {collision} already exists on this tool.'
+    elif requested == 'new' and not name:
+        can_save, note = False, 'Enter a name for the new preset.'
+    elif unchanged:
+        can_save, note = False, f"The operation's cutting values match preset {name}."
     else:
-        can_save = bool(target) and not collision
-        note = (f'A preset named {collision} already exists on this tool.' if collision else
-                '' if target else 'Enter a name for the new preset.')
+        can_save, note = mode == requested and bool(name), ' '.join(notes)
     _key, label = machine_key(op_row.get('machine'))
     return {'operation': {'id': str(op_row['ref']), 'name': op_row.get('name', ''),
                           'setup': op_row.get('setup', ''), 'machine': label,
                           'preset': op_row.get('preset', '')},
-            'tool': _card(tool_json, tool_summary, _Thumbs(svg_fn)),
+            'tool': _card(tool_json, tool_summary, _thumbs(svg_fn)),
             'unit': 'inches' if inch else 'millimeters', 'existing': tool_summary['presets'],
-            'mode': mode, 'target': target, 'unchanged': unchanged, 'collision': collision,
-            'diff': diff, 'can_update': bool(op_row.get('preset')), 'can_save': can_save,
-            'note': note}
+            'mode': requested, 'target': name, 'unchanged': unchanged, 'collision': collision,
+            'error': error, 'notes': notes, 'diff': diff,
+            'can_update': bool(op_row.get('preset')), 'can_save': can_save, 'note': note}
 
 
 def preset_request(data, op_row):
@@ -1170,22 +1284,27 @@ def preset_request(data, op_row):
 
 
 def preset_check(payload, held):
-    """The held preset plan when the page's Apply matches it and it can be saved; else refuses."""
+    """The held preset plan when the page's Apply matches the previewed choice and it can be
+    saved; else refuses. held: {'mode': 'preset', 'plan': engine result, 'action': requested}."""
     if held.get('mode') != 'preset':
         raise PageError('The preview is not Save preset. Select Preview again.')
     result = held['plan']
-    action = payload.get('action')
-    if action != result.get('mode'):
+    requested = held.get('action') or result.get('mode')
+    if payload.get('action') != requested:
         raise PageError('The preset choice changed since the preview. Select Preview again.')
-    if action == 'new':
-        name = str(payload.get('name') or '').strip()
-        if not name:
+    if result.get('error'):
+        raise PageError(sentence(result['error']))
+    name = _one_space(result.get('name'))
+    if requested == 'new':
+        typed = _one_space(payload.get('name'))
+        if not typed:
             raise PageError('Enter a name for the new preset.')
-        if name != str(result.get('target') or '').strip():
+        if result.get('mode') != 'new':
+            raise PageError(f'A preset named {name} already exists on this tool.')
+        if typed != name:
             raise PageError('The preset name changed since the preview. Select Preview again.')
-        if result.get('collision'):
-            raise PageError(f"A preset named {result['collision']} already exists on this tool.")
+    elif result.get('mode') != 'update':
+        raise PageError('The preset choice changed since the preview. Select Preview again.')
     elif result.get('unchanged'):
-        raise PageError("Nothing to update: the operation's cutting values match preset "
-                        f"{result.get('target')}.")
+        raise PageError(f"Nothing to update: the operation's cutting values match preset {name}.")
     return result

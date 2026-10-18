@@ -162,23 +162,28 @@ def apply(target, source, groups):
     return out, changes
 
 
+def preset_key(name):
+    """A preset name as merge_presets and presets._find_preset compare it: case and spacing aside."""
+    return ' '.join(str(name or '').split()).casefold()
+
+
 def merge_presets(target_presets, source_presets):
-    """Merge by name (case-insensitive): replace same-named, add new, keep target-only.
+    """Merge by name (preset_key): replace same-named, add new, keep target-only.
 
     A replaced preset contributes one change per differing key ('preset Slotting / v_f'), and one
     per differing typed expression ('preset Slotting / expression tool_surfaceSpeed'), so the
     preview says WHAT differs rather than two identical one-line summaries.
     """
-    by_name = {p.get('name', '').casefold(): i for i, p in enumerate(target_presets)}
+    by_name = {preset_key(p.get('name')): i for i, p in enumerate(target_presets)}
     merged = [copy.deepcopy(p) for p in target_presets]
     changes = []
     for src in source_presets:
         name = src.get('name', '')
-        index = by_name.get(name.casefold())
+        index = by_name.get(preset_key(name))
         incoming = copy.deepcopy(src)
         if index is None:
             merged.append(incoming)
-            by_name[name.casefold()] = len(merged) - 1
+            by_name[preset_key(name)] = len(merged) - 1
             changes.append({'group': 'presets', 'field': f'preset {name}', 'before': None,
                             'after': 'added: ' + _preset_line(incoming)})
             continue
