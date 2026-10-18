@@ -593,9 +593,10 @@ class TestTheStoredSettingsPresentation:
         group = json.loads(settings_file.read_text())[SETTINGS_ID]
         folder = os.path.join(COMMANDS_DIR, "mcpServer", "resources", "")
         assert group["img_path"] == ns["ICON_FOLDER"] == folder
+        # The fork ships SVG icons, one per Fusion theme token (dev/icons/build_icons.py).
         for size in (16, 32, 64):
-            with open(os.path.join(folder, f"{size}x{size}-normal.png"), "rb") as fh:
-                assert fh.read(8) == b"\x89PNG\r\n\x1a\n"
+            with open(os.path.join(folder, f"{size}x{size}-normal.svg"), encoding="utf-8") as fh:
+                assert fh.read().startswith("<svg")
         assert group["settings"]["allow_execute_api_script"]["label"] == "current label"
         assert group["settings"][endpoint.PORT_SETTING]["default"] == endpoint.DEFAULT_PORT
 

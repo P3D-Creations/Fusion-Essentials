@@ -2,6 +2,8 @@ import adsk.core, adsk.fusion
 import os
 from ...lib import fusion360utils as futil
 from .. import dialog_size
+from .. import fusion_icons
+from ..genPanels import entry as genPanels
 from ... import config
 from ... import shared_state
 from ...timer import Timer, format_timer
@@ -64,12 +66,19 @@ _custom_graphics_group: adsk.fusion.CustomGraphicsGroup = None
 def start():
     global _holes
     _holes = loadHoles()
-    cmd_def = ui.commandDefinitions.addButtonDefinition(CMD_ID, CMD_NAME, CMD_Description, ICON_FOLDER)
+    # Fusion's own Hole icon with this tool's badge, composited from the running install
+    # into the per-user settings folder (never stored in the repo); the bundled icon is the fallback.
+    icon = fusion_icons.native_badged_icon(
+        'solid/hole', os.path.join(ICON_FOLDER, 'badge'),
+        os.path.join(shared_state.get_settings_directory(), 'icons', 'colorHoles'), ICON_FOLDER)
+    cmd_def = ui.commandDefinitions.addButtonDefinition(CMD_ID, CMD_NAME, CMD_Description, icon)
     futil.add_handler(cmd_def.commandCreated, command_created)
     workspace = ui.workspaces.itemById(WORKSPACE_ID)
     panel = workspace.toolbarPanels.itemById(PANEL_ID)
     control = panel.controls.addCommand(cmd_def, COMMAND_BESIDE_ID, False)
     control.isPromoted = IS_PROMOTED
+    # A second button in the add-in's own Design panel, beside its other tools.
+    genPanels.add_command_control(cmd_def, is_promoted=IS_PROMOTED, cam=False)
     futil.add_handler(ui.activeSelectionChanged, active_selection_changed)
 
 def stop():
@@ -82,6 +91,7 @@ def stop():
 
     if command_control:
         command_control.deleteMe()
+    genPanels.remove_command_control(CMD_ID, cam=False)
 
     if command_definition:
         command_definition.deleteMe()

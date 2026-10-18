@@ -73,11 +73,18 @@ ICONS = {
     'commands/addinManager/resources/toggleOn': ('toggle-right', None, ON),
     'commands/addinManager/resources/toggleOff': ('toggle-left', None, NEUTRAL),
     'commands/addinManager/resources/remove': ('trash', None, DANGER),
+    'commands/addinManager/resources/start': ('play', None, ON),
+    'commands/addinManager/resources/stop': ('stop', None, DANGER),
+    'commands/addinManager/resources/restart': ('arrow-clockwise', None, SYSTEM),
     'commands/autoConfigSetup/resources': ('magic-wand', None, CAM),
     'commands/autoNameSetups/resources': ('tag', None, CAM),
     'commands/backupManager/resources': ('clock-counter-clockwise', None, DATA),
-    'commands/cleanChamfer/resources': ('broom', None, DESIGN),
-    'commands/colorHoles/resources': ('paint-bucket', None, DESIGN),
+    'commands/cleanChamfer/resources': ('custom:chamfer', 'broom', DESIGN),
+    # The broom badge alone: composited at runtime onto Fusion's own Chamfer icon (fusion_icons).
+    'commands/cleanChamfer/resources/badge': (None, 'broom', DESIGN),
+    'commands/colorHoles/resources': ('custom:hole', 'paint-bucket', DESIGN),
+    # The paint-bucket badge alone: composited at runtime onto Fusion's own Hole icon.
+    'commands/colorHoles/resources/badge': (None, 'paint-bucket', DESIGN),
     'commands/ncPathRemap/resources': ('folder-simple', 'swap', CAM),
     'commands/updateTools/resources': ('wrench', 'arrows-clockwise', CAM),
     'commands/surfaceOffsetTool/resources': ('stack', None, DESIGN),
@@ -99,6 +106,11 @@ _HOLDER_OUTLINE = (
 )
 
 
+# A chamfered block (front view): the outline, and the chamfer face as a solid accent band.
+_CHAMFER_OUTLINE = 'M40,216V40h112l64,64v112z'
+_CHAMFER_FACE = 'M136,40h16l64,64v16z'
+
+
 def _read_source(name, weight='duotone'):
     path = os.path.join(SOURCE, weight, f'{name}-{weight}.svg')
     with open(path, encoding='utf-8') as f:
@@ -111,6 +123,19 @@ def _inner(svg):
 
 
 def _base_layer(name, outline, accent, fill_opacity):
+    if name == 'custom:chamfer':
+        return (f'<path d="{_CHAMFER_OUTLINE}" fill="{accent}" fill-opacity="{fill_opacity}"/>'
+                f'<path d="{_CHAMFER_FACE}" fill="{accent}"/>'
+                f'<path d="{_CHAMFER_OUTLINE}" fill="none" stroke="{outline}" stroke-width="16" '
+                f'stroke-linejoin="round"/>'
+                f'<path d="M144,40l72,72" fill="none" stroke="{outline}" stroke-width="12"/>')
+    if name == 'custom:hole':
+        # A plate with a counterbored hole, top view: the bore is the accent.
+        return (f'<rect x="32" y="32" width="192" height="192" rx="16" fill="{accent}" '
+                f'fill-opacity="{fill_opacity}" stroke="{outline}" stroke-width="16"/>'
+                f'<circle cx="128" cy="128" r="60" fill="none" stroke="{outline}" stroke-width="12"/>'
+                f'<circle cx="128" cy="128" r="34" fill="{accent}" stroke="{outline}" '
+                f'stroke-width="12"/>')
     if name == 'custom:holder':
         return (f'<path d="{_HOLDER_OUTLINE}" fill="{accent}" fill-opacity="{fill_opacity}" '
                 f'stroke="none"/>'
@@ -139,6 +164,10 @@ def build_svg(spec, theme, size):
     base, badge, accent = spec
     outline = THEMES[theme]
     fill_opacity = '0.7' if theme in DARK_THEMES else '0.5'
+    if base is None:
+        # Badge only - an overlay for a base drawn elsewhere (see fusion_icons.native_badged_icon).
+        return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" '
+                f'viewBox="0 0 256 256">{_badge(badge, accent)}</svg>\n')
     layer = _base_layer(base, outline, accent, fill_opacity)
     if badge:
         # Shrink the base toward the upper-left so the badge sits in clear space, as Fusion does.
