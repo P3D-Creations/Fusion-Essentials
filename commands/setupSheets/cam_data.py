@@ -34,6 +34,7 @@ SetupInfo = _sheet_data_mod.SetupInfo
 ToolInfo = _sheet_data_mod.ToolInfo
 OperationInfo = _sheet_data_mod.OperationInfo
 from . import formatters as _fmt
+from . import tool_json as _tool_json
 format_dim_xyz = _fmt.format_dim_xyz
 detect_units = _fmt.detect_units
 resolve_units = _fmt.resolve_units
@@ -617,138 +618,32 @@ def _read_tool(op, units: str) -> ToolInfo:
         )
         t.cycle_time_seconds = _machining_time(op)
 
-        # --- Holder segments & shaft diameter from toolJson ----------------
-        # op.toolJson gives the full tool definition as a JSON string which
-        # contains the real holder segment profile (far more accurate than
-        # the estimated proportions used when this data is unavailable).
+        # --- Geometry, holder and shaft segments from toolJson -------------
+        # op.toolJson is the full tool definition: real holder and shaft
+        # segment profiles, tip / taper / shoulder geometry and, for a lathe
+        # tool, the insert and holder.  tool_json.apply_tool_json is the one
+        # decoder shared with the tool-library sync UI, so a sheet and a
+        # library preview draw the same tool the same way.
         try:
-            import json as _json
             json_str = getattr(op, "toolJson", None)
             if json_str:
-                tj = _json.loads(json_str)
-                geo_unit = tj.get("unit", "millimeters")
-                to_mm = 25.4 if geo_unit == "inches" else 1.0
-                to_cm = 2.54 if geo_unit == "inches" else 0.1
-
-                # Holder segments — stored as (h_mm, lower_d_mm, upper_d_mm)
-                holder_data = tj.get("holder", {})
-                raw_segs = holder_data.get("segments", [])
-                for seg in raw_segs:
-                    h = seg.get("height", 0) * to_mm
-                    ld = seg.get("lower-diameter", 0) * to_mm
-                    ud = seg.get("upper-diameter", 0) * to_mm
-                    if h > 0:
-                        t.holder_segments.append((h, ld, ud))
-
-                # Shaft segments — same structure as holder.
-                shaft_data = tj.get("shaft", {})
-                raw_shaft_segs = shaft_data.get("segments", [])
-                if raw_shaft_segs:
-                    t.shaft_sections = []  # prefer toolJson over param fallback
-                    for seg in raw_shaft_segs:
-                        h = seg.get("height", 0) * to_mm
-                        ld = seg.get("lower-diameter", 0) * to_mm
-                        ud = seg.get("upper-diameter", 0) * to_mm
-                        if h > 0:
-                            t.shaft_sections.append((h, ld, ud))
-
-                # Tool type from toolJson (authoritative).
-                tj_type = tj.get("type", "")
-                if tj_type:
-                    t.tool_type = tj_type
-
-                # Vendor from toolJson (authoritative if present).
-                tj_vendor = tj.get("vendor", "")
-                if tj_vendor:
-                    t.vendor = tj_vendor
-
-                # Shaft diameter, shoulder, and length below holder
-                geom = tj.get("geometry", {})
-
-                # Corner radius from toolJson RE field (authoritative).
-                re_val = geom.get("RE", None)
-                if re_val is not None:
-                    t.corner_radius = float(re_val) * to_cm
-
-                # Tip/point angle (drills, center drills, countersinks).
-                # Only use toolJson geometry if tool_tipAngle param wasn't found.
-                # SIG = half-angle (degrees); tip-angle = full angle.
-                if t.tip_angle == 0:
-                    sig = geom.get("SIG", 0)
-                    if sig > 0:
-                        t.tip_angle = float(sig) * 2  # full point angle
-                    ta_full = geom.get("tip-angle", 0)
-                    if ta_full > 0 and t.tip_angle == 0:
-                        t.tip_angle = float(ta_full)
-                    csa = geom.get("CSA", 0)
-                    if csa > 0 and t.tip_angle == 0:
-                        t.tip_angle = float(csa)
-
-                # Taper half-angle (chamfer mills, dovetails, tapered, engraving).
-                ta = geom.get("TA", 0)
-                if ta > 0:
-                    t.taper_angle = float(ta)
-                ta2 = geom.get("taper-angle", 0)
-                if ta2 > 0 and t.taper_angle == 0:
-                    t.taper_angle = float(ta2)
-
-                # Tip diameter (dovetail, lollipop, thread mill, etc.).
-                tip_d = geom.get("tip-diameter", 0)
-                if tip_d > 0:
-                    t.tip_diameter = float(tip_d) * to_cm
-                # DC2 is sometimes used for the minor/tip diameter.
-                dc2 = geom.get("DC2", 0)
-                if dc2 > 0 and t.tip_diameter == 0:
-                    t.tip_diameter = float(dc2) * to_cm
-
-                sfdm = geom.get("SFDM", 0)
-                if sfdm > 0:
-                    t.shaft_diameter = sfdm * to_cm  # cm (Fusion internal)
-
-                sh_dia = geom.get("shoulder-diameter", 0)
-                if sh_dia > 0:
-                    t.shoulder_diameter = sh_dia * to_cm
-
-                # Turning-specific toolJson geometry fields.
-                ic_val = geom.get("IC", 0) or geom.get("inscribed-circle-diameter", 0)
-                if ic_val > 0 and t.inscribed_circle == 0:
-                    t.inscribed_circle = float(ic_val) * to_cm
-                nr_val = geom.get("NR", 0) or geom.get("nose-radius", 0)
-                if nr_val > 0 and t.nose_radius == 0:
-                    t.nose_radius = float(nr_val) * to_cm
-                el_val = geom.get("LE", 0) or geom.get("edge-length", 0)
-                if el_val > 0 and t.edge_length == 0:
-                    t.edge_length = float(el_val) * to_cm
-                gw_val = geom.get("GW", 0) or geom.get("groove-width", 0)
-                if gw_val > 0 and t.groove_width == 0:
-                    t.groove_width = float(gw_val) * to_cm
-                sh_len = geom.get("shoulder-length", 0)
-                if sh_len > 0:
-                    t.shoulder_length = sh_len * to_cm
-
-                # Compute length_below_holder from assembly/holder gauge
-                agl = geom.get("assemblyGaugeLength", 0)
-                hgl = holder_data.get("gaugeLength", 0)
-                if agl > 0 and hgl > 0:
-                    lbh_mm = agl - hgl
-                    if lbh_mm > 0:
-                        t.length_below_holder = lbh_mm * to_cm
-
-                # Shaft sections from operation parameters (only if
-                # toolJson didn't already provide segments).
-                if not t.shaft_sections:
-                    try:
-                        seg_h = _get_float(op_p, "tool_shaftSegmentHeight")
-                        seg_ld = _get_float(op_p, "tool_shaftSegmentDiameterLower")
-                        seg_ud = _get_float(op_p, "tool_shaftSegmentDiameterUpper")
-                        if seg_h > 0:
-                            t.shaft_sections.append(
-                                (seg_h * 10, seg_ld * 10, seg_ud * 10)
-                            )
-                    except Exception:
-                        pass
+                _tool_json.apply_tool_json(t, _tool_json.load(json_str))
         except Exception:
             pass
+
+        # Shaft sections from operation parameters (only if toolJson didn't
+        # provide segments).  Parameter values are cm; sections are mm.
+        if not t.shaft_sections:
+            try:
+                seg_h = _get_float(op_p, "tool_shaftSegmentHeight")
+                seg_ld = _get_float(op_p, "tool_shaftSegmentDiameterLower")
+                seg_ud = _get_float(op_p, "tool_shaftSegmentDiameterUpper")
+                if seg_h > 0:
+                    t.shaft_sections.append(
+                        (seg_h * 10, seg_ld * 10, seg_ud * 10)
+                    )
+            except Exception:
+                pass
 
         # --- Angle extraction from parameters (preferred for drills) ------
         # tool_tipAngle is Fusion's authoritative parameter for drill point
@@ -851,7 +746,11 @@ _HOLDER_DESCRIPTIONS = [
 
 
 def _extract_turning_data(t: ToolInfo, tool, op_p: dict, tool_p: dict) -> None:
-    """Populate turning-specific fields on *t* from API attributes and params."""
+    """Populate turning-specific fields on *t* from API attributes and params.
+
+    Values already decoded from ``op.toolJson`` are kept when the API and
+    the parameters have nothing (each lookup ends ``or t.<field>``).
+    """
     # Insert type (enum index → description string).
     try:
         if hasattr(tool, "getInsertType") and callable(tool.getInsertType):
@@ -885,6 +784,7 @@ def _extract_turning_data(t: ToolInfo, tool, op_p: dict, tool_p: dict) -> None:
         or _get_float(tool_p, "tool_inscribedCircleDiameter", "inscribedCircleDiameter")
         or _kw_float(op_p, "inscribedcircle")
         or _kw_float(tool_p, "inscribedcircle")
+        or t.inscribed_circle
     )
 
     # Edge length.
@@ -894,6 +794,7 @@ def _extract_turning_data(t: ToolInfo, tool, op_p: dict, tool_p: dict) -> None:
         or _get_float(tool_p, "tool_edgeLength", "edgeLength")
         or _kw_float(op_p, "edgelength")
         or _kw_float(tool_p, "edgelength")
+        or t.edge_length
     )
 
     # Nose radius (turning-specific, separate from corner_radius).
@@ -903,6 +804,7 @@ def _extract_turning_data(t: ToolInfo, tool, op_p: dict, tool_p: dict) -> None:
         or _get_float(tool_p, "tool_noseRadius", "noseRadius")
         or _kw_float(op_p, "noseradius")
         or _kw_float(tool_p, "noseradius")
+        or t.nose_radius
     )
     if t.nose_radius == 0 and t.corner_radius > 0:
         t.nose_radius = t.corner_radius  # fallback
@@ -914,6 +816,7 @@ def _extract_turning_data(t: ToolInfo, tool, op_p: dict, tool_p: dict) -> None:
         or _get_float(tool_p, "tool_reliefAngle", "reliefAngle")
         or _kw_float(op_p, "reliefangle")
         or _kw_float(tool_p, "reliefangle")
+        or t.relief_angle
     )
 
     # Groove (parting blade) width.
@@ -923,6 +826,7 @@ def _extract_turning_data(t: ToolInfo, tool, op_p: dict, tool_p: dict) -> None:
         or _get_float(tool_p, "tool_grooveWidth", "grooveWidth")
         or _kw_float(op_p, "groovewidth")
         or _kw_float(tool_p, "groovewidth")
+        or t.groove_width
     )
 
     # Thread pitch.
@@ -932,6 +836,7 @@ def _extract_turning_data(t: ToolInfo, tool, op_p: dict, tool_p: dict) -> None:
         or _get_float(tool_p, "tool_pitch", "pitch")
         or _kw_float(op_p, "threadpitch")
         or _kw_float(tool_p, "threadpitch")
+        or t.thread_pitch
     )
 
     # Compensation mode.
@@ -953,6 +858,7 @@ def _extract_turning_data(t: ToolInfo, tool, op_p: dict, tool_p: dict) -> None:
         _safe_int_attr(tool, "compensationOffset")
         or _get_int(op_p, "tool_compensationOffset")
         or _get_int(tool_p, "tool_compensationOffset", "compensationOffset")
+        or t.compensation_offset
     )
 
     # --- Constant Surface Speed (CSS) detection ---

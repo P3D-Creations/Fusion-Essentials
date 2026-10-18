@@ -1,57 +1,101 @@
 """Generate SVG graphics of tool assemblies.
 
-Produces a 2-D profile view of each tool using actual holder segment
-geometry from Fusion 360's ``toolJson`` data when available.  Distinct
-colours are used for each zone:
+Milling / drilling / probing tools
+----------------------------------
+A 2-D side profile, holder at the top and the tip pointing down, drawn to
+scale from the tool's own geometry (``ToolInfo``: Fusion's tool fields plus
+the holder and shaft segments from ``toolJson``).
 
-    holder   (warm gray, real profile from toolJson segments)
-    shaft    (light steel, rendered at correct shaft_diameter)
-    shoulder (medium gray, transition from flute to shaft)
-    flutes   (blue)
-    tip      (shape varies by tool type)
+Every tool is first built as ONE half-outline in millimetres: a list of
+``(z, r)`` points, ``z`` measured up from the tip and ``r`` the radius.  The
+tip shape is type specific (ball, corner radius, tapered cone, dovetail,
+thread teeth, ...); above it the shoulder and then the shaft are generic:
 
-The SVG is self-contained (inline styles, no external refs) and can be
-saved as a standalone .svg file or embedded directly in HTML / markdown.
+    z = 0 .. flute_length        flute zone     (the cutting length)
+    flute_length .. shoulder_len  shoulder zone  (non-cutting reach / neck)
+    shoulder_len .. LBH           shaft zone     (shaft segments, then the
+                                                  shank at shaft_diameter)
 
-Supported tool types (matching Fusion 360 toolJson ``type`` values):
-  flat end mill, ball end mill, bull nose end mill,
-  drill, center drill, spot drill,
-  chamfer mill, face mill, lollipop mill, tapered mill,
-  tap right hand, tap left hand,
-  reamer, boring bar, counter bore, counter sink,
-  thread mill, slot mill, dovetail mill,
-  radius mill, form mill, engrave / engraving cutter,
-  probe, turning general (and other turning variants).
+The outline is mirrored about the axis and cut at those z values into one
+polygon per zone, so each zone gets its own colour, and it is cut at the
+gauge line (length below holder) so the tool never pokes through the holder.
+Shaft segments stack upward from the TOP OF THE SHOULDER (``shoulder_length``)
+and may run past the gauge line into the holder, where they are hidden.  A
+holder much taller than the stickout is drawn only up to a few stickouts and
+ends in a zig-zag break, so a 6 mm tool in a 300 mm assembly stays visible.
+
+Geometry conventions read from Fusion's library data (all measured across a
+library of ~80 real tools, see tests/unit/test_setup_sheet_tool_renderer.py):
+
+- tapered mill: ``diameter`` is the diameter of the taper cone at the tip
+  plane; the cone widens upward at ``taper_angle`` (half angle) and the tip
+  is rounded by ``corner_radius`` (a full ball when the fillet meets the
+  axis).  The cone runs until it reaches ``shoulder_diameter``.
+- dovetail: ``diameter`` is the widest (bottom) diameter; the cutter narrows
+  upward at ``taper_angle``.
+- chamfer mill: a cone from ``tip_diameter`` at ``taper_angle`` (half angle
+  from the axis) up to ``diameter``.
+- center drill: a ``tip_angle`` point on a ``tip_diameter`` pilot of
+  ``tip_length``, then a ``taper_angle`` (INCLUDED angle) countersink cone.
+- radius (corner-rounding) mill: ``diameter`` is the pilot at the tip; a
+  concave ``corner_radius`` arc flares out to ``diameter + 2 * radius``.
+- probe: a ruby ball of ``diameter`` on a stem of ``shaft_diameter``.
+
+Colours (fill, outline) are mid-luminance so each zone reads on a white page
+and on Obsidian's dark theme alike; see ``STYLE``.
+
+Turning tools
+-------------
+Drawn in top view from the toolJson insert (shape, size, nose radius) and
+holder (shank width, head length, cutting width, style, hand) data.
+:func:`render_turning_package_svg` lays out three images side by side, for
+the sheet to place UNDER the tool's table: the insert alone, holder + insert,
+and holder + insert + tool block.  Fusion exposes a tool block only as
+opaque 3-D geometry, so the third slot shows ``ToolInfo.block_image`` (a
+raster captured Fusion-side) when one is set and a labelled placeholder
+otherwise.  A tool tagged ``[solid]`` (see ``tool_json``) is drawn as one
+solid body instead of holder + stand-in insert.
+
+The SVG is self-contained (inline styles, no ids, no external refs) and can
+be saved as a standalone .svg file or embedded directly in HTML / markdown.
 """
 
 from __future__ import annotations
 
+import base64
 import math
 import os
 from typing import TYPE_CHECKING
+from xml.sax.saxutils import escape as _xml_escape
 
-from .formatters import cm_to_mm
+from .formatters import cm_to_mm, format_dim
+from .tool_json import INSERT_ANGLES
 
 if TYPE_CHECKING:
     from .sheet_data import ToolInfo
 
 
 # ---------------------------------------------------------------------------
-# Colour palette
+# Colour palette — (fill, stroke)
 # ---------------------------------------------------------------------------
-_COL_HOLDER      = "#9a9a9a"
-_COL_HOLDER_S    = "#555"
-_COL_SHAFT       = "#c0c0c0"
-_COL_SHAFT_S     = "#666"
-_COL_SHOULDER    = "#b0b0b0"
-_COL_SHOULDER_S  = "#666"
-_COL_FLUTE       = "#4a90d9"
-_COL_FLUTE_S     = "#2b5a8c"
-_COL_TIP         = "#4a90d9"
-_COL_TIP_S       = "#2b5a8c"
-_COL_GAUGE       = "#d32"
-_COL_INSERT      = "#e8c040"
-_COL_INSERT_S    = "#a08020"
+# Fills sit in the middle of the luminance range so a shape keeps its edge
+# against both #ffffff and Obsidian's #1e1e1e; strokes are darker shades of
+# the same hue.  Flute / shoulder / shaft use three clearly separated hues
+# (blue / amber / steel) so the zones read at a glance; the holder is a
+# darker neutral so it never competes with the tool.
+STYLE: dict[str, tuple[str, str]] = {
+    "flute":    ("#3d8fdb", "#1b5591"),
+    "shoulder": ("#e6a532", "#8a5a0a"),
+    "shaft":    ("#aab7c4", "#536170"),
+    "holder":   ("#7b8189", "#3b4046"),
+    "probe":    ("#d93d4f", "#7a1420"),
+    "insert":   ("#e8c040", "#8f6f12"),
+    "solid":    ("#5fb3a6", "#235f56"),
+    "jet":      ("#7b8189", "#3b4046"),
+}
+_COL_GAUGE = "#e5483b"
+_COL_COMP = "#e5483b"
+_STROKE_W = 0.6
 
 
 # ---------------------------------------------------------------------------
@@ -61,6 +105,11 @@ _COL_INSERT_S    = "#a08020"
 def _classify(tool: "ToolInfo") -> str:
     """Return a normalised tool-type key for rendering dispatch."""
     tt = (tool.tool_type or "").lower().strip()
+
+    # Lathe types first: "turning boring" / "turning threading" would
+    # otherwise match the milling "boring" / "thread" keywords below.
+    if tt.startswith("turning"):
+        return "turning"
 
     # Direct matches (order matters — more specific before general).
     _MAP = {
@@ -136,1153 +185,1134 @@ def _classify(tool: "ToolInfo") -> str:
 
 
 # ---------------------------------------------------------------------------
+# Small geometry / SVG helpers
+# ---------------------------------------------------------------------------
+
+def _mm(val_cm) -> float:
+    return cm_to_mm(val_cm) if val_cm else 0.0
+
+
+def _f(v: float) -> str:
+    return f"{v:.2f}".rstrip("0").rstrip(".") if abs(v) < 1e6 else "0"
+
+
+def _svg_open(width: float, height: float, xlink: bool = False) -> str:
+    ns = ' xmlns:xlink="http://www.w3.org/1999/xlink"' if xlink else ""
+    return (f'<svg xmlns="http://www.w3.org/2000/svg"{ns} '
+            f'width="{int(round(width))}" height="{int(round(height))}" '
+            f'viewBox="0 0 {_f(width)} {_f(height)}">')
+
+
+def _polygon(pts, style: str, sw: float = _STROKE_W, fill: bool = True,
+             stroke: bool = True) -> str:
+    f, s = STYLE[style]
+    pts_s = " ".join(f"{_f(x)},{_f(y)}" for x, y in pts)
+    fill_s = f if fill else "none"
+    stroke_s = (f'stroke="{s}" stroke-width="{_f(sw)}" stroke-linejoin="round"'
+                if stroke else 'stroke="none"')
+    return f'<polygon fill="{fill_s}" {stroke_s} points="{pts_s}"/>'
+
+
+def _line(x1, y1, x2, y2, colour, sw=0.6, dash: str = "") -> str:
+    d = f' stroke-dasharray="{dash}"' if dash else ""
+    return (f'<line stroke="{colour}" stroke-width="{_f(sw)}"{d} '
+            f'x1="{_f(x1)}" y1="{_f(y1)}" x2="{_f(x2)}" y2="{_f(y2)}"/>')
+
+
+def _clip_z(pts, a: float, b: float) -> list:
+    """Return the part of a z-monotonic outline with ``a <= z <= b``.
+
+    Crossings are interpolated.  Where the outline steps sideways exactly on
+    a boundary (several points sharing that z), only the innermost point of
+    the step is kept on each side, so the zone above and the zone below meet
+    on a single edge instead of overlapping.
+    """
+    out: list = []
+    prev = None
+    for p in pts:
+        if prev is not None and p[0] > prev[0]:
+            for zc in (a, b):
+                if prev[0] < zc < p[0]:
+                    t = (zc - prev[0]) / (p[0] - prev[0])
+                    out.append((zc, prev[1] + (p[1] - prev[1]) * t))
+        if a - 1e-9 <= p[0] <= b + 1e-9:
+            out.append(p)
+        prev = p
+    while len(out) > 1 and abs(out[0][0] - a) < 1e-9 and abs(out[1][0] - a) < 1e-9:
+        out.pop(0)
+    while len(out) > 1 and abs(out[-1][0] - b) < 1e-9 and abs(out[-2][0] - b) < 1e-9:
+        out.pop()
+    return out
+
+
+def _monotonic(pts) -> list:
+    """Force z to be non-decreasing and r non-negative (defensive cleanup)."""
+    out = []
+    z_prev = -1e18
+    for z, r in pts:
+        z = max(z, z_prev)
+        out.append((z, max(r, 0.0)))
+        z_prev = z
+    return out
+
+
+def _hull(points) -> list:
+    """Convex hull (monotone chain), counter-clockwise."""
+    pts = sorted(set((round(x, 6), round(y, 6)) for x, y in points))
+    if len(pts) < 3:
+        return pts
+
+    def cross(o, a, b):
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    lower, upper = [], []
+    for p in pts:
+        while len(lower) >= 2 and cross(lower[-2], lower[-1], p) <= 0:
+            lower.pop()
+        lower.append(p)
+    for p in reversed(pts):
+        while len(upper) >= 2 and cross(upper[-2], upper[-1], p) <= 0:
+            upper.pop()
+        upper.append(p)
+    return lower[:-1] + upper[:-1]
+
+
+def _clip_rect(poly, x0, y0, x1, y1) -> list:
+    """Sutherland-Hodgman clip of a polygon to an axis-aligned rectangle."""
+    def clip(pts, inside, inter):
+        out = []
+        for i, cur in enumerate(pts):
+            prev = pts[i - 1]
+            if inside(cur):
+                if not inside(prev):
+                    out.append(inter(prev, cur))
+                out.append(cur)
+            elif inside(prev):
+                out.append(inter(prev, cur))
+        return out
+
+    def ix(xc):
+        return lambda p, q: (xc, p[1] + (q[1] - p[1]) * (xc - p[0]) / ((q[0] - p[0]) or 1e-12))
+
+    def iy(yc):
+        return lambda p, q: (p[0] + (q[0] - p[0]) * (yc - p[1]) / ((q[1] - p[1]) or 1e-12), yc)
+
+    pts = list(poly)
+    for inside, inter in (
+        (lambda p: p[0] >= x0, ix(x0)), (lambda p: p[0] <= x1, ix(x1)),
+        (lambda p: p[1] >= y0, iy(y0)), (lambda p: p[1] <= y1, iy(y1)),
+    ):
+        if not pts:
+            break
+        pts = clip(pts, inside, inter)
+    return pts
+
+
+def _circle_pts(cx, cy, r, n=48) -> list:
+    return [(cx + r * math.cos(2 * math.pi * i / n),
+             cy + r * math.sin(2 * math.pi * i / n)) for i in range(n)]
+
+
+# ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
 
-def render_tool_svg(tool: "ToolInfo", height_px: int = 200) -> str:
-    """Return an SVG string depicting the tool assembly profile."""
+def render_tool_svg(tool: "ToolInfo", height_px: int = 200,
+                    max_width_px: int | None = None) -> str:
+    """Return an SVG string depicting the tool assembly.
 
-    # Turning / lathe tools have a fundamentally different geometry
-    # (rectangular shank + indexable insert) — use a dedicated renderer
-    # that bypasses the cylindrical holder→shaft→shoulder→flutes pipeline.
-    # Check the is_turning_tool flag FIRST because _classify() keyword
-    # fallbacks can mis-match turning sub-types (e.g. "turning boring"
-    # matches "boring" → milling boring bar, "turning threading" matches
-    # "thread" → thread mill).
-    if getattr(tool, 'is_turning_tool', False):
-        return _render_turning_svg(tool, height_px)
+    *height_px* is the target height; a wide tool (face mill, slot cutter)
+    is fitted into *max_width_px* (default 1.25 x height) instead and comes
+    out shorter.  A turning tool returns its holder + insert view (the
+    middle image of :func:`render_turning_package_svg`).
+    """
+    max_w = max_width_px or int(height_px * 1.25)
+
+    # Check the is_turning_tool flag FIRST: _classify() keyword fallbacks
+    # would mis-match "turning boring" as a milling boring bar and
+    # "turning threading" as a thread mill.
+    if getattr(tool, "is_turning_tool", False) or _classify(tool) == "turning":
+        model = _turning_model(tool)
+        return _render_turning_view(model, height_px, max_w)
 
     kind = _classify(tool)
-    if kind == "turning":
-        return _render_turning_svg(tool, height_px)
-
-    # Holder-only and jet/laser/waterjet/plasma tools use simplified
-    # renderers since they have no standard cutting geometry.
     if kind == "holder_only":
-        return _render_holder_only_svg(tool, height_px)
+        return _render_holder_only_svg(tool, height_px, max_w)
     if kind == "jet":
-        return _render_jet_svg(tool, height_px)
+        return _render_jet_svg(tool, height_px, max_w)
+    return _render_milling_svg(tool, kind, height_px, max_w)
 
-    dia = max(cm_to_mm(tool.diameter), 1.0)
-    flute_len = max(cm_to_mm(tool.flute_length), 0.5)
-    cr = cm_to_mm(tool.corner_radius)
-    shaft_dia = cm_to_mm(tool.shaft_diameter) if tool.shaft_diameter else dia
-    shoulder_dia = cm_to_mm(tool.shoulder_diameter) if getattr(tool, 'shoulder_diameter', 0) else dia
-    shoulder_len = cm_to_mm(tool.shoulder_length) if getattr(tool, 'shoulder_length', 0) else 0
-    tip_dia = cm_to_mm(tool.tip_diameter) if getattr(tool, 'tip_diameter', 0) else 0
 
-    # Stickout = length below holder (tool portion visible below holder).
-    stickout = cm_to_mm(tool.length_below_holder) if tool.length_below_holder else 0
-    if stickout < flute_len:
-        stickout = flute_len + 2.0
+# ---------------------------------------------------------------------------
+# Milling: geometry
+# ---------------------------------------------------------------------------
 
-    # Shaft sections (if provided from toolJson or params).
-    shaft_sections = list(tool.shaft_sections) if getattr(tool, 'shaft_sections', None) else []
+class _Geo:
+    """The tool's dimensions in millimetres, with Fusion's gaps filled."""
 
-    # Shoulder height: from toolJson shoulder-length or body_length - fluteLen.
-    # When shaft sections define the upper geometry, skip the body_length
-    # fallback — body_length often includes the shaft and would create a
-    # massive false taper that swallows the shaft section space.
-    if shoulder_len > 0:
-        shoulder_h = max(shoulder_len - flute_len, 0)
-    elif shaft_sections:
-        shoulder_h = 0
+    def __init__(self, tool: "ToolInfo", kind: str):
+        self.kind = kind
+        self.D = max(_mm(tool.diameter), 0.0)
+        if self.D <= 0:
+            self.D = 1.0
+        self.R = self.D / 2
+        self.LCF = _mm(tool.flute_length)
+        self.RE = max(_mm(tool.corner_radius), 0.0)
+        self.SFDM = _mm(tool.shaft_diameter) or self.D
+        self.tipD = _mm(getattr(tool, "tip_diameter", 0))
+        self.tipL = _mm(getattr(tool, "tip_length", 0))
+        self.shD = _mm(getattr(tool, "shoulder_diameter", 0))
+        self.shL = _mm(getattr(tool, "shoulder_length", 0))
+        self.DCX = _mm(getattr(tool, "max_diameter", 0))
+        self.TA = float(getattr(tool, "taper_angle", 0) or 0)
+        self.SIG = float(getattr(tool, "tip_angle", 0) or 0)
+        self.TP = _mm(getattr(tool, "thread_pitch", 0))
+        self.thread_angle = float(getattr(tool, "thread_profile_angle", 0) or 0) or 60.0
+        self.profile = list(getattr(tool, "form_profile", None) or [])
+        self.OAL = _mm(tool.overall_length)
+        self.LBH = _mm(tool.length_below_holder)
+        if self.LCF <= 0:
+            self.LCF = min(self.D, self.LBH) if self.LBH > 0 else self.D
+        if self.shL < self.LCF:
+            self.shL = self.LCF
+        self.shaft_sections = [tuple(s) for s in (tool.shaft_sections or []) if s[0] > 0]
+        self.holder = [tuple(s) for s in (tool.holder_segments or []) if s[0] > 0]
+
+
+def _fillet_corner(r_side: float, re: float, n: int = 10) -> list:
+    """Bottom corner rounded by *re* between the flat end and a straight side."""
+    re = min(max(re, 0.0), r_side)
+    if re <= 1e-9:
+        return [(0.0, r_side)]
+    return [(re - re * math.cos(math.pi / 2 * i / n),
+             r_side - re + re * math.sin(math.pi / 2 * i / n)) for i in range(n + 1)]
+
+
+def _cone(r_tip: float, r_top: float, half_angle_deg: float, z0: float = 0.0) -> list:
+    """A cone from *r_tip* at *z0* widening to *r_top* at *half_angle_deg*."""
+    if half_angle_deg >= 89.5 or r_top <= r_tip:
+        return [(z0, r_tip), (z0, r_top)]
+    h = (r_top - r_tip) / math.tan(math.radians(half_angle_deg))
+    return [(z0, r_tip), (z0 + h, r_top)]
+
+
+def _head(g: _Geo) -> tuple[list, float | None]:
+    """Type-specific tip outline ``[(z, r), ...]`` and an optional override
+    for the shoulder radius (for tools whose neck is not ``min(D, SFDM)``)."""
+    k, R, LCF, RE = g.kind, g.R, g.LCF, g.RE
+
+    if k == "ball":
+        return _fillet_corner(R, R) + [(LCF, R)], None
+    if k in ("bull", "flat", "form"):
+        if k == "form" and len(g.profile) >= 2:
+            return _monotonic(g.profile), None
+        return _fillet_corner(R, RE) + [(LCF, R)], None
+
+    if k in ("drill",):
+        return _cone(0.0, R, (g.SIG or 118) / 2) + [(LCF, R)], None
+    if k == "spot_drill":
+        return _cone(min(g.tipD / 2, R), R, (g.SIG or 90) / 2) + [(LCF, R)], None
+    if k == "countersink":
+        return _cone(min(g.tipD / 2, R), R, (g.SIG or 90) / 2) + [(LCF, R)], None
+    if k == "center_drill":
+        rp = g.tipD / 2 if 0 < g.tipD < g.D else R * 0.4
+        lp = g.tipL if g.tipL > 0 else rp * 2.5
+        pts = _cone(0.0, rp, (g.SIG or 118) / 2)
+        z = max(pts[-1][0], lp)
+        pts.append((z, rp))
+        pts += _cone(rp, R, (g.TA or 60) / 2, z)[1:]
+        return pts + [(LCF, R)], None
+    if k in ("chamfer", "engrave"):
+        r_tip = g.tipD / 2 if 0 < g.tipD < g.D else 0.0
+        return _cone(r_tip, R, g.TA or 45) + [(LCF, R)], None
+
+    if k == "dovetail":
+        half = math.radians(g.TA or 45)
+        r_bot = g.tipD / 2 if 0 < g.tipD <= g.D else R
+        pts = [(0.0, r_bot)]
+        if r_bot < R:
+            pts.append((R - r_bot, R))
+        z_w = pts[-1][0]
+        r_top = max(R - max(LCF - z_w, 0) * math.tan(half), R * 0.1)
+        pts.append((max(LCF, z_w), r_top))
+        return pts, (g.shD / 2 if g.shD > 0 else r_top)
+
+    if k == "tapered":
+        return _tapered_head(g)
+
+    if k == "face":
+        r_tip = g.tipD / 2 if 0 < g.tipD < g.D else max(R - RE, 0.0)
+        pts = _fillet_corner(R, R - r_tip)
+        rx = g.DCX / 2 if g.DCX > g.D else R
+        if rx > R:
+            pts += _cone(R, rx, g.TA or 45, pts[-1][0])[1:]
+        pts.append((max(LCF, pts[-1][0]), rx))
+        return pts, (g.shD / 2 if g.shD > 0 else rx)
+
+    if k == "lollipop":
+        neck = (g.shD / 2 if 0 < g.shD < g.D
+                else g.SFDM / 2 if 0 < g.SFDM < g.D else R * 0.5)
+        phi_end = math.pi - math.asin(min(neck / R, 1.0))
+        n = 24
+        pts = [(R - R * math.cos(phi_end * i / n), R * math.sin(phi_end * i / n))
+               for i in range(n + 1)]
+        return pts, neck
+
+    if k == "slot":
+        return _fillet_corner(R, RE) + [(LCF, R)], None
+
+    if k == "radius":
+        n = 12
+        pts = [(RE * math.sin(math.pi / 2 * i / n),
+                R + RE - RE * math.cos(math.pi / 2 * i / n)) for i in range(n + 1)]
+        if LCF > RE:
+            pts.append((LCF, R + RE))
+        return pts, (g.shD / 2 if g.shD > 0 else R + RE)
+
+    if k == "thread":
+        return _thread_head(g), None
+    if k == "tap":
+        return _tap_head(g), None
+
+    if k == "reamer":
+        ch = min(0.06 * g.D, LCF * 0.1)
+        return [(0.0, R - ch), (ch, R), (LCF, R)], None
+    if k == "counterbore":
+        if 0 < g.tipD < g.D and g.tipL > 0:
+            rp = g.tipD / 2
+            return [(0.0, rp), (g.tipL, rp), (g.tipL, R), (max(LCF, g.tipL), R)], None
+        return [(0.0, R), (LCF, R)], None
+    if k == "boring":
+        rb = g.SFDM / 2 if 0 < g.SFDM < g.D else R * 0.6
+        return [(0.0, rb), (LCF, rb)], rb
+    if k == "probe":
+        stem = g.SFDM / 2 if 0 < g.SFDM < g.D else R * 0.5
+        return [(R, stem)], stem
+
+    return _fillet_corner(R, RE) + [(LCF, R)], None
+
+
+def _tapered_head(g: _Geo) -> tuple[list, float | None]:
+    """Tapered mill: cone of half angle TA whose extension has diameter D at
+    the tip plane, tip rounded by RE, running up to the shoulder diameter."""
+    if g.TA <= 0:
+        return _fillet_corner(g.R, g.RE) + [(g.LCF, g.R)], None
+    th = math.radians(g.TA)
+    r0, re = g.R, g.RE
+    xc = max(r0 + re * math.tan(th) - re / math.cos(th), 0.0)
+    if re > 0:
+        phi_end = math.pi / 2 - th
+        n = 12
+        pts = [(re - re * math.cos(phi_end * i / n), xc + re * math.sin(phi_end * i / n))
+               for i in range(n + 1)]
     else:
-        body_len_mm = cm_to_mm(tool.body_length) if tool.body_length else flute_len
-        shoulder_h = max(body_len_mm - flute_len, 0)
+        pts = [(0.0, r0)]
+    sr = g.shD / 2 if g.shD > 0 else r0 + g.LCF * math.tan(th)
+    z_c = (sr - r0) / math.tan(th)
+    z_c = min(max(z_c, pts[-1][0]), max(g.shL, g.LCF))
+    pts.append((z_c, r0 + z_c * math.tan(th)))
+    return pts, max(sr, pts[-1][1]) if g.shD <= 0 else sr
 
-    # Shaft height = stickout minus flutes minus shoulder.
-    remaining_shaft = max(stickout - flute_len - shoulder_h, 0)
 
-    # Holder segments.
-    has_holder = bool(tool.holder_segments)
-    holder_segs = list(tool.holder_segments) if has_holder else []
-    holder_h = sum(s[0] for s in holder_segs)
+def _thread_head(g: _Geo) -> list:
+    """Thread mill: V teeth of pitch TP between the major and minor radius."""
+    R, P = g.R, g.TP
+    depth = (P / 2) / math.tan(math.radians(g.thread_angle / 2)) if P > 0 else 0
+    r_min = max(R - depth, R * 0.15)
+    n = int(round(g.LCF / P)) if P > 0 else 0
+    if n < 1 or n > 80:
+        return [(0.0, R), (g.LCF, R)]
+    pts = [(0.0, r_min)]
+    for i in range(n):
+        pts += [(i * P + P / 2, R), ((i + 1) * P, r_min)]
+    if n * P < g.LCF:
+        pts.append((g.LCF, r_min))
+    return pts
 
-    # Compute total height.
-    # Shaft sections represent real geometry — never scale them.
-    # If LBH leaves more space than defined sections fill, a gap-fill
-    # cylinder is drawn at the topmost section diameter (see below).
-    if shaft_sections:
-        shaft_total = sum(s[0] for s in shaft_sections)
-        gap_fill_h = max(remaining_shaft - shaft_total, 0)
-        visible_shaft_h = shaft_total + gap_fill_h
-    else:
-        shaft_total = 0
-        gap_fill_h = 0
-        visible_shaft_h = remaining_shaft
 
-    tool_h = flute_len + shoulder_h + visible_shaft_h
-    total_h = tool_h + (holder_h if has_holder else 2) + 4  # 4px padding
+def _tap_head(g: _Geo) -> list:
+    """Tap: chamfered lead, then thread teeth between major and minor radius."""
+    R, P, L = g.R, g.TP, g.LCF
+    if P <= 0:
+        P = max(g.D * 0.15, 0.2)
+    depth = min(0.6 * P, R * 0.25)
+    r_min = R - depth
+    lead = min(3 * P, L * 0.3)
+    pts = [(0.0, max(r_min - depth, R * 0.5)), (lead, R)]
+    n = int((L - lead) / P)
+    if 1 <= n <= 80:
+        for i in range(n):
+            z = lead + i * P
+            pts += [(z + P / 2, r_min), (z + P, R)]
+    pts.append((L, R))
+    return pts
 
-    # Maximum width — include dovetail/lollipop expansion.
-    max_w = max(dia, shaft_dia, shoulder_dia, tip_dia)
-    kind = _classify(tool)
-    if kind == "dovetail":
-        taper = getattr(tool, 'taper_angle', 0) or 45
-        bot_hw = dia / 2 + flute_len * math.tan(math.radians(taper))
-        if tip_dia > 0:
-            bot_hw = tip_dia / 2
-        max_w = max(max_w, bot_hw * 2)
-    for s in holder_segs:
-        max_w = max(max_w, s[1], s[2])
 
-    scale = height_px / total_h
-    width_px = max(int(max_w * scale) + 24, 60)
-    cx = width_px / 2
+def _tool_outline(g: _Geo, z_top: float) -> tuple[list, list]:
+    """Full half-outline from the tip to *z_top*, plus overlay shapes."""
+    head, shoulder_override = _head(g)
+    pts = list(head)
+    z, r = pts[-1]
 
-    parts: list[str] = []
-    parts.append(
-        f'<svg xmlns="http://www.w3.org/2000/svg" '
-        f'width="{width_px}" height="{height_px}" '
-        f'viewBox="0 0 {width_px} {height_px}">'
-    )
+    shoulder_r = shoulder_override
+    if shoulder_r is None:
+        shoulder_r = (g.shD if g.shD > 0 else min(g.D, g.SFDM)) / 2
+    if z < g.shL:
+        if abs(shoulder_r - r) > 1e-9:
+            pts.append((z, shoulder_r))
+        pts.append((g.shL, shoulder_r))
+        z, r = g.shL, shoulder_r
 
-    y = 2 * scale
+    shank_r = g.SFDM / 2
+    if g.shaft_sections:
+        for h, ld, ud in g.shaft_sections:
+            pts.append((z, ld / 2))
+            z += h
+            pts.append((z, ud / 2))
+        r = pts[-1][1]
+        if z < z_top:
+            pts.append((z, shank_r))
+    elif abs(shank_r - r) > 1e-9 and z < z_top:
+        # No segments: a 45 degree transition from the neck to the shank.
+        z += abs(shank_r - r)
+        pts.append((z, shank_r))
+    if pts[-1][0] < z_top:
+        pts.append((z_top, pts[-1][1]))
 
-    # ---- Holder ----
+    overlays = []
+    if g.kind == "probe":
+        overlays.append(("circle", (g.R, 0.0, g.R), "probe"))
+    if g.kind == "boring":
+        rb = head[0][1]
+        w = (g.R - rb) + rb * 0.3
+        h = min(g.LCF, w * 0.7) if g.LCF > 0 else w * 0.7
+        overlays.append(("poly", [(0.0, g.R), (0.0, g.R - w), (h, g.R - w),
+                                  (h, g.R - w * 0.3)], "insert"))
+    return _clip_z(_monotonic(pts), 0.0, z_top), overlays
+
+
+def _holder_outline(segs, z0: float) -> list:
+    pts = []
+    z = z0
+    for h, ld, ud in segs:
+        pts.append((z, ld / 2))
+        z += h
+        pts.append((z, ud / 2))
+    return pts
+
+
+def _zone_polygon(pts) -> list:
+    """Mirror a half-outline into a closed polygon in (z, x) coordinates."""
+    if not pts:
+        return []
+    return [(z, r) for z, r in pts] + [(z, -r) for z, r in reversed(pts)]
+
+
+# ---------------------------------------------------------------------------
+# Milling: drawing
+# ---------------------------------------------------------------------------
+
+def _render_milling_svg(tool: "ToolInfo", kind: str, height_px: int, max_w: int) -> str:
+    g = _Geo(tool, kind)
+    has_holder = bool(g.holder)
+
+    # How much tool is visible: up to the gauge line with a holder, else
+    # the whole tool (with the gauge line marked when it falls short).
+    lbh = g.LBH if g.LBH > 0 else max(g.OAL, g.shL)
+    z_top = lbh if has_holder else max(g.OAL, lbh)
+    outline, overlays = _tool_outline(g, z_top)
+
+    holder_pts, truncated = [], False
     if has_holder:
-        y = _draw_holder(parts, holder_segs, scale, cx, y)
+        full = _holder_outline(g.holder, lbh)
+        tool_w = max([r for _, r in outline] + [g.R]) * 2
+        visible = max(1.8 * lbh, 1.2 * tool_w)
+        z_cap = lbh + visible
+        truncated = full[-1][0] > z_cap + 1e-6
+        holder_pts = _clip_z(full, lbh, z_cap) if truncated else full
 
-    # ---- Gauge line ----
-    gl_w = max_w * scale / 2 + 4
-    parts.append(
-        f'<line stroke="{_COL_GAUGE}" stroke-width="0.6" stroke-dasharray="3,2" '
-        f'x1="{cx - gl_w:.1f}" y1="{y:.1f}" '
-        f'x2="{cx + gl_w:.1f}" y2="{y:.1f}"/>'
-    )
+    z_vis = holder_pts[-1][0] if holder_pts else z_top
+    r_max = max([r for _, r in outline] + [r for _, r in holder_pts] + [g.R, 0.5])
+    for kind_o, data, _ in overlays:
+        if kind_o == "poly":
+            r_max = max(r_max, max(abs(x) for _, x in data))
 
-    # ---- Shaft ----
-    if shaft_sections:
-        # If LBH leaves space above the defined sections, fill the gap
-        # with a plain cylinder at tool_shaftDiameter.
-        if gap_fill_h > 0:
-            y = _draw_plain_shaft(parts, shaft_dia, gap_fill_h, scale, cx, y)
-        y = _draw_shaft_sections(parts, shaft_sections, scale, cx, y)
-    elif remaining_shaft > 0:
-        y = _draw_plain_shaft(parts, shaft_dia, remaining_shaft, scale, cx, y)
+    pad = 6.0
+    scale = min((height_px - 2 * pad) / max(z_vis, 1e-6),
+                (max_w - 2 * pad) / (2 * r_max))
+    width = max(2 * r_max * scale + 2 * pad, 40.0)
+    height = z_vis * scale + 2 * pad
+    cx = width / 2
+    y_tip = pad + z_vis * scale
 
-    # ---- Shoulder ----
-    if shoulder_h > 0:
-        # When shaft sections exist, the shoulder top connects at the
-        # bottom shaft section's lower diameter, not at shaft_dia.
-        if shaft_sections:
-            shoulder_top = shaft_sections[0][1]   # bottom seg lower_d
+    def px(z, x):
+        return (cx + x * scale, y_tip - z * scale)
+
+    parts = [_svg_open(width, height)]
+
+    zones = [("flute", 0.0, g.LCF), ("shoulder", g.LCF, g.shL), ("shaft", g.shL, z_top)]
+    for style, a, b in zones:
+        if b - a <= 1e-9:
+            continue
+        seg = _clip_z(outline, a, b)
+        if len(seg) < 2:
+            continue
+        if kind == "probe":
+            style = "shaft"
+        poly = _zone_polygon(seg)
+        parts.append(_polygon([px(z, x) for z, x in poly], style))
+
+    if kind in ("thread", "tap") and _thread_head_is_plain(g):
+        parts += _hatch(g, px)
+
+    for kind_o, data, style in overlays:
+        if kind_o == "circle":
+            zc, xc, rr = data
+            x, y = px(zc, xc)
+            f, s = STYLE[style]
+            parts.append(f'<circle fill="{f}" stroke="{s}" stroke-width="{_STROKE_W}" '
+                         f'cx="{_f(x)}" cy="{_f(y)}" r="{_f(rr * scale)}"/>')
         else:
-            shoulder_top = shaft_dia
+            parts.append(_polygon([px(z, x) for z, x in data], style))
 
-        # For tool types whose cutting section handles its own width
-        # transition (e.g. slot mills have a narrow neck then a wide
-        # disc; lollipop mills have a neck then a ball), the shoulder
-        # must connect at the neck diameter, not the cutting diameter.
-        if kind in ("slot", "lollipop"):
-            shoulder_bot = cm_to_mm(tool.shaft_diameter) if tool.shaft_diameter else dia * 0.5
-        else:
-            shoulder_bot = dia
+    if holder_pts:
+        poly = _zone_polygon(holder_pts)
+        if truncated:
+            poly = _with_break(holder_pts, scale)
+        parts.append(_polygon([px(z, x) for z, x in poly], "holder"))
 
-        y = _draw_shoulder(parts, shoulder_top, shoulder_bot, shoulder_h, scale, cx, y)
-
-    # ---- Flutes / cutting portion (type-specific) ----
-    _draw_cutting(parts, kind, tool, dia, flute_len, cr, tip_dia, scale, cx, y)
+    if has_holder or z_top - lbh > 1e-6:
+        gl = r_max * scale + 4
+        _, yg = px(lbh, 0)
+        parts.append(_line(cx - gl, yg, cx + gl, yg, _COL_GAUGE, 0.8, "3,2"))
 
     parts.append("</svg>")
     return "\n".join(parts)
 
 
-# ---------------------------------------------------------------------------
-# Drawing helpers — upper assembly (shared across all tool types)
-# ---------------------------------------------------------------------------
-
-def _draw_holder(parts: list[str], holder_segs, scale, cx, y) -> float:
-    for h_mm, lower_d, upper_d in reversed(holder_segs):
-        sh = h_mm * scale
-        if sh < 0.15:
-            y += sh
-            continue
-        tw = upper_d * scale / 2
-        bw = lower_d * scale / 2
-        parts.append(
-            f'<polygon fill="{_COL_HOLDER}" stroke="{_COL_HOLDER_S}" stroke-width="0.5" '
-            f'points="{cx - tw:.1f},{y:.1f} {cx + tw:.1f},{y:.1f} '
-            f'{cx + bw:.1f},{y + sh:.1f} {cx - bw:.1f},{y + sh:.1f}"/>'
-        )
-        y += sh
-    return y
+def _thread_head_is_plain(g: _Geo) -> bool:
+    """True when the teeth were too fine (or the pitch unknown) to draw."""
+    P = g.TP
+    if g.kind == "thread":
+        n = int(round(g.LCF / P)) if P > 0 else 0
+        return n < 1 or n > 80
+    P = P if P > 0 else max(g.D * 0.15, 0.2)
+    n = int((g.LCF - min(3 * P, g.LCF * 0.3)) / P)
+    return not 1 <= n <= 80
 
 
-def _draw_shaft_sections(parts, shaft_sections, scale, cx, y) -> float:
-    # Shaft segments use the same bottom-to-top convention as holder
-    # segments in toolJson (index 0 = nearest shoulder/cutting end,
-    # last index = nearest holder).  Reverse to draw top-down.
-    for sh_h, sh_ld, sh_ud in reversed(shaft_sections):
-        if sh_h <= 0:
-            continue
-        seg_h_px = sh_h * scale
-        tw = sh_ud * scale / 2
-        bw = sh_ld * scale / 2
-        parts.append(
-            f'<polygon fill="{_COL_SHAFT}" stroke="{_COL_SHAFT_S}" stroke-width="0.5" '
-            f'points="{cx - tw:.1f},{y:.1f} {cx + tw:.1f},{y:.1f} '
-            f'{cx + bw:.1f},{y + seg_h_px:.1f} {cx - bw:.1f},{y + seg_h_px:.1f}"/>'
-        )
-        y += seg_h_px
-    return y
+def _hatch(g: _Geo, px) -> list:
+    """Thread lines across the flutes when individual teeth are too fine."""
+    out = []
+    n = 8
+    for i in range(1, n):
+        z = g.LCF * i / n
+        x1, y = px(z, -g.R)
+        x2, _ = px(z, g.R)
+        out.append(_line(x1, y, x2, y, STYLE["flute"][1], 0.4))
+    return out
 
 
-def _draw_plain_shaft(parts, shaft_dia, height_mm, scale, cx, y) -> float:
-    sw = shaft_dia * scale / 2
-    sh_px = height_mm * scale
-    parts.append(
-        f'<rect fill="{_COL_SHAFT}" stroke="{_COL_SHAFT_S}" stroke-width="0.5" '
-        f'x="{cx - sw:.1f}" y="{y:.1f}" '
-        f'width="{sw * 2:.1f}" height="{sh_px:.1f}"/>'
-    )
-    return y + sh_px
-
-
-def _draw_shoulder(parts, shaft_dia, flute_dia, shoulder_h, scale, cx, y) -> float:
-    sw_top = shaft_dia * scale / 2
-    sw_bot = flute_dia * scale / 2
-    sh2 = shoulder_h * scale
-    parts.append(
-        f'<polygon fill="{_COL_SHOULDER}" stroke="{_COL_SHOULDER_S}" stroke-width="0.5" '
-        f'points="{cx - sw_top:.1f},{y:.1f} {cx + sw_top:.1f},{y:.1f} '
-        f'{cx + sw_bot:.1f},{y + sh2:.1f} {cx - sw_bot:.1f},{y + sh2:.1f}"/>'
-    )
-    return y + sh2
+def _with_break(half, scale: float) -> list:
+    """Holder polygon whose top edge is a zig-zag break line."""
+    z_t = half[-1][0]
+    r_r = half[-1][1]
+    amp = 2.5 / scale
+    n = max(4, int(2 * r_r * scale / 6))
+    zig = []
+    for i in range(n + 1):
+        x = r_r - 2 * r_r * i / n
+        zig.append((z_t - (amp if i % 2 else 0.0), x))
+    right = [(z, r) for z, r in half]
+    left = [(z, -r) for z, r in reversed(half)]
+    return right + zig[1:-1] + left
 
 
 # ---------------------------------------------------------------------------
-# Drawing helpers — cutting portion (type-specific)
+# Holder-only and jet renderers
 # ---------------------------------------------------------------------------
 
-def _draw_cutting(parts, kind, tool, dia, flute_len, cr, tip_dia, scale, cx, y):
-    """Dispatch to the correct cutting-profile renderer."""
-    dispatch = {
-        "flat":         _cut_flat,
-        "ball":         _cut_ball,
-        "bull":         _cut_bull,
-        "drill":        _cut_drill,
-        "center_drill": _cut_drill,
-        "spot_drill":   _cut_drill,
-        "chamfer":      _cut_chamfer,
-        "countersink":  _cut_countersink,
-        "dovetail":     _cut_dovetail,
-        "tapered":      _cut_tapered,
-        "face":         _cut_face,
-        "lollipop":     _cut_lollipop,
-        "thread":       _cut_thread,
-        "slot":         _cut_slot,
-        "radius":       _cut_radius,
-        "form":         _cut_flat,
-        "counterbore":  _cut_counterbore,
-        "reamer":       _cut_reamer,
-        "boring":       _cut_boring,
-        "tap":          _cut_tap,
-        "engrave":      _cut_engrave,
-        "probe":        _cut_probe,
-    }
-    fn = dispatch.get(kind, _cut_flat)
-    fn(parts, tool, dia, flute_len, cr, tip_dia, scale, cx, y)
-
-
-# ---- Flat end mill ----
-def _cut_flat(parts, tool, dia, flute_len, cr, tip_dia, scale, cx, y):
-    fw = dia * scale / 2
-    fh = flute_len * scale
-    parts.append(
-        f'<rect fill="{_COL_FLUTE}" stroke="{_COL_FLUTE_S}" stroke-width="0.5" '
-        f'x="{cx - fw:.1f}" y="{y:.1f}" '
-        f'width="{fw * 2:.1f}" height="{fh:.1f}"/>'
-    )
-
-
-# ---- Ball end mill ----
-def _cut_ball(parts, tool, dia, flute_len, cr, tip_dia, scale, cx, y):
-    fw = dia * scale / 2
-    fh = flute_len * scale
-    rect_h = max(fh - fw, 0)
-    parts.append(
-        f'<rect fill="{_COL_FLUTE}" stroke="{_COL_FLUTE_S}" stroke-width="0.5" '
-        f'x="{cx - fw:.1f}" y="{y:.1f}" '
-        f'width="{fw * 2:.1f}" height="{rect_h:.1f}"/>'
-    )
-    arc_y = y + rect_h
-    parts.append(
-        f'<path fill="{_COL_FLUTE}" stroke="{_COL_FLUTE_S}" stroke-width="0.5" '
-        f'd="M {cx - fw:.1f},{arc_y:.1f} '
-        f'A {fw:.1f},{fw:.1f} 0 0 0 {cx + fw:.1f},{arc_y:.1f} Z"/>'
-    )
-
-
-# ---- Bull nose end mill (corner radius) ----
-def _cut_bull(parts, tool, dia, flute_len, cr, tip_dia, scale, cx, y):
-    fw = dia * scale / 2
-    fh = flute_len * scale
-    r_px = min(cr * scale, fw, fh)       # clamp to half-width / height
-    if r_px < 0.5:
-        # Negligible radius — fall back to flat rect.
-        _cut_flat(parts, tool, dia, flute_len, cr, tip_dia, scale, cx, y)
-        return
-    # Path: square top edge, straight sides, radiused bottom corners.
-    lx = cx - fw              # left x
-    rx_ = cx + fw             # right x
-    ty = y                    # top y
-    by = y + fh               # bottom y
-    parts.append(
-        f'<path fill="{_COL_FLUTE}" stroke="{_COL_FLUTE_S}" stroke-width="0.5" '
-        f'd="M {lx:.1f},{ty:.1f} '
-        f'L {rx_:.1f},{ty:.1f} '
-        f'L {rx_:.1f},{by - r_px:.1f} '
-        f'A {r_px:.1f},{r_px:.1f} 0 0 1 {rx_ - r_px:.1f},{by:.1f} '
-        f'L {lx + r_px:.1f},{by:.1f} '
-        f'A {r_px:.1f},{r_px:.1f} 0 0 1 {lx:.1f},{by - r_px:.1f} Z"/>'
-    )
-
-
-# ---- Drill / center drill / spot drill ----
-def _cut_drill(parts, tool, dia, flute_len, cr, tip_dia, scale, cx, y):
-    fw = dia * scale / 2
-    fh = flute_len * scale
-    point_angle = getattr(tool, 'tip_angle', 0) or 118
-    half_angle = math.radians(point_angle / 2)
-    tip_h_mm = (dia / 2) / math.tan(half_angle) if half_angle > 0 else dia * 0.3
-    tip_h = min(tip_h_mm * scale, fh * 0.5)
-    body_h = max(fh - tip_h, 0)
-
-    if body_h > 0:
-        parts.append(
-            f'<rect fill="{_COL_FLUTE}" stroke="{_COL_FLUTE_S}" stroke-width="0.5" '
-            f'x="{cx - fw:.1f}" y="{y:.1f}" '
-            f'width="{fw * 2:.1f}" height="{body_h:.1f}"/>'
-        )
-    py = y + body_h
-    parts.append(
-        f'<polygon fill="{_COL_TIP}" stroke="{_COL_TIP_S}" stroke-width="0.5" '
-        f'points="{cx - fw:.1f},{py:.1f} {cx + fw:.1f},{py:.1f} '
-        f'{cx:.1f},{py + tip_h:.1f}"/>'
-    )
-
-
-# ---- Chamfer mill ----
-def _cut_chamfer(parts, tool, dia, flute_len, cr, tip_dia, scale, cx, y):
-    fw = dia * scale / 2
-    fh = flute_len * scale
-    taper_angle = getattr(tool, 'taper_angle', 0) or 45
-    tip_hw_mm = max(dia / 2 - flute_len * math.tan(math.radians(taper_angle)), 0)
-    tip_hw = tip_hw_mm * scale
-    td = cm_to_mm(getattr(tool, 'tip_diameter', 0) or 0)
-    if td > 0:
-        tip_hw = td * scale / 2
-
-    parts.append(
-        f'<polygon fill="{_COL_FLUTE}" stroke="{_COL_FLUTE_S}" stroke-width="0.5" '
-        f'points="{cx - fw:.1f},{y:.1f} {cx + fw:.1f},{y:.1f} '
-        f'{cx + tip_hw:.1f},{y + fh:.1f} {cx - tip_hw:.1f},{y + fh:.1f}"/>'
-    )
-    if tip_hw > 0.5:
-        parts.append(
-            f'<line stroke="{_COL_FLUTE_S}" stroke-width="0.5" '
-            f'x1="{cx - tip_hw:.1f}" y1="{y + fh:.1f}" '
-            f'x2="{cx + tip_hw:.1f}" y2="{y + fh:.1f}"/>'
-        )
-
-
-# ---- Countersink ----
-def _cut_countersink(parts, tool, dia, flute_len, cr, tip_dia, scale, cx, y):
-    fw = dia * scale / 2
-    fh = flute_len * scale
-    parts.append(
-        f'<polygon fill="{_COL_FLUTE}" stroke="{_COL_FLUTE_S}" stroke-width="0.5" '
-        f'points="{cx - fw:.1f},{y:.1f} {cx + fw:.1f},{y:.1f} '
-        f'{cx:.1f},{y + fh:.1f}"/>'
-    )
-
-
-# ---- Dovetail mill (inverted taper — wider at bottom) ----
-def _cut_dovetail(parts, tool, dia, flute_len, cr, tip_dia, scale, cx, y):
-    fw_top = dia * scale / 2
-    fh = flute_len * scale
-    taper_angle = getattr(tool, 'taper_angle', 0) or 45
-    bot_hw_mm = dia / 2 + flute_len * math.tan(math.radians(taper_angle))
-    bot_hw = bot_hw_mm * scale
-    td = cm_to_mm(getattr(tool, 'tip_diameter', 0) or 0)
-    if td > 0:
-        bot_hw = td * scale / 2
-
-    parts.append(
-        f'<polygon fill="{_COL_FLUTE}" stroke="{_COL_FLUTE_S}" stroke-width="0.5" '
-        f'points="{cx - fw_top:.1f},{y:.1f} {cx + fw_top:.1f},{y:.1f} '
-        f'{cx + bot_hw:.1f},{y + fh:.1f} {cx - bot_hw:.1f},{y + fh:.1f}"/>'
-    )
-
-
-# ---- Tapered end mill ----
-def _cut_tapered(parts, tool, dia, flute_len, cr, tip_dia, scale, cx, y):
-    fw = dia * scale / 2
-    fh = flute_len * scale
-    taper_angle = getattr(tool, 'taper_angle', 0) or 3
-    tip_hw_mm = max(dia / 2 - flute_len * math.tan(math.radians(taper_angle)), 0.2)
-    tip_hw = max(tip_hw_mm * scale, 0.5)
-
-    parts.append(
-        f'<polygon fill="{_COL_FLUTE}" stroke="{_COL_FLUTE_S}" stroke-width="0.5" '
-        f'points="{cx - fw:.1f},{y:.1f} {cx + fw:.1f},{y:.1f} '
-        f'{cx + tip_hw:.1f},{y + fh:.1f} {cx - tip_hw:.1f},{y + fh:.1f}"/>'
-    )
-
-
-# ---- Face mill ----
-def _cut_face(parts, tool, dia, flute_len, cr, tip_dia, scale, cx, y):
-    fw = dia * scale / 2
-    fh = flute_len * scale
-    chamfer = min(fh * 0.15, fw * 0.1)
-    parts.append(
-        f'<polygon fill="{_COL_FLUTE}" stroke="{_COL_FLUTE_S}" stroke-width="0.5" '
-        f'points="{cx - fw:.1f},{y:.1f} {cx + fw:.1f},{y:.1f} '
-        f'{cx + fw:.1f},{y + fh - chamfer:.1f} '
-        f'{cx + fw - chamfer:.1f},{y + fh:.1f} '
-        f'{cx - fw + chamfer:.1f},{y + fh:.1f} '
-        f'{cx - fw:.1f},{y + fh - chamfer:.1f}"/>'
-    )
-
-
-# ---- Lollipop / undercut mill ----
-def _cut_lollipop(parts, tool, dia, flute_len, cr, tip_dia, scale, cx, y):
-    fw = dia * scale / 2
-    fh = flute_len * scale
-    neck_dia = cm_to_mm(tool.shaft_diameter) if tool.shaft_diameter else dia * 0.5
-    neck_w = neck_dia * scale / 2
-    ball_r = fw
-    neck_h = max(fh - ball_r * 2, 0)
-
-    if neck_h > 0:
-        parts.append(
-            f'<rect fill="{_COL_FLUTE}" stroke="{_COL_FLUTE_S}" stroke-width="0.5" '
-            f'x="{cx - neck_w:.1f}" y="{y:.1f}" '
-            f'width="{neck_w * 2:.1f}" height="{neck_h:.1f}"/>'
-        )
-    ball_cy = y + neck_h + ball_r
-    parts.append(
-        f'<circle fill="{_COL_FLUTE}" stroke="{_COL_FLUTE_S}" stroke-width="0.5" '
-        f'cx="{cx:.1f}" cy="{ball_cy:.1f}" r="{ball_r:.1f}"/>'
-    )
-
-
-# ---- Thread mill ----
-def _cut_thread(parts, tool, dia, flute_len, cr, tip_dia, scale, cx, y):
-    fw = dia * scale / 2
-    fh = flute_len * scale
-    thread_w = fw
-    body_w = fw * 0.65
-    body_h = max(fh * 0.5, 1)
-    thread_h = fh - body_h
-
-    parts.append(
-        f'<rect fill="{_COL_FLUTE}" stroke="{_COL_FLUTE_S}" stroke-width="0.5" '
-        f'x="{cx - body_w:.1f}" y="{y:.1f}" '
-        f'width="{body_w * 2:.1f}" height="{body_h:.1f}"/>'
-    )
-    ty = y + body_h
-    parts.append(
-        f'<rect fill="{_COL_FLUTE}" stroke="{_COL_FLUTE_S}" stroke-width="0.5" '
-        f'x="{cx - thread_w:.1f}" y="{ty:.1f}" '
-        f'width="{thread_w * 2:.1f}" height="{thread_h:.1f}"/>'
-    )
-    n_lines = max(int(thread_h / (2.5 * scale if scale > 0 else 1)), 2)
-    step = thread_h / (n_lines + 1)
-    for i in range(1, n_lines + 1):
-        ly = ty + step * i
-        parts.append(
-            f'<line stroke="{_COL_FLUTE_S}" stroke-width="0.3" '
-            f'x1="{cx - thread_w:.1f}" y1="{ly:.1f}" '
-            f'x2="{cx + thread_w:.1f}" y2="{ly:.1f}"/>'
-        )
-
-
-# ---- Slot / T-slot / woodruff cutter ----
-def _cut_slot(parts, tool, dia, flute_len, cr, tip_dia, scale, cx, y):
-    fw = dia * scale / 2
-    fh = flute_len * scale
-    neck_dia_mm = cm_to_mm(tool.shaft_diameter) if tool.shaft_diameter else dia * 0.5
-    neck_w = neck_dia_mm * scale / 2
-    disc_h = min(fh * 0.3, fw * 0.4)
-    neck_h = max(fh - disc_h, 0)
-
-    if neck_h > 0:
-        parts.append(
-            f'<rect fill="{_COL_FLUTE}" stroke="{_COL_FLUTE_S}" stroke-width="0.5" '
-            f'x="{cx - neck_w:.1f}" y="{y:.1f}" '
-            f'width="{neck_w * 2:.1f}" height="{neck_h:.1f}"/>'
-        )
-    dy = y + neck_h
-    parts.append(
-        f'<rect fill="{_COL_FLUTE}" stroke="{_COL_FLUTE_S}" stroke-width="0.5" '
-        f'x="{cx - fw:.1f}" y="{dy:.1f}" '
-        f'width="{fw * 2:.1f}" height="{disc_h:.1f}" '
-        f'rx="{min(disc_h * 0.3, 2):.1f}"/>'
-    )
-
-
-# ---- Radius / convex mill ----
-def _cut_radius(parts, tool, dia, flute_len, cr, tip_dia, scale, cx, y):
-    fw = dia * scale / 2
-    fh = flute_len * scale
-    r_bulge = cr * scale if cr > 0 else fw * 0.3
-    mid_y = y + fh / 2
-    parts.append(
-        f'<rect fill="{_COL_FLUTE}" stroke="{_COL_FLUTE_S}" stroke-width="0.5" '
-        f'x="{cx - fw:.1f}" y="{y:.1f}" '
-        f'width="{fw * 2:.1f}" height="{fh:.1f}"/>'
-    )
-    parts.append(
-        f'<path fill="none" stroke="{_COL_FLUTE_S}" stroke-width="0.8" '
-        f'd="M {cx - fw:.1f},{y:.1f} '
-        f'Q {cx - fw - r_bulge:.1f},{mid_y:.1f} {cx - fw:.1f},{y + fh:.1f}"/>'
-    )
-    parts.append(
-        f'<path fill="none" stroke="{_COL_FLUTE_S}" stroke-width="0.8" '
-        f'd="M {cx + fw:.1f},{y:.1f} '
-        f'Q {cx + fw + r_bulge:.1f},{mid_y:.1f} {cx + fw:.1f},{y + fh:.1f}"/>'
-    )
-
-
-# ---- Counterbore ----
-def _cut_counterbore(parts, tool, dia, flute_len, cr, tip_dia, scale, cx, y):
-    fw = dia * scale / 2
-    fh = flute_len * scale
-    pilot_dia = tip_dia if tip_dia > 0 else dia * 0.4
-    pilot_w = pilot_dia * scale / 2
-    pilot_h = min(fh * 0.35, fw)
-    body_h = max(fh - pilot_h, 0)
-
-    parts.append(
-        f'<rect fill="{_COL_FLUTE}" stroke="{_COL_FLUTE_S}" stroke-width="0.5" '
-        f'x="{cx - fw:.1f}" y="{y:.1f}" '
-        f'width="{fw * 2:.1f}" height="{body_h:.1f}"/>'
-    )
-    py = y + body_h
-    parts.append(
-        f'<rect fill="{_COL_TIP}" stroke="{_COL_TIP_S}" stroke-width="0.5" '
-        f'x="{cx - pilot_w:.1f}" y="{py:.1f}" '
-        f'width="{pilot_w * 2:.1f}" height="{pilot_h:.1f}"/>'
-    )
-
-
-# ---- Reamer ----
-def _cut_reamer(parts, tool, dia, flute_len, cr, tip_dia, scale, cx, y):
-    fw = dia * scale / 2
-    fh = flute_len * scale
-    chamfer_h = min(fh * 0.08, fw * 0.3)
-    body_h = max(fh - chamfer_h, 0)
-
-    parts.append(
-        f'<rect fill="{_COL_FLUTE}" stroke="{_COL_FLUTE_S}" stroke-width="0.5" '
-        f'x="{cx - fw:.1f}" y="{y:.1f}" '
-        f'width="{fw * 2:.1f}" height="{body_h:.1f}"/>'
-    )
-    cy = y + body_h
-    tip_w = fw * 0.85
-    parts.append(
-        f'<polygon fill="{_COL_TIP}" stroke="{_COL_TIP_S}" stroke-width="0.5" '
-        f'points="{cx - fw:.1f},{cy:.1f} {cx + fw:.1f},{cy:.1f} '
-        f'{cx + tip_w:.1f},{cy + chamfer_h:.1f} {cx - tip_w:.1f},{cy + chamfer_h:.1f}"/>'
-    )
-
-
-# ---- Boring bar ----
-def _cut_boring(parts, tool, dia, flute_len, cr, tip_dia, scale, cx, y):
-    fw = dia * scale / 2
-    fh = flute_len * scale
-    parts.append(
-        f'<rect fill="{_COL_FLUTE}" stroke="{_COL_FLUTE_S}" stroke-width="0.5" '
-        f'x="{cx - fw:.1f}" y="{y:.1f}" '
-        f'width="{fw * 2:.1f}" height="{fh:.1f}"/>'
-    )
-    insert_sz = min(fw * 0.5, fh * 0.15)
-    ix = cx + fw
-    iy = y + fh - insert_sz * 2
-    parts.append(
-        f'<polygon fill="#e8c040" stroke="#a08020" stroke-width="0.4" '
-        f'points="{ix:.1f},{iy:.1f} '
-        f'{ix + insert_sz:.1f},{iy + insert_sz:.1f} '
-        f'{ix:.1f},{iy + insert_sz * 2:.1f} '
-        f'{ix - insert_sz:.1f},{iy + insert_sz:.1f}"/>'
-    )
-
-
-# ---- Tap ----
-def _cut_tap(parts, tool, dia, flute_len, cr, tip_dia, scale, cx, y):
-    fw = dia * scale / 2
-    fh = flute_len * scale
-    chamfer_h = min(fh * 0.1, fw * 0.4)
-    body_h = max(fh - chamfer_h, 0)
-
-    parts.append(
-        f'<rect fill="{_COL_FLUTE}" stroke="{_COL_FLUTE_S}" stroke-width="0.5" '
-        f'x="{cx - fw:.1f}" y="{y:.1f}" '
-        f'width="{fw * 2:.1f}" height="{body_h:.1f}"/>'
-    )
-    n_lines = max(int(body_h / (3 * scale if scale > 0 else 1)), 3)
-    step = body_h / (n_lines + 1)
-    for i in range(1, n_lines + 1):
-        ly = y + step * i
-        parts.append(
-            f'<line stroke="{_COL_FLUTE_S}" stroke-width="0.3" '
-            f'x1="{cx - fw:.1f}" y1="{ly:.1f}" '
-            f'x2="{cx + fw:.1f}" y2="{ly:.1f}"/>'
-        )
-    cy = y + body_h
-    tip_w = fw * 0.7
-    parts.append(
-        f'<polygon fill="{_COL_TIP}" stroke="{_COL_TIP_S}" stroke-width="0.5" '
-        f'points="{cx - fw:.1f},{cy:.1f} {cx + fw:.1f},{cy:.1f} '
-        f'{cx + tip_w:.1f},{cy + chamfer_h:.1f} {cx - tip_w:.1f},{cy + chamfer_h:.1f}"/>'
-    )
-
-
-# ---- Engraving / V-carve ----
-def _cut_engrave(parts, tool, dia, flute_len, cr, tip_dia, scale, cx, y):
-    fw = dia * scale / 2
-    fh = flute_len * scale
-    td = cm_to_mm(getattr(tool, 'tip_diameter', 0) or 0)
-    tip_hw = max(td * scale / 2, 0)
-
-    parts.append(
-        f'<polygon fill="{_COL_FLUTE}" stroke="{_COL_FLUTE_S}" stroke-width="0.5" '
-        f'points="{cx - fw:.1f},{y:.1f} {cx + fw:.1f},{y:.1f} '
-        f'{cx + tip_hw:.1f},{y + fh:.1f} {cx - tip_hw:.1f},{y + fh:.1f}"/>'
-    )
-
-
-# ---- Probe ----
-def _cut_probe(parts, tool, dia, flute_len, cr, tip_dia, scale, cx, y):
-    fw = dia * scale / 2
-    fh = flute_len * scale
-    stylus_w = fw * 0.25
-    ball_r = fw
-    stylus_h = max(fh - ball_r, 0)
-
-    if stylus_h > 0:
-        parts.append(
-            f'<rect fill="{_COL_SHAFT}" stroke="{_COL_SHAFT_S}" stroke-width="0.5" '
-            f'x="{cx - stylus_w:.1f}" y="{y:.1f}" '
-            f'width="{stylus_w * 2:.1f}" height="{stylus_h:.1f}"/>'
-        )
-    ball_cy = y + stylus_h + ball_r
-    parts.append(
-        f'<circle fill="#cc3333" stroke="#881111" stroke-width="0.5" '
-        f'cx="{cx:.1f}" cy="{ball_cy:.1f}" r="{ball_r:.1f}"/>'
-    )
-
-
-# ---------------------------------------------------------------------------
-# Holder-only renderer
-# ---------------------------------------------------------------------------
-
-def _render_holder_only_svg(tool: "ToolInfo", height_px: int = 200) -> str:
-    """Render a holder-only tool — just the holder body, no cutting end."""
-    has_holder = bool(tool.holder_segments)
-    holder_segs = list(tool.holder_segments) if has_holder else []
-
-    if not holder_segs:
-        # Fabricate a stub if no segments at all.
-        dia = max(cm_to_mm(tool.diameter), 10.0)
-        holder_segs = [(dia * 2, dia, dia)]
-
-    holder_h = sum(s[0] for s in holder_segs)
-    max_w = max(max(s[1], s[2]) for s in holder_segs)
-    total_h = holder_h + 4
-
-    scale = height_px / total_h
-    width_px = max(int(max_w * scale) + 24, 60)
-    cx = width_px / 2
-
-    parts: list[str] = []
-    parts.append(
-        f'<svg xmlns="http://www.w3.org/2000/svg" '
-        f'width="{width_px}" height="{height_px}" '
-        f'viewBox="0 0 {width_px} {height_px}">'
-    )
-    y = 2 * scale
-    _draw_holder(parts, holder_segs, scale, cx, y)
+def _render_holder_only_svg(tool: "ToolInfo", height_px: int = 200,
+                            max_w: int = 250) -> str:
+    """Render a holder-only library entry — the holder body, no tool."""
+    segs = [tuple(s) for s in (tool.holder_segments or []) if s[0] > 0]
+    if not segs:
+        dia = max(_mm(tool.diameter), 10.0)
+        segs = [(dia * 2, dia, dia)]
+    half = _holder_outline(segs, 0.0)
+    z_vis = half[-1][0]
+    r_max = max(r for _, r in half)
+    pad = 6.0
+    scale = min((height_px - 2 * pad) / z_vis, (max_w - 2 * pad) / (2 * r_max))
+    width, height = max(2 * r_max * scale + 2 * pad, 40.0), z_vis * scale + 2 * pad
+    cx, y0 = width / 2, pad + z_vis * scale
+    parts = [_svg_open(width, height)]
+    parts.append(_polygon([(cx + x * scale, y0 - z * scale)
+                           for z, x in _zone_polygon(half)], "holder"))
+    gl = r_max * scale + 4
+    parts.append(_line(cx - gl, y0, cx + gl, y0, _COL_GAUGE, 0.8, "3,2"))
     parts.append("</svg>")
     return "\n".join(parts)
 
 
-# ---------------------------------------------------------------------------
-# Jet tool renderer (laser / waterjet / plasma / marker)
-# ---------------------------------------------------------------------------
-
-def _render_jet_svg(tool: "ToolInfo", height_px: int = 200) -> str:
-    """Render a jet-type tool as a simple nozzle profile."""
-    dia = max(cm_to_mm(tool.diameter), 2.0)
-    body_dia = dia * 3
-
-    has_holder = bool(tool.holder_segments)
-    holder_segs = list(tool.holder_segments) if has_holder else []
-    holder_h = sum(s[0] for s in holder_segs)
-
+def _render_jet_svg(tool: "ToolInfo", height_px: int = 200, max_w: int = 250) -> str:
+    """Render a jet-type tool (laser / waterjet / plasma / marker) as a nozzle."""
+    dia = max(_mm(tool.diameter), 2.0)
+    body_r = dia * 1.5
+    segs = [tuple(s) for s in (tool.holder_segments or []) if s[0] > 0]
     nozzle_h = dia * 4
-    total_h = nozzle_h + (holder_h if has_holder else 2) + 4
-    max_w = max(body_dia, max((max(s[1], s[2]) for s in holder_segs), default=0))
+    beam = dia * 3
+    holder = _holder_outline(segs, beam + nozzle_h) if segs else []
+    z_vis = holder[-1][0] if holder else beam + nozzle_h
+    r_max = max([body_r] + [r for _, r in holder])
+    pad = 6.0
+    scale = min((height_px - 2 * pad) / z_vis, (max_w - 2 * pad) / (2 * r_max))
+    width, height = max(2 * r_max * scale + 2 * pad, 40.0), z_vis * scale + 2 * pad
+    cx, y0 = width / 2, pad + z_vis * scale
 
-    scale = height_px / total_h
-    width_px = max(int(max_w * scale) + 24, 60)
-    cx = width_px / 2
+    def px(z, x):
+        return (cx + x * scale, y0 - z * scale)
 
-    parts: list[str] = []
-    parts.append(
-        f'<svg xmlns="http://www.w3.org/2000/svg" '
-        f'width="{width_px}" height="{height_px}" '
-        f'viewBox="0 0 {width_px} {height_px}">'
-    )
-    y = 2 * scale
-
-    if has_holder:
-        y = _draw_holder(parts, holder_segs, scale, cx, y)
-
-    # Nozzle body — tapered from body_dia to a narrow tip.
-    bw = body_dia * scale / 2
-    tw = dia * scale / 2  # tip width
-    nh = nozzle_h * scale
-    parts.append(
-        f'<polygon fill="#7a7a7a" stroke="#444" stroke-width="0.5" '
-        f'points="{cx - bw:.1f},{y:.1f} '
-        f'{cx + bw:.1f},{y:.1f} '
-        f'{cx + tw:.1f},{y + nh:.1f} '
-        f'{cx - tw:.1f},{y + nh:.1f}"/>'
-    )
-
-    # Beam / jet indicator (dashed line from nozzle tip).
-    beam_y = y + nh
-    beam_end = beam_y + dia * 3 * scale
-    parts.append(
-        f'<line stroke="#ff6600" stroke-width="1.2" stroke-dasharray="3,3" '
-        f'x1="{cx:.1f}" y1="{beam_y:.1f}" '
-        f'x2="{cx:.1f}" y2="{beam_end:.1f}"/>'
-    )
-
+    parts = [_svg_open(width, height)]
+    if holder:
+        parts.append(_polygon([px(z, x) for z, x in _zone_polygon(holder)], "holder"))
+    nozzle = [(beam, dia / 2), (beam + nozzle_h, body_r)]
+    parts.append(_polygon([px(z, x) for z, x in _zone_polygon(nozzle)], "jet"))
+    x1, y1 = px(beam, 0)
+    x2, y2 = px(0, 0)
+    parts.append(_line(x1, y1, x2, y2, "#ff6600", 1.2, "3,3"))
     parts.append("</svg>")
     return "\n".join(parts)
 
 
 # ---------------------------------------------------------------------------
-# Turning / lathe tool renderer
+# Turning / lathe tools
 # ---------------------------------------------------------------------------
 
 def _classify_turning(tool: "ToolInfo") -> str:
-    """Return a turning sub-type key from the tool_type string."""
+    """Return a turning sub-type key: general, boring, grooving, threading."""
     tt = (tool.tool_type or "").lower()
+    shape = (getattr(tool, "insert_shape", "") or "").lower()
     if "boring" in tt:
         return "boring"
-    if any(k in tt for k in ("groove", "grooving", "part", "cutoff", "cut-off")):
+    if (any(k in tt for k in ("groove", "grooving", "part", "cutoff", "cut-off"))
+            or shape.startswith("groove")):
         return "grooving"
-    if "thread" in tt:
+    if "thread" in tt or shape.startswith("thread"):
         return "threading"
     # "turning general", "turning profiling", "turning facing", etc.
     return "general"
 
 
-# ---------------------------------------------------------------------------
-# ISO insert shape angles — maps ISO code letter to the included angle
-# of the standard insert (degrees).  These are used to generate the
-# correct polygonal profile for the insert diamond / triangle / etc.
-# ---------------------------------------------------------------------------
-_INSERT_ANGLE: dict[str, float] = {
-    "A": 85,  "B": 82,  "C": 80,  "D": 55,  "E": 75,
-    "H": 120, "K": 55,  "L": 90,  "M": 86,  "O": 135,
-    "P": 108, "R": 360, "S": 90,  "T": 60,  "V": 35,
-    "W": 80,
+# Major cutting-edge (lead) angle kappa_r per ISO holder style letter.
+_HOLDER_KAPPA: dict[str, float] = {
+    "A": 90, "B": 75, "C": 90, "D": 45, "E": 60, "F": 90, "G": 90,
+    "H": 107.5, "J": 93, "K": 75, "L": 95, "M": 50, "N": 63, "P": 117.5,
+    "Q": 107.5, "R": 75, "S": 45, "T": 60, "U": 93, "V": 72.5, "W": 60,
+    "X": 117.5, "Y": 85,
 }
 
+# Interior angles of each insert outline, walked from the cutting corner.
+def _insert_angles(code: str) -> list[float] | None:
+    a = INSERT_ANGLES.get(code)
+    if a is None or a >= 360:
+        return None
+    if code == "T":
+        return [60.0, 60.0, 60.0]
+    if code in ("S", "L"):
+        return [90.0] * 4
+    if code == "W":
+        return [80.0, 160.0] * 3
+    if code in ("P", "H", "O"):
+        n = {"P": 5, "H": 6, "O": 8}[code]
+        return [180.0 - 360.0 / n] * n
+    return [a, 180.0 - a, a, 180.0 - a]
 
-def _parse_insert_angle(tool: "ToolInfo") -> float:
-    """Return the insert included angle in degrees from ``insert_type``.
 
-    Falls back to 55° (ISO D) if the insert type is unknown —
-    55° diamond is the most common general-purpose turning insert.
+def _walk_polygon(angles: list[float], side: float, heading_deg: float) -> list:
+    """Polygon with the given interior angles, first corner at the origin,
+    first edge leaving at *heading_deg*, walked counter-clockwise."""
+    pts = [(0.0, 0.0)]
+    h = math.radians(heading_deg)
+    x = y = 0.0
+    for i in range(1, len(angles)):
+        x += side * math.cos(h)
+        y += side * math.sin(h)
+        pts.append((x, y))
+        h += math.radians(180.0 - angles[i])
+    return pts
+
+
+def _inradius(pts) -> float:
+    cx = sum(p[0] for p in pts) / len(pts)
+    cy = sum(p[1] for p in pts) / len(pts)
+    best = float("inf")
+    for i, (x1, y1) in enumerate(pts):
+        x2, y2 = pts[(i + 1) % len(pts)]
+        L = math.hypot(x2 - x1, y2 - y1) or 1e-12
+        best = min(best, abs((x2 - x1) * (y1 - cy) - (x1 - cx) * (y2 - y1)) / L)
+    return best
+
+
+def _round_corners(pts, radius: float, n: int = 8) -> list:
+    """Replace each corner of a convex CCW polygon by an arc of *radius*."""
+    if radius <= 0 or len(pts) < 3:
+        return list(pts)
+    out = []
+    m = len(pts)
+    for i in range(m):
+        p0, p1, p2 = pts[i - 1], pts[i], pts[(i + 1) % m]
+        v1 = (p0[0] - p1[0], p0[1] - p1[1])
+        v2 = (p2[0] - p1[0], p2[1] - p1[1])
+        l1, l2 = math.hypot(*v1), math.hypot(*v2)
+        if l1 < 1e-9 or l2 < 1e-9:
+            out.append(p1)
+            continue
+        u1 = (v1[0] / l1, v1[1] / l1)
+        u2 = (v2[0] / l2, v2[1] / l2)
+        cosang = max(-1.0, min(1.0, u1[0] * u2[0] + u1[1] * u2[1]))
+        ang = math.acos(cosang)
+        if ang > math.pi - 1e-3:
+            out.append(p1)
+            continue
+        r = min(radius, 0.45 * min(l1, l2) * math.tan(ang / 2))
+        t = r / math.tan(ang / 2)
+        a = (p1[0] + u1[0] * t, p1[1] + u1[1] * t)
+        b = (p1[0] + u2[0] * t, p1[1] + u2[1] * t)
+        bis = (u1[0] + u2[0], u1[1] + u2[1])
+        lb = math.hypot(*bis) or 1e-12
+        d = r / math.sin(ang / 2)
+        c = (p1[0] + bis[0] / lb * d, p1[1] + bis[1] / lb * d)
+        a0 = math.atan2(a[1] - c[1], a[0] - c[0])
+        a1 = math.atan2(b[1] - c[1], b[0] - c[0])
+        while a1 - a0 > math.pi:
+            a1 -= 2 * math.pi
+        while a0 - a1 > math.pi:
+            a1 += 2 * math.pi
+        for j in range(n + 1):
+            aa = a0 + (a1 - a0) * j / n
+            out.append((c[0] + r * math.cos(aa), c[1] + r * math.sin(aa)))
+    return out
+
+
+class _TurnModel:
+    """A lathe tool in top view, millimetres, tip at the origin, y up.
+
+    ``shapes`` is a draw-ordered list of ``(points, style)`` polygons;
+    ``insert`` the insert polygon alone; ``ic`` an optional dashed
+    inscribed circle ``(cx, cy, r)`` for the insert image.
     """
-    it = (tool.insert_type or "").upper()
-    for code, angle in _INSERT_ANGLE.items():
-        if f"ISO {code} " in it or f"ISO {code}" == it:
-            return angle
-    # Keyword fallbacks.
-    if "ROUND" in it:
-        return 360
-    if "SQUARE" in it:
-        return 90
-    if "TRIANGLE" in it:
-        return 60
-    return 55  # default: 55° diamond (ISO D)
+
+    def __init__(self):
+        self.shapes: list = []
+        self.insert: list = []
+        self.ic = None
+        self.tip = (0.0, 0.0)
+        self.solid = False
+        self.sub = "general"
+        self.break_top = False
+        self.caption_insert = ""
+        self.caption_holder = ""
 
 
-def _render_turning_svg(tool: "ToolInfo", height_px: int = 200) -> str:
-    """Return a self-contained SVG for a turning/lathe tool.
-
-    The profile is rendered in side view with the holder at top and the
-    cutting tip pointing downward — matching the orientation of milling
-    tools so turning and milling graphics sit consistently together.
-
-    For general/boring tools the insert shape is derived from the ISO
-    insert type (``insert_type``) field.  For grooving tools the blade
-    width comes from ``groove_width``.  Threading inserts use a 60°
-    V-shape.
-    """
+def _turning_model(tool: "ToolInfo", units: str = "mm") -> _TurnModel:
+    m = _TurnModel()
     sub = _classify_turning(tool)
-    hand = (tool.hand or "R").upper()  # default right-hand
+    m.sub = sub
+    m.solid = bool(getattr(tool, "is_solid_tool", False))
+    shape = (getattr(tool, "insert_shape", "") or "").strip()
+    code = shape.upper() if len(shape) == 1 else ""
+    if not code:
+        # Older ToolInfo (cam_data API path) carries "ISO D 55°" text only.
+        it = (tool.insert_type or "").upper()
+        for c in INSERT_ANGLES:
+            if f"ISO {c} " in it or it == f"ISO {c}":
+                code = c
+                break
+    nose = _mm(tool.nose_radius) or _mm(tool.corner_radius)
+    ic = _mm(tool.inscribed_circle)
+    edge = _mm(tool.edge_length)
+    style_raw = (getattr(tool, "holder_style", "") or "").strip()
+    sx = -1.0 if (tool.hand or "R").upper() == "L" else 1.0
 
-    # -- Dimensions (all in mm) --
-    ic_mm = cm_to_mm(tool.inscribed_circle) if tool.inscribed_circle else 0
-    dia = max(cm_to_mm(tool.diameter), 1.0)
-    nr_mm = cm_to_mm(tool.nose_radius) if tool.nose_radius else 0
-    gw_mm = cm_to_mm(tool.groove_width) if tool.groove_width else 0
-    stickout = cm_to_mm(tool.length_below_holder) if tool.length_below_holder else 0
-    flute_len = max(cm_to_mm(tool.flute_length), 0.5)
-
-    # Insert size from IC or diameter.
-    insert_sz = ic_mm if ic_mm > 0 else dia
-    insert_sz = max(insert_sz, 1.0)
-
-    # Shank cross-section width.
-    shank_w = cm_to_mm(tool.shaft_diameter) if tool.shaft_diameter else max(insert_sz * 1.5, dia * 1.5)
-    shank_w = max(shank_w, insert_sz * 1.1)
-
-    if stickout < flute_len:
-        stickout = flute_len + insert_sz * 2
-
-    # Holder segments.
-    has_holder = bool(tool.holder_segments)
-    holder_segs = list(tool.holder_segments) if has_holder else []
-    holder_h = sum(s[0] for s in holder_segs)
-
-    # Shank height = stickout minus the insert/cutting portion.
-    insert_h = max(insert_sz, flute_len)
-    shank_h = max(stickout - insert_h, insert_sz)
-
-    tool_h = shank_h + insert_h
-    total_h = tool_h + (holder_h if has_holder else 2) + 4
-
-    # Maximum width (account for offset inserts).
-    max_w = shank_w
-    if sub == "boring":
-        max_w = max(max_w, insert_sz * 1.6)
-    elif sub in ("general", "threading"):
-        max_w = max(max_w, shank_w * 0.7 + insert_sz)
-    for s in holder_segs:
-        max_w = max(max_w, s[1], s[2])
-
-    scale = height_px / total_h
-    width_px = max(int(max_w * scale) + 24, 60)
-    cx = width_px / 2
-
-    parts: list[str] = []
-    parts.append(
-        f'<svg xmlns="http://www.w3.org/2000/svg" '
-        f'width="{width_px}" height="{height_px}" '
-        f'viewBox="0 0 {width_px} {height_px}">'
-    )
-
-    y = 2 * scale
-
-    # ---- Holder ----
-    if has_holder:
-        y = _draw_holder(parts, holder_segs, scale, cx, y)
-
-    # ---- Gauge line ----
-    gl_w = max_w * scale / 2 + 4
-    parts.append(
-        f'<line stroke="{_COL_GAUGE}" stroke-width="0.6" stroke-dasharray="3,2" '
-        f'x1="{cx - gl_w:.1f}" y1="{y:.1f}" '
-        f'x2="{cx + gl_w:.1f}" y2="{y:.1f}"/>'
-    )
-
-    # ---- Rectangular shank body ----
-    sw = shank_w * scale / 2
-    sh = shank_h * scale
-    parts.append(
-        f'<rect fill="{_COL_SHAFT}" stroke="{_COL_SHAFT_S}" stroke-width="0.5" '
-        f'x="{cx - sw:.1f}" y="{y:.1f}" '
-        f'width="{sw * 2:.1f}" height="{sh:.1f}"/>'
-    )
-    y += sh
-
-    # ---- Insert / cutting portion (sub-type specific) ----
+    # ---- Insert -----------------------------------------------------------
+    low_y = None  # lowest insert corner behind the tip: where the head's seat ends
     if sub == "grooving":
-        _draw_insert_grooving(parts, tool, insert_sz, gw_mm, nr_mm,
-                              insert_h, shank_w, hand, scale, cx, y)
+        w = (_mm(getattr(tool, "insert_width", 0)) or _mm(tool.groove_width)
+             or (ic * 0.25 if ic else 3.0))
+        lb = _mm(getattr(tool, "insert_length", 0)) or 5 * w
+        lb = min(max(lb, 2.5 * w), 12 * w)
+        if "round" in shape.lower():
+            arc = [(-w / 2 + w / 2 * math.cos(math.pi + math.pi * i / 16),
+                    w / 2 + w / 2 * math.sin(math.pi + math.pi * i / 16)) for i in range(17)]
+            ins = arc + [(0.0, lb), (-w, lb)]
+            m.tip = (-w / 2, 0.0)
+        else:
+            ins = _round_corners([(-w, 0.0), (0.0, 0.0), (0.0, lb), (-w, lb)],
+                                 min(nose, w * 0.4)) if nose else \
+                [(-w, 0.0), (0.0, 0.0), (0.0, lb), (-w, lb)]
+            m.tip = (0.0, 0.0)
+        m.caption_insert = f"groove w {_fmt_len(w, units)}"
     elif sub == "threading":
-        _draw_insert_threading(parts, tool, insert_sz, insert_h,
-                               shank_w, hand, scale, cx, y)
-    elif sub == "boring":
-        _draw_insert_boring(parts, tool, insert_sz, nr_mm, insert_h,
-                            shank_w, hand, scale, cx, y)
+        alpha = float(getattr(tool, "thread_profile_angle", 0) or 0) or 60.0
+        side = ic * math.sqrt(3) if ic else (
+            _mm(getattr(tool, "insert_width", 0)) / (2 * math.sin(math.radians(alpha / 2)))
+            if getattr(tool, "insert_width", 0) else 10.0)
+        p1 = (side * math.cos(math.radians(90 - alpha / 2)),
+              side * math.sin(math.radians(90 - alpha / 2)))
+        p2 = (side * math.cos(math.radians(90 + alpha / 2)),
+              side * math.sin(math.radians(90 + alpha / 2)))
+        ins = [(0.0, 0.0), p1, p2]
+        m.caption_insert = f"thread {alpha:g}°"
+        if tool.thread_pitch:
+            m.caption_insert += f"  pitch {_fmt_len(_mm(tool.thread_pitch), units)}"
     else:
-        _draw_insert_general(parts, tool, insert_sz, nr_mm, insert_h,
-                             shank_w, hand, scale, cx, y)
+        angles = _insert_angles(code or "D")
+        if code == "R":
+            d = ic or edge or 10.0
+            ins = _circle_pts(0.0, d / 2, d / 2, 40)
+            m.caption_insert = f"R round ø{_fmt_len(d, units)}"
+        else:
+            kappa = _HOLDER_KAPPA.get(style_raw.upper(), 45.0 if code == "S" else 95.0)
+            raw = _walk_polygon(angles, 1.0, kappa)
+            if edge > 0:
+                side = edge
+            else:
+                side = (ic or 9.525) / (2 * _inradius(raw))
+            raw = _walk_polygon(angles, side, kappa)
+            r_in = _inradius(raw)
+            cxp = sum(p[0] for p in raw) / len(raw)
+            cyp = sum(p[1] for p in raw) / len(raw)
+            m.ic = (cxp, cyp, r_in)
+            low_y = min(y for _, y in raw[1:])
+            ins = _round_corners(raw, nose) if nose else raw
+            ang = INSERT_ANGLES.get(code or "D", 55)
+            m.caption_insert = f"{code or 'D'} {ang:g}°  IC {_fmt_len(2 * r_in, units)}"
+        if nose:
+            m.caption_insert += f"  r{_fmt_len(nose, units)}"
+        if sub == "boring":
+            # A boring bar feeds along its own axis (down the page), so the
+            # whole insert turns by -90 degrees relative to an OD tool.
+            ins = [(y, -x) for x, y in ins]
+            if m.ic:
+                m.ic = (m.ic[1], -m.ic[0], m.ic[2])
 
+    m.insert = ins
+
+    # ---- Holder -----------------------------------------------------------
+    xs = [p[0] for p in ins]
+    ys = [p[1] for p in ins]
+    ins_w = max(xs) - min(xs)
+    ins_h = max(ys) - min(ys)
+    W = _mm(getattr(tool, "holder_shank_width", 0)) or max(ins_w, ins_h) * 1.8
+    oal = _mm(getattr(tool, "holder_length", 0)) or W * 6
+    LH = _mm(getattr(tool, "holder_head_length", 0)) or max(ins_h * 1.4, W * 0.8)
+    CW = _mm(getattr(tool, "holder_cutting_width", 0))
+    round_shank = bool(getattr(tool, "holder_round_shank", False)) or sub == "boring"
+
+    vis = min(oal, max(LH * 2.2, W * 2.5, ins_h * 3.0))
+    m.break_top = oal > vis + 1e-6
+
+    if round_shank:
+        xc = CW if CW > 0 else W / 2 + ins_w * 0.1
+        if sub != "boring":
+            xc = -xc
+        y0 = max(min(ys) + ins_h * 0.15, 0.0) if sub == "boring" else LH
+        bar = [(xc - W / 2, y0), (xc + W / 2, y0), (xc + W / 2, vis), (xc - W / 2, vis)]
+        head_pts = [(xc - W / 2, y0), (xc + W / 2, y0),
+                    (xc - W / 2, y0 + ins_h * 1.3), (xc + W / 2, y0 + ins_h * 1.3)] + ins
+        shank = bar
+    else:
+        xb = -(CW if CW > 0 else W)
+        xf = xb + W
+        y_head = min(LH, vis * 0.6)
+        shank = [(xb, y_head), (xf, y_head), (xf, vis), (xb, vis)]
+        # The head reaches a little way up inside the shank so the two fills
+        # overlap: an exactly shared edge leaves an anti-aliased seam.
+        y_in = y_head + 0.05 * W
+        top = [(xb, y_in), (xf, y_in), (xb, y_head), (xf, y_head)]
+        if sub == "grooving":
+            seat = max(ys) * 0.45
+            head_pts = top + [(min(xs), seat), (max(xs), seat),
+                              (min(xs) - ins_w * 0.25, seat)]
+        else:
+            seat = low_y if low_y is not None else max(ys) * 0.5
+            head_pts = top + [(xb, seat)] + ins
+    head = _hull(head_pts)
+
+    def mirror(poly):
+        return [(sx * x, y) for x, y in poly]
+
+    body_style = "solid" if m.solid else "holder"
+    m.shapes.append((mirror(shank), body_style))
+    m.shapes.append((mirror(head), body_style))
+    m.shapes.append((mirror(ins), "solid" if m.solid else "insert"))
+    m.insert = mirror(ins)
+    m.tip = (sx * m.tip[0], m.tip[1])
+    if m.ic:
+        m.ic = (sx * m.ic[0], m.ic[1], m.ic[2])
+    hand = (tool.hand or "R").upper()
+    label = getattr(tool, "holder_type", "") or (style_raw or "")
+    m.caption_holder = " ".join(x for x in (label, f"{hand} hand") if x)
+    m.vis_top = vis
+    return m
+
+
+def _fmt_len(mm: float, units: str = "mm") -> str:
+    return format_dim(mm / 10.0, units)
+
+
+def _fit(boxes_pts, box, pad=6.0):
+    """Scale + translate for points (mm, y up) into *box* = (x, y, w, h) px."""
+    xs = [p[0] for pts in boxes_pts for p in pts]
+    ys = [p[1] for pts in boxes_pts for p in pts]
+    x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+    bx, by, bw, bh = box
+    s = min((bw - 2 * pad) / max(x1 - x0, 1e-6), (bh - 2 * pad) / max(y1 - y0, 1e-6))
+    ox = bx + (bw - (x1 - x0) * s) / 2 - x0 * s
+    oy = by + (bh - (y1 - y0) * s) / 2 + y1 * s
+    return (lambda x, y: (ox + x * s, oy - y * s)), s, (x0, y0, x1, y1)
+
+
+def _draw_shapes(m: _TurnModel, shapes, tf, scale, clip=None) -> list:
+    """Emit polygons.  The body pieces (shank + head, and for a solid tool
+    the cutting tip too) merge into one silhouette: every piece is stroked,
+    then the fills are repainted without a stroke, so internal seams vanish
+    and only the outer outline stays.  An insert is drawn on top, outlined."""
+    out = []
+    body, rest = [], []
+    for pts, style in shapes:
+        if clip is not None:
+            pts = _clip_rect(pts, *clip)
+            if len(pts) < 3:
+                continue
+        poly = ([tf(x, y) for x, y in pts], style)
+        (body if style in ("holder", "solid") else rest).append(poly)
+    for pts, style in body:
+        out.append(_polygon(pts, style, sw=1.2))
+    for pts, style in body:
+        out.append(_polygon(pts, style, stroke=False))
+    for pts, style in rest:
+        out.append(_polygon(pts, style))
+    return out
+
+
+def _comp_point(tf, m: _TurnModel) -> str:
+    x, y = tf(*m.tip)
+    return (f'<circle fill="{_COL_COMP}" fill-opacity="0.75" stroke="none" '
+            f'cx="{_f(x)}" cy="{_f(y)}" r="2.2"/>')
+
+
+def _render_turning_view(m: _TurnModel, height_px: int, max_w: int) -> str:
+    """Holder + insert top view as a standalone SVG."""
+    pts_all = [pts for pts, _ in m.shapes]
+    xs = [p[0] for pts in pts_all for p in pts]
+    ys = [p[1] for pts in pts_all for p in pts]
+    aspect = (max(xs) - min(xs)) / max(max(ys) - min(ys), 1e-6)
+    h = float(height_px)
+    w = min(max(h * aspect + 12, 40.0), float(max_w))
+    tf, s, _ = _fit(pts_all, (0, 0, w, h))
+    parts = [_svg_open(w, h)]
+    parts += _draw_shapes(m, _with_turn_break(m), tf, s)
+    parts.append(_comp_point(tf, m))
     parts.append("</svg>")
     return "\n".join(parts)
 
 
-# -- Turning inserts (sub-type renderers) ----------------------------------
+def _with_turn_break(m: _TurnModel) -> list:
+    """Shapes with the shank's top edge drawn as a zig-zag break line."""
+    if not m.break_top:
+        return m.shapes
+    shank, style = m.shapes[0]
+    xs = [p[0] for p in shank]
+    x0, x1 = min(xs), max(xs)
+    yt = max(p[1] for p in shank)
+    yb = min(p[1] for p in shank)
+    amp = (x1 - x0) * 0.06
+    n = 6
+    zig = [(x1 - (x1 - x0) * i / n, yt - (amp if i % 2 else 0.0)) for i in range(n + 1)]
+    poly = [(x0, yb), (x1, yb)] + zig + [(x0, yb)]
+    return [(poly[:-1], style)] + m.shapes[1:]
 
-def _draw_insert_general(parts, tool, insert_sz, nr_mm, insert_h,
-                         shank_w, hand, scale, cx, y):
-    """General OD turning — ISO insert at bottom-corner of shank.
 
-    The insert is offset toward the hand side of the shank, mimicking
-    how a real turning insert sits in its pocket at the shank corner.
-    The ISO included angle is derived from ``insert_type``
-    (defaults to 55° diamond / ISO D).
+def package_layout(panel_px: int = 150) -> dict:
+    """Geometry of the turning package strip, in SVG px.
+
+    ``boxes`` are the three image panels ``(x, y, w, h)``; captions sit in
+    the ``caption_h`` band under each.  The PDF writer reads this to place
+    its own captions, because fpdf2 does not draw SVG ``<text>``.
     """
-    angle_deg = _parse_insert_angle(tool)
-    sw = shank_w * scale / 2
-    ih = insert_h * scale
-    ins = insert_sz * scale / 2
-    sign = -1 if hand == "L" else 1
-
-    # Offset insert horizontally toward the hand side.
-    ins_cx = cx + sign * max(sw * 0.35, 1)
-
-    # ---- Round insert (ISO R) ----
-    if angle_deg >= 360:
-        seat_h = max(ih - ins * 2, 0)
-        if seat_h > 0:
-            parts.append(
-                f'<rect fill="{_COL_SHAFT}" stroke="{_COL_SHAFT_S}" stroke-width="0.5" '
-                f'x="{cx - sw:.1f}" y="{y:.1f}" '
-                f'width="{sw * 2:.1f}" height="{seat_h:.1f}"/>'
-            )
-        ball_cy = y + seat_h + ins
-        parts.append(
-            f'<circle fill="{_COL_INSERT}" stroke="{_COL_INSERT_S}" stroke-width="0.5" '
-            f'cx="{ins_cx:.1f}" cy="{ball_cy:.1f}" r="{ins:.1f}"/>'
-        )
-        _draw_comp_point(parts, ins_cx, ball_cy + ins)
-        return
-
-    # ---- Square insert (ISO S, 90°) ----
-    if abs(angle_deg - 90) < 1 and "S" in (tool.insert_type or "").upper():
-        seat_h = max(ih - ins * 2, 0)
-        if seat_h > 0:
-            parts.append(
-                f'<rect fill="{_COL_SHAFT}" stroke="{_COL_SHAFT_S}" stroke-width="0.5" '
-                f'x="{cx - sw:.1f}" y="{y:.1f}" '
-                f'width="{sw * 2:.1f}" height="{seat_h:.1f}"/>'
-            )
-        # Square rotated 45° so a corner points downward.
-        iy = y + seat_h
-        side = ins * math.sqrt(2)
-        parts.append(
-            f'<polygon fill="{_COL_INSERT}" stroke="{_COL_INSERT_S}" stroke-width="0.5" '
-            f'points="{ins_cx:.1f},{iy:.1f} '
-            f'{ins_cx + side / 2:.1f},{iy + side / 2:.1f} '
-            f'{ins_cx:.1f},{iy + side:.1f} '
-            f'{ins_cx - side / 2:.1f},{iy + side / 2:.1f}"/>'
-        )
-        _draw_nose_radius(parts, nr_mm, scale, ins_cx, iy + side)
-        _draw_comp_point(parts, ins_cx, iy + side)
-        return
-
-    # ---- Diamond / rhombus insert (angle < 180°) ----
-    half_a = math.radians(angle_deg / 2)
-    hw = ins * math.sin(half_a)  # half-width at widest
-    hh = ins * math.cos(half_a)  # half-height from centre to tip
-
-    # Seat extension to fill the gap above the insert.
-    diamond_h = hh * 2
-    seat_h = max(ih - diamond_h, 0)
-    if seat_h > 0:
-        parts.append(
-            f'<rect fill="{_COL_SHAFT}" stroke="{_COL_SHAFT_S}" stroke-width="0.5" '
-            f'x="{cx - sw:.1f}" y="{y:.1f}" '
-            f'width="{sw * 2:.1f}" height="{seat_h:.1f}"/>'
-        )
-
-    # Diamond polygon centred on ins_cx: top-tip → right → bottom-tip → left.
-    iy = y + seat_h
-    mid = iy + hh
-    parts.append(
-        f'<polygon fill="{_COL_INSERT}" stroke="{_COL_INSERT_S}" stroke-width="0.5" '
-        f'points="{ins_cx:.1f},{iy:.1f} '
-        f'{ins_cx + sign * hw:.1f},{mid:.1f} '
-        f'{ins_cx:.1f},{iy + diamond_h:.1f} '
-        f'{ins_cx - sign * hw:.1f},{mid:.1f}"/>'
-    )
-
-    _draw_nose_radius(parts, nr_mm, scale, ins_cx, iy + diamond_h)
-    _draw_comp_point(parts, ins_cx, iy + diamond_h)
+    gap, margin, cap_h = 12.0, 4.0, 30.0
+    pw = ph = float(panel_px)
+    return {
+        "width": margin * 2 + pw * 3 + gap * 2,
+        "height": margin * 2 + ph + cap_h,
+        "boxes": [(margin + i * (pw + gap), margin, pw, ph) for i in range(3)],
+        "caption_h": cap_h,
+    }
 
 
-def _draw_insert_boring(parts, tool, insert_sz, nr_mm, insert_h,
-                        shank_w, hand, scale, cx, y):
-    """Boring bar — cylindrical bar body with an offset insert.
+def turning_package_captions(tool: "ToolInfo", units: str = "mm") -> list:
+    """``[(title, detail), ...]`` for the three package panels."""
+    return _package_captions(_turning_model(tool, units))
 
-    The bar diameter equals ``diameter``; the insert sits at the edge
-    of the bar bottom.  Hand determines which side the insert protrudes.
+
+def _package_captions(m: _TurnModel) -> list:
+    block = "Tool + block" if m.solid else "Holder + insert + block"
+    if m.solid:
+        return [("Cutting tip", "solid tool, no insert"),
+                ("Solid tool", m.caption_holder), (block, "")]
+    return [("Insert", m.caption_insert), ("Holder + insert", m.caption_holder),
+            (block, "")]
+
+
+def render_turning_package_svg(tool: "ToolInfo", units: str = "mm",
+                               panel_px: int = 150, captions: bool = True) -> str:
+    """Three-image strip for a turning tool, meant to sit under its table:
+
+    1. the insert alone (inscribed circle dashed) — for a ``[solid]`` tool,
+       a close-up of the ground cutting tip instead;
+    2. holder + insert (or the solid tool as one body);
+    3. holder + insert + tool block: ``tool.block_image`` (a raster file
+       path or data URI captured Fusion-side) when set, else a placeholder.
+
+    Caption text uses ``currentColor`` so it follows the page's text colour
+    (light or dark theme) when the SVG is inlined in HTML.
     """
-    angle_deg = _parse_insert_angle(tool)
-    bar_w = insert_sz * scale / 2
-    ih = insert_h * scale
-    ins = min(bar_w * 0.5, ih * 0.25)
-    ins = max(ins, 2)
+    m = _turning_model(tool, units)
+    lay = package_layout(panel_px)
+    boxes = lay["boxes"]
+    image, img_size = _image_href(getattr(tool, "block_image", "") or "")
+    parts = [_svg_open(lay["width"], lay["height"], xlink=bool(image))]
 
-    sign = -1 if hand == "L" else 1
+    frame_col = "#8a8f98"
+    for bx, by, bw, bh in boxes:
+        parts.append(f'<rect x="{_f(bx)}" y="{_f(by)}" width="{_f(bw)}" height="{_f(bh)}" '
+                     f'rx="4" fill="none" stroke="{frame_col}" stroke-width="0.6" '
+                     f'stroke-opacity="0.6"/>')
 
-    # Cylindrical boring bar body.
-    body_h = max(ih - ins * 2, ih * 0.6)
-    parts.append(
-        f'<rect fill="{_COL_FLUTE}" stroke="{_COL_FLUTE_S}" stroke-width="0.5" '
-        f'x="{cx - bar_w:.1f}" y="{y:.1f}" '
-        f'width="{bar_w * 2:.1f}" height="{body_h:.1f}" '
-        f'rx="{min(bar_w * 0.15, 2):.1f}"/>'
-    )
-
-    # Insert at the edge.
-    iy = y + body_h - ins
-    ix = cx + sign * bar_w
-
-    if angle_deg >= 360:
-        # Round insert.
-        parts.append(
-            f'<circle fill="{_COL_INSERT}" stroke="{_COL_INSERT_S}" stroke-width="0.4" '
-            f'cx="{ix:.1f}" cy="{iy + ins:.1f}" r="{ins:.1f}"/>'
-        )
-        _draw_comp_point(parts, ix, iy + ins * 2)
+    # 1 — insert (or solid tip close-up).
+    if m.solid:
+        xs = [p[0] for p in m.insert]
+        ys = [p[1] for p in m.insert]
+        ext = max(max(xs) - min(xs), max(ys) - min(ys)) * 0.9
+        clip = (min(xs) - ext, min(ys) - ext * 0.3, max(xs) + ext, max(ys) + ext * 1.2)
+        tf, s, _ = _fit([[(clip[0], clip[1]), (clip[2], clip[3])]], boxes[0])
+        parts += _draw_shapes(m, m.shapes, tf, s, clip=clip)
     else:
-        # Diamond insert.
-        parts.append(
-            f'<polygon fill="{_COL_INSERT}" stroke="{_COL_INSERT_S}" stroke-width="0.4" '
-            f'points="{ix:.1f},{iy:.1f} '
-            f'{ix + sign * ins:.1f},{iy + ins:.1f} '
-            f'{ix:.1f},{iy + ins * 2:.1f} '
-            f'{ix - sign * ins:.1f},{iy + ins:.1f}"/>'
-        )
-        _draw_comp_point(parts, ix, iy + ins * 2)
+        pts = [m.insert]
+        if m.ic:
+            cx, cy, r = m.ic
+            pts.append(_circle_pts(cx, cy, r))
+        tf, s, _ = _fit(pts, boxes[0], pad=14.0)
+        parts += _draw_shapes(m, [(m.insert, "insert")], tf, s)
+        if m.ic:
+            cx, cy, r = m.ic
+            x, y = tf(cx, cy)
+            parts.append(f'<circle fill="none" stroke="{frame_col}" stroke-width="0.7" '
+                         f'stroke-dasharray="3,2" cx="{_f(x)}" cy="{_f(y)}" r="{_f(r * s)}"/>')
+    parts.append(_comp_point(tf, m))
+
+    # 2 — holder + insert.
+    shapes = _with_turn_break(m)
+    tf, s, _ = _fit([p for p, _ in shapes], boxes[1])
+    parts += _draw_shapes(m, shapes, tf, s)
+    parts.append(_comp_point(tf, m))
+
+    # 3 — holder + insert + tool block.
+    bx, by, bw, bh = boxes[2]
+    if image:
+        # Fit the raster ourselves: fpdf2 ignores preserveAspectRatio.
+        iw, ih = img_size or (bw, bh)
+        k = min((bw - 4) / iw, (bh - 4) / ih)
+        w, h = iw * k, ih * k
+        parts.append(f'<image x="{_f(bx + (bw - w) / 2)}" y="{_f(by + (bh - h) / 2)}" '
+                     f'width="{_f(w)}" height="{_f(h)}" '
+                     f'href="{image}" xlink:href="{image}"/>')
+    else:
+        parts.append(f'<rect x="{_f(bx + 10)}" y="{_f(by + 10)}" width="{_f(bw - 20)}" '
+                     f'height="{_f(bh - 20)}" rx="6" fill="none" stroke="{frame_col}" '
+                     f'stroke-width="1" stroke-dasharray="5,4"/>')
+        if captions:
+            parts.append(_text(bx + bw / 2, by + bh / 2 - 4, "no block image", 10, 0.75))
+            parts.append(_text(bx + bw / 2, by + bh / 2 + 10, "(3-D tool block)", 9, 0.55))
+
+    if captions:
+        for (bx, by, bw, bh), (title, sub) in zip(boxes, _package_captions(m)):
+            parts.append(_text(bx + bw / 2, by + bh + 13, title, 10.5, 1.0, bold=True))
+            if sub:
+                parts.append(_text(bx + bw / 2, by + bh + 25, sub, 9, 0.7))
+    parts.append("</svg>")
+    return "\n".join(parts)
 
 
-def _draw_insert_grooving(parts, tool, insert_sz, gw_mm, nr_mm,
-                           insert_h, shank_w, hand, scale, cx, y):
-    """Grooving / parting / cut-off — blade insert extending below holder jaws.
-
-    The blade is centred on the shank and extends downward from between
-    two clamping jaws.  Width comes from ``groove_width`` when available.
-    """
-    sw = shank_w * scale / 2
-    blade_w_mm = gw_mm if gw_mm > 0 else insert_sz * 0.25
-    blade_w = max(blade_w_mm * scale / 2, 1.5)
-    ih = insert_h * scale
-
-    # Jaw section — two jaws with a slot for the blade.
-    jaw_h = max(ih * 0.35, 3)
-    slot_half = blade_w * 1.2  # slot slightly wider than blade
-
-    # Left jaw.
-    left_jaw_w = max(sw - slot_half, 1)
-    parts.append(
-        f'<rect fill="{_COL_SHAFT}" stroke="{_COL_SHAFT_S}" stroke-width="0.5" '
-        f'x="{cx - sw:.1f}" y="{y:.1f}" '
-        f'width="{left_jaw_w:.1f}" height="{jaw_h:.1f}"/>'
-    )
-    # Right jaw.
-    right_x = cx + slot_half
-    right_jaw_w = max(sw - slot_half, 1)
-    parts.append(
-        f'<rect fill="{_COL_SHAFT}" stroke="{_COL_SHAFT_S}" stroke-width="0.5" '
-        f'x="{right_x:.1f}" y="{y:.1f}" '
-        f'width="{right_jaw_w:.1f}" height="{jaw_h:.1f}"/>'
-    )
-
-    # Blade insert — centred, starts partway up into the jaws (clamped)
-    # and extends below them.
-    clamp_overlap = jaw_h * 0.4
-    by = y + jaw_h - clamp_overlap
-    blade_h = max(ih - jaw_h + clamp_overlap, blade_w * 3)
-    parts.append(
-        f'<rect fill="{_COL_INSERT}" stroke="{_COL_INSERT_S}" stroke-width="0.5" '
-        f'x="{cx - blade_w:.1f}" y="{by:.1f}" '
-        f'width="{blade_w * 2:.1f}" height="{blade_h:.1f}" '
-        f'rx="{min(blade_h * 0.02, 0.5):.1f}"/>'
-    )
-
-    # Nose radius indicators at the two bottom corners.
-    if nr_mm > 0:
-        nr = min(nr_mm * scale, blade_w * 0.8)
-        for sx in (-1, 1):
-            parts.append(
-                f'<circle fill="none" stroke="{_COL_INSERT_S}" stroke-width="0.3" '
-                f'cx="{cx + sx * (blade_w - nr):.1f}" '
-                f'cy="{by + blade_h - nr:.1f}" r="{nr:.1f}"/>'
-            )
-    _draw_comp_point(parts, cx, by + blade_h)
+def _text(x, y, s, size, opacity=1.0, bold=False) -> str:
+    weight = ' font-weight="bold"' if bold else ""
+    op = f' fill-opacity="{_f(opacity)}"' if opacity < 1 else ""
+    return (f'<text x="{_f(x)}" y="{_f(y)}" text-anchor="middle" '
+            f'font-family="Helvetica, Arial, sans-serif" font-size="{_f(size)}"'
+            f'{weight} fill="currentColor"{op}>{_xml_escape(s)}</text>')
 
 
-def _draw_insert_threading(parts, tool, insert_sz, insert_h,
-                           shank_w, hand, scale, cx, y):
-    """Threading insert — V-shaped (60°) tip on a carrier extension.
-
-    Uses a 60° included angle for standard metric/UNC threading inserts.
-    The insert is offset toward the hand side, like general turning.
-    """
-    sw = shank_w * scale / 2
-    ins_w = insert_sz * scale / 2
-    ih = insert_h * scale
-    sign = -1 if hand == "L" else 1
-
-    # Offset insert toward the hand side.
-    ins_cx = cx + sign * max(sw * 0.35, 1)
-
-    # Carrier (shank extension / insert holder jaw).
-    seat_h = max(ih * 0.35, 3)
-    parts.append(
-        f'<rect fill="{_COL_SHAFT}" stroke="{_COL_SHAFT_S}" stroke-width="0.5" '
-        f'x="{cx - sw:.1f}" y="{y:.1f}" '
-        f'width="{sw * 2:.1f}" height="{seat_h:.1f}"/>'
-    )
-
-    # Triangular V-shaped insert (60° point).
-    vy = y + seat_h
-    v_h = max(ih - seat_h, 3)
-    half_angle = math.radians(30)  # 60° / 2
-    tip_hw = v_h * math.tan(half_angle)  # half-width at top of triangle
-    parts.append(
-        f'<polygon fill="{_COL_INSERT}" stroke="{_COL_INSERT_S}" stroke-width="0.5" '
-        f'points="{ins_cx - tip_hw:.1f},{vy:.1f} '
-        f'{ins_cx + tip_hw:.1f},{vy:.1f} '
-        f'{ins_cx:.1f},{vy + v_h:.1f}"/>'
-    )
-    _draw_comp_point(parts, ins_cx, vy + v_h)
+def _png_size(data: bytes):
+    """(width, height) from a PNG header, or None."""
+    if data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) >= 24:
+        return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+    return None
 
 
-def _draw_nose_radius(parts, nr_mm, scale, cx, tip_y):
-    """Draw a small arc indicator at the bottom vertex of an insert."""
-    if nr_mm <= 0:
-        return
-    nr = min(nr_mm * scale, 6)
-    if nr < 0.3:
-        return
-    parts.append(
-        f'<circle fill="none" stroke="{_COL_INSERT_S}" stroke-width="0.3" '
-        f'cx="{cx:.1f}" cy="{tip_y - nr:.1f}" r="{nr:.1f}"/>'
-    )
-
-
-def _draw_comp_point(parts, cx, tip_y):
-    """Draw a small red compensation-point indicator at the tool nose."""
-    parts.append(
-        f'<circle fill="red" fill-opacity="0.6" stroke="none" '
-        f'cx="{cx:.1f}" cy="{tip_y:.1f}" r="2.5"/>'
-    )
+def _image_href(src: str):
+    """``(data_uri, (w, h) or None)`` for *src*: a data URI, or a PNG / JPEG
+    file path.  An unreadable or unsupported source gives ``("", None)``."""
+    if not src:
+        return "", None
+    if src.startswith("data:"):
+        size = None
+        if src.startswith("data:image/png;base64,"):
+            try:
+                size = _png_size(base64.b64decode(src.split(",", 1)[1][:64] + "=="))
+            except Exception:
+                size = None
+        return src, size
+    ext = os.path.splitext(src)[1].lower()
+    mime = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg"}.get(ext)
+    if not mime or not os.path.isfile(src):
+        return "", None
+    with open(src, "rb") as fh:
+        data = fh.read()
+    return f"data:{mime};base64," + base64.b64encode(data).decode("ascii"), _png_size(data)
 
 
 # ---------------------------------------------------------------------------
 # File I/O
 # ---------------------------------------------------------------------------
 
+def zone_legend_html() -> str:
+    """One-line HTML key for the milling zone colours (no newlines, so it
+    can sit inside an Obsidian callout line)."""
+    items = []
+    for key, label in (("flute", "flute"), ("shoulder", "shoulder"),
+                       ("shaft", "shaft"), ("holder", "holder")):
+        fill, stroke = STYLE[key]
+        items.append(
+            f'<span style="white-space:nowrap;margin-right:6px;">'
+            f'<span style="display:inline-block;width:9px;height:9px;'
+            f'background:{fill};border:1px solid {stroke};margin-right:3px;'
+            f'vertical-align:middle;"></span>{label}</span>')
+    return f'<div style="font-size:10px;opacity:0.8;margin-top:2px;">{"".join(items)}</div>'
+
+
+def tool_svg_markup(tool: "ToolInfo", height_px: int = 200, units: str = "mm") -> str:
+    """The graphic a setup sheet shows: the 3-image package for a turning
+    tool, the side profile for everything else."""
+    if getattr(tool, "is_turning_tool", False):
+        return render_turning_package_svg(tool, units)
+    return render_tool_svg(tool, height_px)
+
+
 def save_tool_svg(tool: "ToolInfo", output_dir: str, doc_name: str,
-                  height_px: int = 200) -> str:
-    svg = render_tool_svg(tool, height_px)
+                  height_px: int = 200, units: str = "mm") -> str:
+    svg = tool_svg_markup(tool, height_px, units)
     os.makedirs(output_dir, exist_ok=True)
     uid = tool.uid or f"T{tool.tool_number}"
     desc_slug = _safe(tool.description)[:30] if tool.description else ""
@@ -1297,11 +1327,12 @@ def save_tool_svg(tool: "ToolInfo", output_dir: str, doc_name: str,
 
 
 def save_all_tool_svgs(tools: list["ToolInfo"], output_dir: str,
-                       doc_name: str, height_px: int = 200) -> dict[str, str]:
+                       doc_name: str, height_px: int = 200,
+                       units: str = "mm") -> dict[str, str]:
     paths: dict[str, str] = {}
     for t in tools:
         uid = t.uid or f"T{t.tool_number}"
-        paths[uid] = save_tool_svg(t, output_dir, doc_name, height_px)
+        paths[uid] = save_tool_svg(t, output_dir, doc_name, height_px, units)
     return paths
 
 

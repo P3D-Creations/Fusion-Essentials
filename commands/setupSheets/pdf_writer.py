@@ -9,10 +9,12 @@ use.  A graceful error is shown if that fails.
 from __future__ import annotations
 
 import os
+import re
 import sys
 from typing import TYPE_CHECKING
 
 from . import formatters as _fmt
+from . import tool_renderer as _tool_renderer
 detect_units = _fmt.detect_units
 resolve_units = _fmt.resolve_units
 format_dim = _fmt.format_dim
@@ -57,6 +59,27 @@ def _ensure_fpdf():
     return FPDF
 
 
+# fpdf2's built-in Helvetica covers Latin-1 only and RAISES on anything else,
+# so a single "—" placeholder (printed for every empty field) used to abort
+# the whole export.  Text is folded to Latin-1 at fpdf2's one entry point.
+_LATIN1_FOLD = str.maketrans({
+    "—": "-", "–": "-", "…": "...", "‘": "'", "’": "'",
+    "“": '"', "”": '"', "″": '"', "′": "'", "•": "*",
+})
+
+
+def _latin1(text: str) -> str:
+    return text.translate(_LATIN1_FOLD).encode("latin-1", "replace").decode("latin-1")
+
+
+def _core_font_safe(FPDF):
+    """An FPDF subclass whose text is folded to Latin-1 before encoding."""
+    class _SafeFPDF(FPDF):
+        def normalize_text(self, text):
+            return super().normalize_text(_latin1(text))
+    return _SafeFPDF
+
+
 # ---------------------------------------------------------------------------
 # Public
 # ---------------------------------------------------------------------------
@@ -87,7 +110,7 @@ def write_pdf(
     safe_name = _safe_filename(sheet.document_name)
     pdf_path = os.path.join(pdf_dir, f"{safe_name}.pdf")
 
-    pdf = FPDF(orientation="P", unit="mm", format="A4")
+    pdf = _core_font_safe(FPDF)(orientation="P", unit="mm", format="A4")
     pdf.set_auto_page_break(auto=True, margin=15)
     pdf.add_page()
 
@@ -184,77 +207,52 @@ def _pdf_setup_section(pdf, si: "SetupInfo", image_paths, units, combine, svg_ma
 
 
 def _pdf_tool_cards(pdf, tools: list, machine: str, units: str, svg_map: dict) -> None:
-    """Draw tool cards in a 2-column grid layout."""
+    """Draw tool cards in a 2-column grid layout.
+
+    A milling tool's side profile sits at the right edge of its card; a
+    turning tool's three-image package (insert / holder + insert / holder +
+    insert + block) runs full card width underneath its rows.  fpdf2 draws
+    SVG shapes but not SVG ``<text>``, so the package captions are written
+    here at the positions ``tool_renderer.package_layout`` gives.
+    """
     pdf.set_font("Helvetica", "B", 10)
     title = f"Tool List — {machine}" if machine else "Tool List"
     pdf.cell(0, 7, title, ln=True)
     pdf.ln(2)
 
     usable_w = pdf.w - pdf.l_margin - pdf.r_margin
-    card_w = (usable_w - 4) / 2  # 4mm gap between two columns
     card_gap = 4
+    card_w = (usable_w - card_gap) / 2
+    row_h = 0.0
+    start_y = pdf.get_y()
 
     for idx, t in enumerate(tools):
-        offsets = _offsets_str(t)
-        rows = [
-            ("Dia", format_dim(t.diameter, units)),
-            ("CR", format_dim(t.corner_radius, units) if t.corner_radius else "—"),
-            ("Flutes", str(t.number_of_flutes)),
-            ("Flute L", format_dim(t.flute_length, units)),
-            ("Below H", format_dim(t.length_below_holder, units)),
-            ("Assy L", format_dim(t.overall_length, units)),
-        ]
-        if offsets != "—":
-            rows.append(("Offsets", offsets))
-        rows.extend([
-            ("Holder", (t.holder_description or "—")[:24]),
-            ("Part #", (t.part_number or "—")[:18]),
-        ])
+        rows = _card_rows(t, units)
+        uid = t.uid or f"T{t.tool_number}"
+        svg_path = svg_map.get(uid)
+        if svg_path and not os.path.isfile(svg_path):
+            svg_path = None
+        turning = getattr(t, "is_turning_tool", False)
 
-        # Speed/feed — CSS-aware for turning tools.
-        if getattr(t, "is_css", False) and getattr(t, "surface_speed", 0) > 0:
-            ss = t.surface_speed
-            if units == "mm":
-                ss_display = f"{ss / 1000:.0f} m/min"
-            else:
-                ss_display = f"{ss / 12:.1f} ft/min"
-            rows.append(("Sfc Spd", ss_display))
-            fpr = getattr(t, "feed_per_rev", 0)
-            if fpr > 0:
-                fpr_unit = "mm/rev" if units == "mm" else "in/rev"
-                rows.append(("Feed/Rev", f"{fpr:.3f} {fpr_unit}"))
-            mss = getattr(t, "max_spindle_speed", 0)
-            if mss > 0:
-                rows.append(("Max RPM", format_rpm(mss)))
-        elif getattr(t, "is_turning_tool", False):
-            rows.append(("Max RPM", format_rpm(t.max_rpm)))
-            fpr = getattr(t, "feed_per_rev", 0)
-            if fpr > 0:
-                fpr_unit = "mm/rev" if units == "mm" else "in/rev"
-                rows.append(("Feed/Rev", f"{fpr:.3f} {fpr_unit}"))
-            else:
-                rows.append(("Max Feed", format_feedrate(t.max_feedrate, units)))
-        else:
-            rows.append(("Max RPM", format_rpm(t.max_rpm)))
-            rows.append(("Max Feed", format_feedrate(t.max_feedrate, units)))
-
-        rows.append(("Time", seconds_to_hms(t.cycle_time_seconds)))
+        side_w = 16.0 if (svg_path and not turning) else 0.0
+        body_rows = (len(rows) + 1) // 2
+        body_h = 5 + body_rows * 3.5 + 2
+        pkg_h = 0.0
+        if svg_path and turning:
+            lay = _tool_renderer.package_layout()
+            pkg_h = (card_w - 2) * lay["height"] / lay["width"]
+        card_h = max(body_h, 30.0 if side_w else 0.0) + pkg_h
 
         col = idx % 2
         if col == 0:
-            # Check if we need a new page (estimate card height ~40mm).
-            if pdf.get_y() + 42 > pdf.h - pdf.b_margin:
-                pdf.add_page()
             start_y = pdf.get_y()
-
+            row_h = 0.0
+            if start_y + card_h > pdf.h - pdf.b_margin:
+                pdf.add_page()
+                start_y = pdf.get_y()
         x0 = pdf.l_margin + col * (card_w + card_gap)
         y0 = start_y
-
-        # Card border.
-        card_h = 4.5 + len(rows) * 3.5 / 2 + 2  # header + 2-col body + padding
-        # Calculate actual height: header 5, then ceil(rows/2) * 3.5
-        body_rows = (len(rows) + 1) // 2
-        card_h = 5 + body_rows * 3.5 + 2
+        row_h = max(row_h, card_h)
         pdf.rect(x0, y0, card_w, card_h)
 
         # Header line: T# + description.
@@ -267,27 +265,146 @@ def _pdf_tool_cards(pdf, tools: list, machine: str, units: str, svg_map: dict) -
         pdf.cell(card_w - 14, 4, t.description[:30])
 
         # Body: 2-column key-value pairs.
-        body_x = x0 + 1
-        body_y = y0 + 6
-        half_w = (card_w - 2) / 2
+        half_w = (card_w - 2 - side_w) / 2
         for i, (label, val) in enumerate(rows):
-            r = i // 2
-            c = i % 2
-            px = body_x + c * half_w
-            py = body_y + r * 3.5
-            pdf.set_xy(px, py)
+            pdf.set_xy(x0 + 1 + (i % 2) * half_w, y0 + 6 + (i // 2) * 3.5)
             pdf.set_font("Helvetica", "", 5.5)
             pdf.set_text_color(130, 130, 130)
             pdf.cell(12, 3, label)
             pdf.set_text_color(0, 0, 0)
             pdf.set_font("Helvetica", "", 6)
-            pdf.cell(half_w - 12, 3, val)
+            pdf.cell(half_w - 12, 3, str(val)[:24])
 
-        # If this was the right column, advance Y.
+        if svg_path and not turning:
+            _pdf_svg(pdf, svg_path, x0 + card_w - side_w - 1, y0 + 5,
+                     side_w, card_h - 6)
+        elif svg_path:
+            _pdf_package(pdf, t, units, svg_path, x0 + 1, y0 + body_h, card_w - 2)
+
         if col == 1 or idx == len(tools) - 1:
-            pdf.set_y(start_y + card_h + 2)
+            pdf.set_y(start_y + row_h + 2)
 
     pdf.ln(3)
+
+
+def _card_rows(t, units: str) -> list:
+    """Label / value rows for one PDF tool card."""
+    offsets = _offsets_str(t)
+    if getattr(t, "is_turning_tool", False):
+        insert = "Solid (no insert)" if getattr(t, "is_solid_tool", False) \
+            else (t.insert_type or "—")
+        rows = [("Insert", insert), ("Hand", t.hand or "—")]
+        if t.inscribed_circle:
+            rows.append(("IC", format_dim(t.inscribed_circle, units)))
+        if t.edge_length:
+            rows.append(("Edge L", format_dim(t.edge_length, units)))
+        if t.nose_radius:
+            rows.append(("Nose R", format_dim(t.nose_radius, units)))
+        if t.groove_width:
+            rows.append(("Groove W", format_dim(t.groove_width, units)))
+        if t.thread_pitch:
+            rows.append(("Pitch", format_dim(t.thread_pitch, units)))
+        if t.holder_type:
+            rows.append(("Holder T", t.holder_type))
+        if t.compensation_mode:
+            rows.append(("Comp", t.compensation_mode))
+    else:
+        rows = [
+            ("Dia", format_dim(t.diameter, units)),
+            ("CR", format_dim(t.corner_radius, units) if t.corner_radius else "—"),
+            ("Flutes", str(t.number_of_flutes)),
+            ("Flute L", format_dim(t.flute_length, units)),
+            ("Below H", format_dim(t.length_below_holder, units)),
+            ("Assy L", format_dim(t.overall_length, units)),
+        ]
+    if offsets != "—":
+        rows.append(("Offsets", offsets))
+    rows.extend([
+        ("Holder", (t.holder_description or "—")[:24]),
+        ("Part #", (t.part_number or "—")[:18]),
+    ])
+
+    # Speed/feed — CSS-aware for turning tools.
+    if getattr(t, "is_css", False) and getattr(t, "surface_speed", 0) > 0:
+        ss = t.surface_speed
+        if units == "mm":
+            ss_display = f"{ss / 1000:.0f} m/min"
+        else:
+            ss_display = f"{ss / 12:.1f} ft/min"
+        rows.append(("Sfc Spd", ss_display))
+        fpr = getattr(t, "feed_per_rev", 0)
+        if fpr > 0:
+            fpr_unit = "mm/rev" if units == "mm" else "in/rev"
+            rows.append(("Feed/Rev", f"{fpr:.3f} {fpr_unit}"))
+        mss = getattr(t, "max_spindle_speed", 0)
+        if mss > 0:
+            rows.append(("Max RPM", format_rpm(mss)))
+    elif getattr(t, "is_turning_tool", False):
+        rows.append(("Max RPM", format_rpm(t.max_rpm)))
+        fpr = getattr(t, "feed_per_rev", 0)
+        if fpr > 0:
+            fpr_unit = "mm/rev" if units == "mm" else "in/rev"
+            rows.append(("Feed/Rev", f"{fpr:.3f} {fpr_unit}"))
+        else:
+            rows.append(("Max Feed", format_feedrate(t.max_feedrate, units)))
+    else:
+        rows.append(("Max RPM", format_rpm(t.max_rpm)))
+        rows.append(("Max Feed", format_feedrate(t.max_feedrate, units)))
+
+    rows.append(("Time", seconds_to_hms(t.cycle_time_seconds)))
+    return rows
+
+
+_SVG_SIZE_RE = re.compile(r'<svg[^>]*?\bwidth="([\d.]+)"[^>]*?\bheight="([\d.]+)"')
+
+
+def _pdf_svg(pdf, svg_path: str, x: float, y: float, w: float, h: float) -> None:
+    """Place an SVG inside the (w x h) mm box, centred, aspect kept.
+
+    A drawing fpdf2 cannot parse is skipped: the card's rows still print.
+    """
+    try:
+        with open(svg_path, "r", encoding="utf-8") as fh:
+            m = _SVG_SIZE_RE.search(fh.read(2000))
+        sw, sh = (float(m.group(1)), float(m.group(2))) if m else (w, h)
+        k = min(w / sw, h / sh)
+        pdf.image(svg_path, x=x + (w - sw * k) / 2, y=y + (h - sh * k) / 2,
+                  w=sw * k, h=sh * k)
+    except Exception:
+        pass
+
+
+def _pdf_package(pdf, t, units: str, svg_path: str, x: float, y: float, w: float) -> None:
+    """The turning package strip at (x, y), *w* mm wide, plus its captions."""
+    lay = _tool_renderer.package_layout()
+    k = w / lay["width"]
+    try:
+        pdf.image(svg_path, x=x, y=y, w=w, h=lay["height"] * k)
+    except Exception:
+        return
+    try:
+        captions = _tool_renderer.turning_package_captions(t, units)
+    except Exception:
+        return
+    has_block = bool(getattr(t, "block_image", ""))
+    for i, ((bx, by, bw, bh), (title, sub)) in enumerate(zip(lay["boxes"], captions)):
+        cx = x + (bx + bw / 2) * k
+        if i == 2 and not has_block:
+            pdf.set_font("Helvetica", "", 5.5)
+            pdf.set_text_color(120, 120, 120)
+            _centred(pdf, cx, y + (by + bh / 2) * k, "no block image")
+        pdf.set_text_color(0, 0, 0)
+        pdf.set_font("Helvetica", "B", 6)
+        _centred(pdf, cx, y + (by + bh + 12) * k, title)
+        if sub:
+            pdf.set_font("Helvetica", "", 5)
+            pdf.set_text_color(90, 90, 90)
+            _centred(pdf, cx, y + (by + bh + 24) * k, sub)
+    pdf.set_text_color(0, 0, 0)
+
+
+def _centred(pdf, cx: float, baseline_y: float, text: str) -> None:
+    pdf.text(cx - pdf.get_string_width(text) / 2, baseline_y, text)
 
 
 def _pdf_combined_tools(pdf, sheet: "SheetData", units: str, svg_map: dict) -> None:
