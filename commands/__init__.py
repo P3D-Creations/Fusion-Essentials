@@ -62,7 +62,8 @@ def start():
     settings.start(commands)
 
 def stop():
-    for command in commands:
-        command.stop()
+    # Each stop runs on its own: one that raises must not leave the rest registered, or the next
+    # start fails with "already exists".
+    settings.stop_each(commands)
     settings.stop()
     genPanels.stop() # we need to delete the panels last

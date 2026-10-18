@@ -43,8 +43,11 @@ def native_icon_folder(resource_name, fallback):
     parts = resource_name.split('/')
     for root in _install_roots():
         folder = os.path.join(root, _FUSION_UI_RESOURCES, *parts)
-        if os.path.isdir(folder) and any(n.startswith('16x16') for n in os.listdir(folder)):
-            return folder + os.sep
+        try:
+            if os.path.isdir(folder) and any(n.startswith('16x16') for n in os.listdir(folder)):
+                return folder + os.sep
+        except OSError:
+            continue
     return fallback
 
 
@@ -99,7 +102,8 @@ def compose_badged(native_svg, overlay_svg, size):
     import re
     x, y, width = _view_box(native_svg)
     body = _inner(native_svg)
-    body = re.sub(r'\bid="([^"]+)"', r'id="fe_n_\1"', body)
+    # Only a real id attribute: data-id= and other hyphenated names are left alone.
+    body = re.sub(r'(?<![\w:-])id="([^"]+)"', r'id="fe_n_\1"', body)
     body = re.sub(r'url\(#([^)]+)\)', r'url(#fe_n_\1)', body)
     body = re.sub(r'href="#([^"]+)"', r'href="#fe_n_\1"', body)
     scale = 256.0 / (width or 32.0) * _BASE_SCALE
@@ -131,6 +135,6 @@ def native_badged_icon(resource_name, overlay_folder, cache_dir, fallback):
                 with open(os.path.join(cache_dir, f'{size}x{size}-{theme}.svg'), 'w',
                           encoding='utf-8') as f:
                     f.write(compose_badged(base, overlay, size))
-    except OSError:
+    except (OSError, UnicodeDecodeError, ValueError):
         return fallback
     return cache_dir.rstrip('/\\') + os.sep

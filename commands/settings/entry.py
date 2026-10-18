@@ -49,36 +49,84 @@ _modules = []
 
 def start(commands: List):
     _modules[:] = list(commands)
-    cmd_def = ui.commandDefinitions.addButtonDefinition(CMD_ID, CMD_NAME, CMD_Description, ICON_FOLDER)
+    current_commands[:] = list(commands)
+    cmd_def = (ui.commandDefinitions.itemById(CMD_ID)
+               or ui.commandDefinitions.addButtonDefinition(CMD_ID, CMD_NAME, CMD_Description,
+                                                            ICON_FOLDER))
     futil.add_handler(cmd_def.commandCreated, command_created)
     # Settings is workspace-agnostic: place it in the add-in panel in both Design and Manufacture.
     genPanels.add_command_control(cmd_def, is_promoted=IS_PROMOTED, cam=True)
     feature_settings = shared_state.load_settings("FEATURE_ENABLEMENT")
+    enabled = []
     for command in commands:
-        name = command.CMD_ID.replace(" ", "_")
-        entry = feature_settings.get(name)
-        if isinstance(entry, dict):
-            if entry.get("default"):
-                try:
-                    command.start()
-                    running_commands.append(command)
-                except:
-                    command.stop()
+        entry = feature_settings.get(command.CMD_ID.replace(" ", "_"))
+        if isinstance(entry, dict) and entry.get("default"):
+            enabled.append(command)
+    failed = start_each(enabled)
+    if failed:
+        _report_start_failures(failed)
 
-    current_commands = commands
-    
+
+def start_each(commands) -> list:
+    """Start each command on its own; one that raises is stopped again and the rest still start.
+
+    Returns [(command name, error text)] for the ones that did not start.
+    """
+    failed = []
+    for command in commands:
+        try:
+            command.start()
+            running_commands.append(command)
+        except Exception as e:
+            futil.log(f'{CMD_NAME}: {_name(command)} did not start\n' + traceback.format_exc(),
+                      adsk.core.LogLevels.ErrorLogLevel, force_console=True)
+            failed.append((_name(command), f'{type(e).__name__}: {e}'))
+            stop_each([command])
+    return failed
+
+
+def stop_each(commands) -> list:
+    """Stop each command on its own, so one that raises does not leave the rest registered.
+
+    Returns [(command name, error text)] for the ones whose stop raised.
+    """
+    failed = []
+    for command in commands:
+        try:
+            command.stop()
+        except Exception as e:
+            futil.log(f'{CMD_NAME}: {_name(command)} did not stop cleanly\n' + traceback.format_exc(),
+                      adsk.core.LogLevels.ErrorLogLevel, force_console=True)
+            failed.append((_name(command), f'{type(e).__name__}: {e}'))
+    return failed
+
+
+def _name(command):
+    return str(getattr(command, 'CMD_NAME', None) or getattr(command, 'CMD_ID', None) or command)
+
+
+def _report_start_failures(failed):
+    lines = '\n'.join(f'- {name}: {error}' for name, error in failed)
+    message = (f'Fusion-Essentials started, but {len(failed)} command(s) did not:\n{lines}\n'
+               'The other commands are available. The Text Commands log has the details.')
+    try:
+        ui.messageBox(message, CMD_NAME)
+    except Exception:
+        futil.log(message, force_console=True)
+
 
 def stop():
-    for command in running_commands:
-        command.stop()
-
+    stop_each(list(running_commands))
     running_commands.clear()
     current_commands.clear()
-    # Remove the Settings control from every add-in panel it was placed in (Design + Manufacture).
-    genPanels.remove_command_control(CMD_ID, cam=True)
-    command_definition = ui.commandDefinitions.itemById(CMD_ID)
-    if command_definition:
-        command_definition.deleteMe()
+    try:
+        # Remove the Settings control from every add-in panel it was placed in (Design + Manufacture).
+        genPanels.remove_command_control(CMD_ID, cam=True)
+        command_definition = ui.commandDefinitions.itemById(CMD_ID)
+        if command_definition:
+            command_definition.deleteMe()
+    except Exception:
+        futil.handle_error(f'{CMD_NAME}.stop')
 
 def correct_path_relative(path: str) -> str:
     """Rebase a stored icon folder onto THIS install, falling back to one that exists.
@@ -150,9 +198,16 @@ def command_created(args):
                 futil.log(f'{CMD_NAME}: settings page {page_id!r} failed to build\n' + traceback.format_exc())
 
         futil.add_handler(args.command.inputChanged, input_changed_handler, local_handlers=local_handlers)
+        futil.add_handler(args.command.destroy, command_destroy, local_handlers=local_handlers)
 
     except:
         ui.messageBox('Failed:\n{}'.format(traceback.format_exc()))
+
+
+def command_destroy(args):
+    """The dialog closed: release its handlers so they do not pile up across openings."""
+    local_handlers.clear()
+    _input_map.clear()
 
 
 def _well_formed(module_data):

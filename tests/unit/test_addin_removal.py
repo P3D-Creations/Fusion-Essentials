@@ -13,6 +13,8 @@ import os
 import sys
 import types
 
+import pytest
+
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 _DIR = os.path.join(REPO_ROOT, 'commands', 'addinManager')
 _PKG = 'feaddinmgr'
@@ -99,10 +101,67 @@ def test_missing_folder_is_refused_with_reason():
 
 
 def test_folder_containing_self_is_refused():
-    roots = dict(ROOTS, addins='/repo')
-    p = removal.plan_removal('X', '/repo', classify.KIND_DEFAULT_FOLDER,
-                             dict(roots, addins='/'), '/repo/Fusion-Essentials', exists=ALWAYS)
+    group = ROOTS['addins'] + '/Group'
+    p = removal.plan_removal('X', group, classify.KIND_DEFAULT_FOLDER, ROOTS,
+                             group + '/Fusion-Essentials', exists=ALWAYS)
     assert p.action == removal.ACTION_REFUSE
+    assert 'contains Fusion-Essentials itself' in p.summary
+
+
+def test_dot_dot_cannot_climb_to_the_scan_root():
+    # '<AddIns>/x/..' is the AddIns folder itself: refused as not strictly inside it.
+    p = plan(ROOTS['addins'] + '/Thing/..', classify.KIND_DEFAULT_FOLDER)
+    assert p.action == removal.ACTION_REFUSE
+    assert 'not inside' in p.summary
+
+
+LINK = ROOTS['addins'] + '/Fusion-Essentials'
+CHECKOUT = '/code/Fusion-Essentials'
+
+
+def _resolve_link(path):
+    return CHECKOUT if path == LINK else path
+
+
+def test_the_checkout_row_of_a_linked_self_is_refused_before_its_link_is_trashed():
+    # Python runs this add-in from the link; Fusion also lists the checkout the link points to.
+    p = removal.plan_removal('FE', CHECKOUT, classify.KIND_USER_ADDED, ROOTS, LINK, exists=ALWAYS,
+                             linked=False, scan_link=LINK, realpath=_resolve_link)
+    assert p.action == removal.ACTION_REFUSE
+    assert 'is Fusion-Essentials itself' in p.summary
+
+
+def test_the_link_row_of_self_run_from_its_checkout_is_refused():
+    p = removal.plan_removal('FE', LINK, classify.KIND_DEFAULT_FOLDER, ROOTS, CHECKOUT, exists=ALWAYS,
+                             islink=lambda q: q == LINK, realpath=_resolve_link)
+    assert p.action == removal.ACTION_REFUSE
+    assert 'is Fusion-Essentials itself' in p.summary
+
+
+def test_a_scan_link_to_self_found_for_another_row_is_refused():
+    # However the link was found, the target is checked against self before anything moves.
+    p = removal.plan_removal('Other', '/code/other', classify.KIND_USER_ADDED, ROOTS, CHECKOUT,
+                             exists=ALWAYS, linked=False, scan_link=LINK, realpath=_resolve_link)
+    assert p.action == removal.ACTION_REFUSE
+    assert 'contains Fusion-Essentials itself' in p.summary
+
+
+def test_a_real_dev_symlink_to_self_is_never_planned_for_the_trash(tmp_path):
+    if not hasattr(os, 'symlink') or os.name == 'nt':
+        pytest.skip('needs POSIX symlinks')
+    addins = tmp_path / 'AddIns'
+    addins.mkdir()
+    checkout = tmp_path / 'code' / 'Fusion-Essentials'
+    checkout.mkdir(parents=True)
+    link = addins / 'Fusion-Essentials'
+    link.symlink_to(checkout)
+    roots = dict(ROOTS, addins=str(addins))
+    scan_link = removal.find_scan_link(str(checkout), roots)
+    assert scan_link == str(link)
+    p = removal.plan_removal('FE', str(checkout), classify.KIND_USER_ADDED, roots, str(link),
+                             linked=False, scan_link=scan_link)
+    assert p.action == removal.ACTION_REFUSE
+    assert link.is_symlink()
 
 
 def test_prefix_sibling_is_not_inside():
@@ -120,7 +179,8 @@ def test_move_to_trash_refuses_a_missing_path(tmp_path):
 def test_link_in_addins_folder_trashes_only_the_link():
     link = ROOTS['addins'] + '/Dev'
     p = removal.plan_removal('Dev', link, classify.KIND_DEFAULT_FOLDER, ROOTS, SELF, exists=ALWAYS,
-                             islink=lambda q: q == link, realpath=lambda q: '/code/dev-addin')
+                             islink=lambda q: q == link,
+                             realpath=lambda q: '/code/dev-addin' if q == link else q)
     assert p.action == removal.ACTION_TRASH
     assert p.target == link
     assert 'not touched' in p.summary
@@ -128,7 +188,7 @@ def test_link_in_addins_folder_trashes_only_the_link():
 
 def test_unlinked_user_path_removes_its_scan_link():
     p = removal.plan_removal('Dev', '/code/dev-addin', classify.KIND_USER_ADDED, ROOTS, SELF,
-                             linked=False, scan_link=ROOTS['addins'] + '/Dev')
+                             exists=ALWAYS, linked=False, scan_link=ROOTS['addins'] + '/Dev')
     assert p.action == removal.ACTION_TRASH
     assert p.target == ROOTS['addins'] + '/Dev'
 
@@ -151,7 +211,7 @@ def test_find_scan_link():
 def test_move_to_trash_moves_a_symlink_not_its_target(tmp_path, monkeypatch):
     import platform
     if platform.system() != 'Darwin':
-        return
+        pytest.skip('the ~/.Trash move is macOS only')
     target = tmp_path / 'checkout'
     target.mkdir()
     (target / 'keep.py').write_text('x')

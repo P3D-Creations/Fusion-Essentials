@@ -33,6 +33,25 @@ def test_native_ids_are_prefixed_so_they_cannot_collide():
     assert 'id="c1"' not in out
 
 
+def test_a_hyphenated_id_attribute_is_not_rewritten():
+    native = NATIVE.replace('<g clip-path', '<g data-id="keep" clip-path')
+    out = fusion_icons.compose_badged(native, OVERLAY, 32)
+    assert 'data-id="keep"' in out and 'id="fe_n_c1"' in out
+
+
+def test_an_undecodable_native_icon_returns_the_fallback(tmp_path, monkeypatch):
+    native = tmp_path / 'native'
+    native.mkdir()
+    (native / '32x32.svg').write_bytes(b'<svg>\xff\xfe broken</svg>')
+    overlay = tmp_path / 'overlay'
+    overlay.mkdir()
+    for theme in fusion_icons._THEMES:
+        (overlay / f'32x32-{theme}.svg').write_text(OVERLAY)
+    monkeypatch.setattr(fusion_icons, 'native_icon_folder', lambda name, fallback: str(native))
+    assert fusion_icons.native_badged_icon('solid/x', str(overlay), str(tmp_path / 'c'),
+                                           'FALLBACK') == 'FALLBACK'
+
+
 def test_missing_native_icon_returns_the_fallback(tmp_path, monkeypatch):
     monkeypatch.setattr(fusion_icons, 'native_icon_folder', lambda name, fallback: fallback)
     assert fusion_icons.native_badged_icon('solid/nope', str(tmp_path), str(tmp_path / 'c'),
