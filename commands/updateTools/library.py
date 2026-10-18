@@ -28,6 +28,7 @@ THE LIBRARY TREE IS WALKED WITH A BUDGET
 import collections
 import copy
 import json
+import time
 from urllib.parse import unquote
 
 import adsk.cam
@@ -94,34 +95,43 @@ def list_libraries(scopes=('hub', 'cloud', 'local')):
 ABSENT = 'absent'
 
 
-def read_library(url_text):
+def read_library(url_text, libs=None):
     """(ToolLibrary, library_json, why): why is '' when it loaded, ABSENT when no library is at
-    the url (toolLibraryAtURL answers None, or its folder lists no such library), else why not."""
+    the url (toolLibraryAtURL answers None, or raises and its folder lists no such library), else
+    why not. One ToolLibraries object serves the whole read: libs, or one obtained here."""
     try:
-        lib = tool_libraries().toolLibraryAtURL(_url(url_text))
+        libs = libs if libs is not None else tool_libraries()
+    except Exception as e:
+        return None, None, _logged('The tool libraries could not be read.', e)
+    try:
+        lib = libs.toolLibraryAtURL(_url(url_text))
         if lib is None:
             return None, None, ABSENT
         return lib, json.loads(lib.toJson()), ''
     except Exception as e:
         futil.log(f'Tool sync: could not load {url_text} ({type(e).__name__}: {e})')
-        if _not_listed(url_text):
+        # Fusion keeps the error set after this raise: a new CAMManager.get() raises it again,
+        # while a call on the held libs succeeds and clears it, so the listing uses libs.
+        if _listed(libs, url_text) is False:
             return None, None, ABSENT
         return None, None, f'The library could not be read ({type(e).__name__}: {e}).'
 
 
-def _not_listed(url_text):
-    """True only when the library's folder reads and lists no library at url_text."""
+def _listed(libs, url_text):
+    """True / False: the library's folder lists url_text or not; None when the folder could not
+    be listed. Read on the held libs (see read_library)."""
     folder = str(url_text).rstrip('/').rpartition('/')[0]
     try:
-        listed = [a.toString() for a in tool_libraries().childAssetURLs(_url(folder))]
-    except Exception:
-        return False
-    return not any(same_url(u, url_text) for u in listed)
+        listed = [a.toString() for a in libs.childAssetURLs(_url(folder))]
+    except Exception as e:
+        futil.log(f'Tool sync: could not list {folder} ({type(e).__name__}: {e})')
+        return None
+    return any(same_url(u, url_text) for u in listed)
 
 
-def load_library(url_text):
+def load_library(url_text, libs=None):
     """(ToolLibrary, library_json) for a url, or (None, None) when it does not load."""
-    lib, data, _why = read_library(url_text)
+    lib, data, _why = read_library(url_text, libs)
     return lib, data
 
 
@@ -165,9 +175,12 @@ def save_library(url_text, library_json, written_indices):
     Cloud and local libraries: updateToolLibrary. Hub libraries: replaced (_save_hub_library),
     because updateToolLibrary answers True there and changes nothing (measured live).
     """
+    try:
+        libs = tool_libraries()
+    except Exception as e:
+        return False, _logged('The tool libraries could not be read.', e, 'Nothing was changed.')
     if is_hub_url(url_text):
-        return _save_hub_library(url_text, library_json, written_indices)
-    libs = tool_libraries()
+        return _save_hub_library(libs, url_text, library_json, written_indices)
     url = _url(url_text)
     try:
         lib = adsk.cam.ToolLibrary.createFromJson(json.dumps(library_json))
@@ -175,7 +188,7 @@ def save_library(url_text, library_json, written_indices):
             return False, 'Fusion did not update the library.'
     except Exception as e:
         return False, _logged('The library could not be written.', e)
-    return _verify_saved(url_text, library_json, written_indices)
+    return _verify_saved(libs, url_text, library_json, written_indices)
 
 
 def _logged(text, error, then=''):
@@ -204,57 +217,76 @@ def _import_hub(libs, url_text, library_json):
     landed = _safe(lambda: new_url.toString(), str(new_url))
     if not same_url(landed, url_text):
         wrong = f'Fusion imported the library as {_shown(landed)}, not {_shown(url_text)}.'
-        state, why = _delete_hub(libs, landed)
+        state, why, _answered = _delete_hub(libs, landed)
         if state == 'gone':
             return False, f'{wrong} {_shown(landed)} was removed.'
         return False, f'{wrong} It could not be removed and is still at {_shown(landed)}. {why}'
     return True, ''
 
 
+#: How long _delete_hub waits for a deleted hub library to leave its folder's listing, and how
+#: often it looks (deleteAsset took 2-14 s on a 4-tool hub library, measured live).
+DELETE_WAIT_S = 20.0
+POLL_S = 0.5
+_sleep, _clock = time.sleep, time.monotonic
+
+
 def _delete_hub(libs, url_text):
-    """(state, why): deleteAsset, then read the url again. state 'gone' (no library there),
-    'there' (it still opens) or 'unknown' (it could not be read - never taken as deleted)."""
+    """(state, why, answered): deleteAsset, then watch the folder's listing on the held libs for
+    up to DELETE_WAIT_S. state 'gone' (no longer listed), 'there' (still listed) or 'unknown' (the
+    folder could not be listed - never taken as deleted); answered: deleteAsset answered True."""
     try:
         answered = libs.deleteAsset(_url(url_text))
     except Exception as e:
         answered, error = False, _logged('Fusion did not delete the library.', e)
     else:
         error = '' if answered else 'Fusion did not delete the library.'
-    _lib, data, why = read_library(url_text)
-    if data is not None:
-        return 'there', error or 'The library still opens after Fusion deleted it.'
-    if why == ABSENT:
-        return 'gone', ''
-    return 'unknown', f'Whether the library was deleted could not be read. {why}'
+    deadline = _clock() + DELETE_WAIT_S
+    while True:
+        listed = _listed(libs, url_text)
+        if listed is False:
+            return 'gone', '', answered
+        if _clock() >= deadline:
+            break
+        _sleep(POLL_S)
+    if listed:
+        return 'there', error or (f'The library is still listed {DELETE_WAIT_S:.0f} s after Fusion '
+                                  'deleted it.'), answered
+    return 'unknown', (f'{error} ' if error else '') + ('Whether the library was deleted could '
+                                                        'not be read: its folder could not be '
+                                                        'listed.'), answered
 
 
-def _save_hub_library(url_text, library_json, written_indices):
+def _save_hub_library(libs, url_text, library_json, written_indices):
     """Replace a hub library: snapshot, deleteAsset, importToolLibrary under the same name, verify.
 
-    On a failed import or verification - or a raise anywhere after the delete - the snapshot is
-    re-imported (in a finally), and the message says both outcomes, including the worst case: a
-    library deleted and not restored.
+    Every call goes through the one ToolLibraries object libs (see read_library). When the delete
+    cannot be confirmed, the new content is not imported; the snapshot is. On a failed import or
+    verification - or a raise anywhere after the delete - the snapshot is re-imported (in a
+    finally), and the message says both outcomes; not restored means its import failed.
     """
-    libs = tool_libraries()
-    _, snapshot, why = read_library(url_text)
+    _, snapshot, why = read_library(url_text, libs)
     if snapshot is None:
         found = 'No library is at this address.' if why == ABSENT else why
         return False, ('The hub library could not be read before it was replaced. '
                        f'{found} Nothing was changed.')
-    state, why = _delete_hub(libs, url_text)
-    if state == 'there':
+    state, why, answered = _delete_hub(libs, url_text)
+    if state == 'there' and not answered:
         return False, f'The hub library could not be replaced. {why} Nothing was changed.'
+    if state == 'there':
+        return False, (f'The hub library could not be replaced. {why} The write was not applied. '
+                       f'Select Refresh and check that {_shown(url_text)} is still listed.')
+    ok, restored, restore_why = False, False, 'The restore was not attempted.'
     if state == 'unknown':
-        return False, (f'The hub library could not be replaced. {why} It was not imported '
-                       f'again. Select Refresh: if {_shown(url_text)} is no longer listed, update '
-                       'it again from the document.')
-    ok, why = False, 'The write stopped before it finished.'
-    restored, restore_why = False, 'The restore was not attempted.'
+        why = f'{why} The new content was not imported.'
+    else:
+        why = 'The write stopped before it finished.'
     try:
         try:
-            ok, why = _import_hub(libs, url_text, library_json)
-            if ok:
-                ok, why = _verify_saved(url_text, library_json, written_indices)
+            if state == 'gone':
+                ok, why = _import_hub(libs, url_text, library_json)
+                if ok:
+                    ok, why = _verify_saved(libs, url_text, library_json, written_indices)
         except Exception as e:
             ok, why = False, _logged('The write stopped.', e)
     finally:
@@ -268,31 +300,31 @@ def _save_hub_library(url_text, library_json, written_indices):
     if restored:
         return False, (f'The hub library could not be written. {why} It was restored from the '
                        'copy read before the write.')
+    where = (f'{_shown(url_text)} was deleted and is not in the hub.' if state == 'gone' else
+             f'{_shown(url_text)} may be missing from the hub.')
     return False, (f'The hub library could not be written. {why} It could not be restored. '
-                   f'{restore_why} {_shown(url_text)} was deleted and is not in the hub. Import '
-                   'it again from a backup, or update it again from the document.')
+                   f'{restore_why} {where} Import it again from a backup, or update it again '
+                   'from the document.')
 
 
 def _restore_hub(libs, url_text, snapshot):
     """Put the snapshot back at url_text (removing whatever the failed write left). (ok, why).
-    A url that cannot be read is a stop: the snapshot is imported only where no library is."""
-    _lib, data, why = read_library(url_text)
-    if data is not None:
-        state, why = _delete_hub(libs, url_text)
-        if state != 'gone':
+    A folder that cannot be listed does not stop the import: a library still at url_text makes
+    Fusion import under another name, which _import_hub removes and reports."""
+    if _listed(libs, url_text):
+        state, why, _answered = _delete_hub(libs, url_text)
+        if state == 'there':
             return False, f'The failed write could not be removed. {why}'
-    elif why != ABSENT:
-        return False, f'The library could not be read before the restore. {why}'
     ok, why = _import_hub(libs, url_text, snapshot)
     if not ok:
         return False, why
     snap = snapshot.get('data') or []
-    return _verify_saved(url_text, snapshot, range(len(snap)))
+    return _verify_saved(libs, url_text, snapshot, range(len(snap)))
 
 
-def _verify_saved(url_text, library_json, written_indices):
-    """Re-read a written library and compare the written tools. Returns (ok, why)."""
-    _, stored = load_library(url_text)
+def _verify_saved(libs, url_text, library_json, written_indices):
+    """Re-read a written library (on libs) and compare the written tools. Returns (ok, why)."""
+    _, stored = load_library(url_text, libs)
     if stored is None:
         return False, 'The library could not be read again after the write.'
     stored_tools = stored.get('data') or []
