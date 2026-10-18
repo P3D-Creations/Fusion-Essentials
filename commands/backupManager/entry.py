@@ -138,6 +138,36 @@ DEFAULT_SETTINGS = {
     },
 }
 
+# How the Settings dialog groups and labels these (commands/settings/layout.plan_sections): short
+# labels that fit Fusion's label column, the detail in a note underneath.
+SETTINGS_SECTIONS = [
+    ('Autosave archive', [
+        ('archive_autosaves', 'Archive autosave files'),
+        ('archive_interval_min', 'Check every (minutes)'),
+    ]),
+    ('Retention', [
+        ('keep_versions', 'Versions kept per document',
+         'Auto keeps recent copies dense and thins older ones by age; the newest 3 copies of a '
+         'document always survive. A number keeps that many; "all" never deletes.'),
+        ('tier_keep_all_days', 'Auto: keep every copy (days)'),
+        ('tier_month_copies', 'Auto: 3 days - 1 month'),
+        ('tier_year_copies', 'Auto: 1 month - 1 year'),
+        ('tier_forever_copies', 'Auto: older than 1 year'),
+    ]),
+    ('Forced save', [
+        ('force_save', 'Force save when unsaved too long'),
+        ('force_save_after_min', 'After (minutes, 0 = off)'),
+    ]),
+    ('Local .f3d export', [
+        ('export_on_close', 'Export when a document closes', 'This can add a short delay on close.'),
+        ('export_on_save', 'Export on every save'),
+    ]),
+    ('Configuration snapshots', [
+        ('snapshot_cam', 'Include CAM defaults'),
+        ('snapshot_layout', 'Include window/palette layout'),
+    ]),
+]
+
 shared_state.load_settings_init(SETTINGS_ID, CMD_NAME, DEFAULT_SETTINGS, ICON_FOLDER)
 
 local_handlers = []

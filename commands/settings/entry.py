@@ -43,7 +43,12 @@ local_handlers = []
 running_commands = []
 current_commands = []
 
+#: The command modules, kept so the dialog can read each one's SETTINGS_SECTIONS and current labels.
+_modules = []
+
+
 def start(commands: List):
+    _modules[:] = list(commands)
     cmd_def = ui.commandDefinitions.addButtonDefinition(CMD_ID, CMD_NAME, CMD_Description, ICON_FOLDER)
     futil.add_handler(cmd_def.commandCreated, command_created)
     # Settings is workspace-agnostic: place it in the add-in panel in both Design and Manufacture.
@@ -167,37 +172,15 @@ def _next_id(module_id, setting_key):
 
 
 def _build_feature_page(children, settings):
-    """The feature on/off checkboxes, split into two columns.
-
-    A table cell shows a control but not its name, so each checkbox sits beside a text cell holding
-    the feature name ("Enable " is dropped - the page heading already says what the boxes do).
-    """
+    """The feature on/off checkboxes, split into two columns, sorted by name."""
     note = children.addTextBoxCommandInput(
         'feature_note', '',
         'Turn each tool on or off. Changes take effect the next time Fusion-Essentials starts '
         '(restart Fusion, or use Reload All Add-ins).', 2, True)
     note.isFullWidth = True
-
-    items = [(key, meta) for key, meta in settings.items() if isinstance(meta, dict)]
-    items.sort(key=lambda kv: _feature_name(kv[1]).lower())
-    cells = layout.two_columns(items)
-    table = children.addTableCommandInput('feature_table', '', 4, '1:7:1:7')
-    table.hasGrid = False
-    try:
-        table.tablePresentationStyle = adsk.core.TablePresentationStyles.transparentBackgroundTablePresentationStyle
-    except Exception:
-        pass
-    rows = max(1, max((row for row, _col, _item in cells), default=0) + 1)
-    # Maximum first: Fusion rejects a minimum larger than the current maximum.
-    table.maximumVisibleRows = rows
-    table.minimumVisibleRows = rows
-    for row, col, (key, meta) in cells:
-        box = children.addBoolValueInput(_next_id(layout.FEATURE_PAGE_ID, key), '', True, '',
-                                         bool(meta.get("default", False)))
-        box.tooltip = meta.get("label", key)
-        name = children.addTextBoxCommandInput(f'feat_name_{row}_{col}', '', _feature_name(meta), 1, True)
-        table.addCommandInput(box, row, col * 2)
-        table.addCommandInput(name, row, col * 2 + 1)
+    rows = [(key, _feature_name(meta), meta) for key, meta in settings.items() if isinstance(meta, dict)]
+    rows.sort(key=lambda row: row[1].lower())
+    _checkbox_grid(children, layout.FEATURE_PAGE_ID, rows, 'feature_table')
 
 
 def _feature_name(meta):
@@ -205,45 +188,101 @@ def _feature_name(meta):
     return label[len('Enable '):] if label.startswith('Enable ') else label
 
 
-def _build_section(children, module_id, settings):
-    """One module's settings, top to bottom. Long labels wrap in their own text block."""
-    for setting_key, setting_metadata in settings.items():
-        if not isinstance(setting_metadata, dict):
-            continue
-        setting_type = setting_metadata.get("type")
-        label = str(setting_metadata.get("label", setting_key))
-        name = label
-        if layout.needs_wrap(label) and setting_type in ("button", "checkbox", "dropdown", "text", "number"):
-            block = children.addTextBoxCommandInput(
-                f'lbl_{len(_input_map)}', '', label, layout.wrap_rows(label), True)
-            block.isFullWidth = True
-            name = ''
-        input_id = _next_id(module_id, setting_key)
+def _checkbox_grid(children, module_id, rows, table_id):
+    """Checkboxes in a two-column table: [box | name | box | name], filled down then across.
 
-        if setting_type == "button" or setting_type == "checkbox":
-            control = children.addBoolValueInput(input_id, name, setting_type == "checkbox", "",
-                                                 bool(setting_metadata.get("default", False)))
-        elif setting_type == "dropdown":
-            control = children.addDropDownCommandInput(input_id, name, adsk.core.DropDownStyles.TextListDropDownStyle)
-            for option in setting_metadata.get("options", []):
-                control.listItems.add(option, option == setting_metadata.get("default"))
-        elif setting_type == "text":
-            # A free-text value (e.g. the MCP server's bearer token): shown so the user can copy it
-            # into a client config, and editable so they can paste their own.
-            control = children.addStringValueInput(input_id, name, str(setting_metadata.get("default", "")))
-        elif setting_type == "number":
-            # A whole number (e.g. the MCP server port). The range comes from the setting's own
-            # "min"/"max" when it declares them; the module still validates what it reads.
-            value = setting_metadata.get("default", 0)
-            value = value if type(value) is int else 0
-            low = int(setting_metadata.get("min", 0))
-            high = int(setting_metadata.get("max", 65535))
-            control = children.addIntegerSpinnerCommandInput(input_id, name, low, high, 1,
-                                                             min(max(value, low), high))
-        else:
-            _input_map.pop(input_id, None)
+    A table cell shows a control but not its name, so each checkbox sits beside a text cell.
+    rows: [(key, display name, stored metadata)].
+    """
+    cells = layout.two_columns(rows)
+    table = children.addTableCommandInput(table_id, '', 4, '1:7:1:7')
+    table.hasGrid = False
+    try:
+        table.tablePresentationStyle = adsk.core.TablePresentationStyles.transparentBackgroundTablePresentationStyle
+    except Exception:
+        pass
+    count = max(1, max((row for row, _col, _item in cells), default=0) + 1)
+    # Maximum first: Fusion rejects a minimum larger than the current maximum.
+    table.maximumVisibleRows = count
+    table.minimumVisibleRows = count
+    for row, col, (key, name, meta) in cells:
+        box = children.addBoolValueInput(_next_id(module_id, key), '', True, '',
+                                         bool(meta.get("default", False)))
+        box.tooltip = str(meta.get("label", name))
+        text = children.addTextBoxCommandInput(f'{table_id}_name_{row}_{col}', '', name, 1, True)
+        table.addCommandInput(box, row, col * 2)
+        table.addCommandInput(text, row, col * 2 + 1)
+
+
+def _module_for(module_id):
+    """The command module that owns a settings group (by CMD_ID or SETTINGS_ID), or None."""
+    for module in _modules:
+        if module_id in (getattr(module, 'SETTINGS_ID', None), getattr(module, 'CMD_ID', None)):
+            return module
+    return None
+
+
+def _build_section(children, module_id, settings):
+    """One module's settings: under its declared subheadings, in its declared order.
+
+    Labels and notes come from the module's code when it declares them (SETTINGS_SECTIONS), so a
+    settings file written by an older version never shows a stale label; the full stored label is
+    the tooltip either way.
+    """
+    module = _module_for(module_id)
+    sections = getattr(module, 'SETTINGS_SECTIONS', None)
+    shipped = getattr(module, 'DEFAULT_SETTINGS', {}) or {}
+    keys = [k for k, meta in settings.items() if isinstance(meta, dict)]
+    for index, (heading, columns, rows) in enumerate(layout.plan_sections(keys, sections)):
+        if heading:
+            if index > 0:
+                children.addSeparatorCommandInput(f'sep_{module_id}_{index}')
+            head = children.addTextBoxCommandInput(f'sub_{module_id}_{index}', '',
+                                                   f'<b>{heading}</b>', 1, True)
+            head.isFullWidth = True
+        if columns == 2:
+            grid = [(key, label or _feature_name(shipped.get(key) or settings[key]), settings[key])
+                    for key, label, _note in rows]
+            _checkbox_grid(children, module_id, grid, f'grid_{len(_input_map)}')
             continue
-        control.tooltip = label
+        for key, label, note in rows:
+            meta = settings[key]
+            full = str((shipped.get(key) or {}).get("label") or meta.get("label", key))
+            _add_control(children, module_id, key, meta, label or full, full)
+            if note:
+                text = children.addTextBoxCommandInput(f'note_{len(_input_map)}', '', note,
+                                                       layout.wrap_rows(note), True)
+                text.isFullWidth = True
+
+
+def _add_control(children, module_id, key, meta, name, tooltip):
+    """One setting's input, named 'name'. Returns the control, or None for an unknown type."""
+    setting_type = meta.get("type")
+    input_id = _next_id(module_id, key)
+    if setting_type in ("button", "checkbox"):
+        control = children.addBoolValueInput(input_id, name, setting_type == "checkbox", "",
+                                             bool(meta.get("default", False)))
+    elif setting_type == "dropdown":
+        control = children.addDropDownCommandInput(input_id, name, adsk.core.DropDownStyles.TextListDropDownStyle)
+        for option in meta.get("options", []):
+            control.listItems.add(option, option == meta.get("default"))
+    elif setting_type == "text":
+        # A free-text value (e.g. the MCP server's bearer token): shown so the user can copy it into
+        # a client config, and editable so they can paste their own.
+        control = children.addStringValueInput(input_id, name, str(meta.get("default", "")))
+    elif setting_type == "number":
+        # A whole number (e.g. the MCP server port), bounded by the row's own "min"/"max"; the
+        # module still validates what it reads.
+        value = meta.get("default", 0)
+        value = value if type(value) is int else 0
+        low, high = int(meta.get("min", 0)), int(meta.get("max", 65535))
+        control = children.addIntegerSpinnerCommandInput(input_id, name, low, high, 1,
+                                                         min(max(value, low), high))
+    else:
+        _input_map.pop(input_id, None)
+        return None
+    control.tooltip = tooltip
+    return control
 
 
 def input_changed_handler(args: adsk.core.InputChangedEventArgs):

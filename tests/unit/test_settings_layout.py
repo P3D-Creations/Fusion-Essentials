@@ -16,12 +16,15 @@ P = 'GTF_FE_'
 CHAMFER, HOLES, OFFSET = P + 'CleanChamfer', P + 'Color_Holes', P + 'Surface_Offset'
 
 
+IMPORT = P + 'updateDocSettings'
+
+
 def test_feature_page_first_and_design_tools_combined():
-    ids = [P + 'updateDocSettings', CHAMFER, HOLES, 'FEATURE_ENABLEMENT', OFFSET, P + 'MCP']
+    ids = [IMPORT, CHAMFER, HOLES, 'FEATURE_ENABLEMENT', OFFSET, P + 'MCP']
     pages = layout.plan_pages(ids, P)
     assert pages[0][0] == 'FEATURE_ENABLEMENT'
     combined = [p for p in pages if p[0] == 'DESIGN_TOOLS']
-    assert combined == [('DESIGN_TOOLS', 'Design Tools', [CHAMFER, HOLES, OFFSET])]
+    assert combined == [('DESIGN_TOOLS', 'Design Tools', [IMPORT, CHAMFER, HOLES, OFFSET])]
     # Every module lands on exactly one page.
     placed = [m for _id, _t, members in pages for m in members]
     assert sorted(placed) == sorted(ids)
@@ -46,5 +49,16 @@ def test_wrap_rows():
     assert layout.wrap_rows('') == 1
     assert layout.wrap_rows('x' * layout.CHARS_PER_LINE) == 1
     assert layout.wrap_rows('x' * (layout.CHARS_PER_LINE + 1)) == 2
-    assert layout.needs_wrap('x' * (layout.WRAP_AT + 1))
-    assert not layout.needs_wrap('Short label')
+
+
+def test_sections_order_label_and_note_and_keep_the_unlisted():
+    sections = [('First', ['b', ('a', 'Short A', 'a note')]),
+                ('Grid', ['c', 'missing'], {'columns': 2})]
+    plan = layout.plan_sections(['a', 'b', 'c', 'd'], sections)
+    assert plan == [('First', 1, [('b', None, None), ('a', 'Short A', 'a note')]),
+                    ('Grid', 2, [('c', None, None)]),
+                    ('Other', 1, [('d', None, None)])]
+
+
+def test_no_sections_is_one_untitled_section_in_stored_order():
+    assert layout.plan_sections(['x', 'y']) == [(None, 1, [('x', None, None), ('y', None, None)])]

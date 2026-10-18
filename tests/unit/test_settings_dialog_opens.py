@@ -312,9 +312,9 @@ class TestSelfHeal:
         assert mcp['activity_log_interval']['default'] == '60'
 
 
-#: Pages the stored file produces: the feature page, Automatic Import Settings, the shared Design
-#: Tools page (Clean Chamfer + Color Holes + Surface Offset), MCP Server, Backup Manager.
-PAGE_COUNT = len(STORED_SETTINGS) - 2
+#: Pages the stored file produces: the feature page, the shared Design Tools page (Automatic Import
+#: Settings + Clean Chamfer + Color Holes + Surface Offset), MCP Server, Backup Manager.
+PAGE_COUNT = len(STORED_SETTINGS) - 3
 P = 'GTF_Fusion-Essentials-P3D_'
 
 
@@ -337,8 +337,9 @@ class TestTheDialogOpens:
         kinds = [item[0] for item in page.children.inputs]
         headings = [item[2] for item in page.children.inputs if item[0] == 'textbox']
 
-        assert headings == ['<b>Clean Chamfer</b>', '<b>Color Holes</b>', '<b>Surface Offset</b>']
-        assert kinds.count('separator') == 2
+        assert headings == ['<b>Automatic Import Settings</b>', '<b>Clean Chamfer</b>',
+                            '<b>Color Holes</b>', '<b>Surface Offset</b>']
+        assert kinds.count('separator') == 3
         mapped = {module for module, _key in addin.entry._input_map.values()}
         assert {P + 'CleanChamfer', P + 'Color_Holes', P + 'Surface_Offset'} <= mapped
 
@@ -418,6 +419,26 @@ class TestTheDialogOpens:
         addin.entry.command_created(FakeArgs(inputs))
 
         assert len(inputs.tabs) == PAGE_COUNT - 1
+        assert not addin.entry.ui.messageBox.called
+
+
+class TestSectionsFromTheOwningModule:
+    def test_a_module_s_sections_give_subheadings_short_labels_and_notes(self, addin):
+        module = types.SimpleNamespace(
+            SETTINGS_ID=P + 'Backup',
+            DEFAULT_SETTINGS={},
+            SETTINGS_SECTIONS=[('Retention', [('keep_versions', 'Kept', 'A note.')]),
+                               ('Archive', [('archive_autosaves', 'Archive')])])
+        addin.entry._modules[:] = [module]
+        try:
+            inputs = FakeInputs()
+            addin.entry.command_created(FakeArgs(inputs))
+        finally:
+            addin.entry._modules[:] = []
+        page = next(tab for tab in inputs.tabs if tab.id == 'page_' + P + 'Backup')
+        shown = [(item[0], item[2]) for item in page.children.inputs if item[0] != 'separator']
+        assert shown == [('textbox', '<b>Retention</b>'), ('dropdown', 'Kept'), ('textbox', 'A note.'),
+                         ('textbox', '<b>Archive</b>'), ('bool', 'Archive')]
         assert not addin.entry.ui.messageBox.called
 
 

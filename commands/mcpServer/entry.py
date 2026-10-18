@@ -187,6 +187,37 @@ DEFAULT_SETTINGS = {
     },
 }
 
+# How the Settings dialog groups and labels these (commands/settings/layout.plan_sections). The
+# stored labels above stay the full consent wording (and the tooltip); the dialog shows a short
+# label with the risk spelled out in a note directly underneath.
+SETTINGS_SECTIONS = [
+    ('Connection', [
+        (endpoint.PORT_SETTING, 'Port',
+         f'{endpoint.PORT_MIN}-{endpoint.PORT_MAX}. Your MCP client URL must use the same port; '
+         'reload the add-in after changing it.'),
+        (_ACTIVITY_INTERVAL_KEY, 'Activity log (seconds)'),
+    ]),
+    ('Network access', [
+        (_BIND_ALL_KEY, 'Bind to all interfaces',
+         'SECURITY RISK: with this on, every host on your network can drive this Fusion session '
+         'unless a bearer token is also required.'),
+        (_REQUIRE_TOKEN_KEY, 'Require bearer token',
+         'Clients must send "Authorization: Bearer <token>". A token is generated on the next reload '
+         'if the field below is empty.'),
+        (_TOKEN_KEY, 'Bearer token', 'Copy it into your MCP client config.'),
+    ]),
+    ('AI scripts', [
+        (_ALLOW_EXECUTE_KEY, GATED_TOOLS["sys_execute_script"],
+         'Lets a connected agent run arbitrary Python in this Fusion session, including changing or '
+         'deleting your design and reading local files. Leave off unless you trust the agent and '
+         'its client.'),
+    ]),
+    ('Tool families', sorted(
+        ((key, row["label"].replace('Enable ', '').replace(' MCP tools', '').capitalize())
+         for key, row in DEFAULT_SETTINGS.items() if key.startswith('family_enabled_')),
+        key=lambda item: item[1]), {'columns': 2}),
+]
+
 # Register this module's settings group so it appears as a Settings tab.
 shared_state.load_settings_init(SETTINGS_ID, 'MCP Server', DEFAULT_SETTINGS, ICON_FOLDER)
 
