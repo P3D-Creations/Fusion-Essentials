@@ -232,6 +232,17 @@ class TestPlanDedupe:
         assert [r['keep_guid'] for r in merges] == ['a', 'b']
         assert [(r['guid'], r['number']) for r in renumbers] == [('a', 6), ('b', 8)]
 
+    def test_renumber_is_not_offered_for_a_tool_no_operation_uses(self):
+        tools = [(0, tool('a', number=5)), (1, tool('b', number=5, geometry=geo(LB=35.0))),
+                 (2, tool('c', number=5, geometry=geo(LB=40.0)))]
+        (row,) = self._rows(tools, {0: ['Rough'], 1: []}, numbers=[1, 2, 3, 4, 5])
+        renumbers = [(r['guid'], r['number']) for r in row['resolutions']
+                     if r['action'] == 'renumber']
+        assert renumbers == [('a', 6), ('c', 7)]          # c: usage unknown, the engine decides
+        assert row['notes'][-1] == 'T5 6mm 3FL is not offered for renumbering: no operation uses it.'
+        page, _state, _notes = app_data.dedupe_view([row], tools)
+        assert [o['guid'] for o in page[0]['renumber_options']] == ['a', 'c']
+
     def test_identical_pairs_inside_a_near_group_merge_first_and_the_keeper_joins_the_near_row(self):
         tools = [(0, tool('a')), (1, tool('b')), (2, tool('c', number=9, holder={
             'description': 'Shrink 6', 'guid': 'h-9'}))]
@@ -540,6 +551,36 @@ class _CopyingJob(_Job):
         _Job.tool.fset(self, value)
 
 
+class _KeepGuidJob(_Job):
+    """Fusion filing a tool it is handed under the JSON's OWN guid, as dtl.add does (fact 4).
+    Whether op.tool = createFromJson does too is live check 2: the new entry then shares the
+    replaced entry's guid."""
+    @_Job.tool.setter
+    def tool(self, value):
+        guid = value.data.get('guid') if value is not None else None
+        _Job.tool.fset(self, value)
+        if guid is not None:
+            value.data = dict(value.data, guid=guid)
+
+
+#: The two filing behaviours every write path runs through until live check 2 settles it.
+JOBS = (_Job, _KeepGuidJob)
+
+
+class _DetachedJob(_Job):
+    """INJECTED fault: op.tool = createFromJson files a copy in the document tool library but
+    leaves the operation on a transient tool that is not in the library."""
+    @_Job.tool.setter
+    def tool(self, value):
+        if self._shelf is not None and self in self._shelf.ops and value not in self._shelf.tools:
+            filed = _Cutter(dict(copy.deepcopy(value.data), guid=f"{value.data['guid']}-doc"))
+            self._shelf.tools.append(filed)
+            _Job.tool.fset(self, filed)                  # resets the cutting values as live
+            self._tool = _Cutter(copy.deepcopy(filed.data))
+            return
+        _Job.tool.fset(self, value)
+
+
 class _OpVector:
     """What live operationsByTool answers: an OperationVector - len() / [i] / iteration, and NO
     .count or .item() (measured on the Vacuum Chuck document)."""
@@ -639,12 +680,12 @@ _RESETS = {'tool_spindleSpeed': '8000', 'tool_feedCutting': '900', 'tool_stepdow
            'tool_coolant': "'mist'"}
 
 
-def _world(tools, users):
-    """A shelf of tools and one operation per (name, tool index) in users."""
+def _world(tools, users, job=_Job):
+    """A shelf of tools and one operation (of class job) per (name, tool index) in users."""
     shelf = _ToolShelf(tools)
     for n, (name, index) in enumerate(users):
-        shelf.ops.append(_Job(name, 100 + n, _cutting_knobs(), shelf, tool_=shelf.tools[index],
-                              resets=_RESETS))
+        shelf.ops.append(job(name, 100 + n, _cutting_knobs(), shelf, tool_=shelf.tools[index],
+                             resets=_RESETS))
     return types.SimpleNamespace(documentToolLibrary=shelf), shelf
 
 
@@ -944,8 +985,10 @@ class TestWriteDocumentTool:
             shelf.update(library.adsk.cam.Tool.createFromJson(json.dumps(tool('a'))), False)
         assert len(shelf.tools) == 2 and document_tools.is_brace_guid(shelf.tools[1].data['guid'])
 
-    def test_every_operation_moves_onto_one_new_tool_and_update_is_never_called(self, from_json):
-        cam, shelf = _world([tool('a', number=5)], [('Face', 0), ('Pocket', 0), ('Drill', 0)])
+    @pytest.mark.parametrize('job', JOBS)
+    def test_every_operation_moves_onto_one_new_tool_and_update_is_never_called(self, from_json,
+                                                                                 job):
+        cam, shelf = _world([tool('a', number=5)], [('Face', 0), ('Pocket', 0), ('Drill', 0)], job)
         ok, why, detail = library.renumber_document_tool(cam, 0, 12)
         assert ok, why
         assert detail['path'] == 'relink' and detail['removed_old'] is True
@@ -955,6 +998,56 @@ class TestWriteDocumentTool:
         assert [library.operation_cutting_values(op)[0]['tool_spindleSpeed']
                 for op in shelf.ops] == [12000.0] * 3
         assert detail['notes'] == ['The replaced document tool was removed.']
+        ok, why, _detail = library.renumber_document_tool(cam, 0, 14)     # nothing left to clash
+        assert ok, why
+        assert len(shelf.tools) == 1 and shelf.tools[0].data['post-process']['number'] == 14
+
+    @pytest.mark.parametrize('job', JOBS)
+    def test_a_replaced_tool_that_will_not_go_fails_the_write_and_says_so(self, from_json, job):
+        cam, shelf = _world([tool('a', number=5)], [('Face', 0), ('Pocket', 0)], job)
+        shelf.remove_noop = True
+        ok, why, detail = library.renumber_document_tool(cam, 0, 12)
+        assert not ok and why == (library._KEPT + ' It is still in the document after the removal.')
+        assert all(r['ok'] for r in detail['operations']) and detail['removed_old'] is False
+        assert len(shelf.tools) == 2 and all(op._tool is shelf.tools[1] for op in shelf.ops)
+
+    def test_a_replaced_tool_whose_usage_cannot_be_read_is_kept_and_the_write_fails(self,
+                                                                                   from_json):
+        cam, shelf = _world([tool('a')], [('Face', 0)])
+        before = json.loads(shelf.ops[0].tool.toJson())
+        shelf.unreadable.add('a')
+        ok, why, detail = library.replace_tool(cam, shelf.ops, tool('a', description='Library'),
+                                               before)
+        assert not ok and why.startswith(library._KEPT + ' Which operations use it could not be '
+                                         'read (RuntimeError: operationsByTool failed).')
+        assert detail['operations'][0]['ok'] and len(shelf.tools) == 2
+
+    def test_a_duplicated_id_resolves_to_the_entry_the_operation_uses(self, from_json):
+        cam, shelf = _world([tool('a')], [('Face', 0), ('Pocket', 0)], _KeepGuidJob)
+        face, pocket = shelf.ops
+        ok, why, detail = library.replace_tool(cam, [face], tool('a', description='Library'),
+                                               json.loads(face.tool.toJson()))
+        assert ok, why
+        assert [t.data['guid'] for t in shelf.tools] == ['a', 'a']        # Pocket keeps entry 0
+        assert library.operation_tool_index(cam, face) == (1, '')
+        assert library.operation_tool_index(cam, pocket) == (0, '')
+        assert library._index_of(shelf, 'a') == (None, library._SHARED_ID)
+        ok, why, _detail = library.write_operation_tool(cam, face, tool('a', description='Saved'))
+        assert ok, why
+        assert face._tool.data['description'] == 'Saved' and pocket._tool is shelf.tools[0]
+        assert [t.data['description'] for t in shelf.tools] == ['6mm 3FL', 'Saved']
+
+    def test_an_operation_left_on_a_tool_outside_the_library_fails_and_the_old_tool_stays(
+            self, from_json):
+        cam, shelf = _world([tool('a')], [('Face', 0), ('Pocket', 0)], _DetachedJob)
+        ok, why, detail = library.replace_tool(cam, shelf.ops, tool('a', description='Library'),
+                                               json.loads(shelf.ops[0].tool.toJson()))
+        assert not ok
+        assert why == 'Face: The operation does not use the new document tool after the change.'
+        assert [r['ok'] for r in detail['operations']] == [False, True]
+        assert [t.data['guid'] for t in shelf.tools] == ['a', 'a-doc']
+        assert 'The replaced document tool was kept, as the write did not complete.' in \
+            detail['notes']
 
     def test_a_failed_write_still_removes_the_unused_stray_it_left_and_says_so(self, from_json):
         shelf = _ToolShelf([tool('a', number=5)])
@@ -1000,8 +1093,9 @@ class TestWriteDocumentTool:
         assert not ok and 'No operation uses this document tool' in why
         assert shelf.tools[0].data['post-process']['number'] == 5 and from_json == []
 
-    def test_a_saved_preset_is_written_into_the_operations_document_tool(self, from_json):
-        cam, shelf = _world([tool('x'), tool('a')], [('Face', 1)])
+    @pytest.mark.parametrize('job', JOBS)
+    def test_a_saved_preset_is_written_into_the_operations_document_tool(self, from_json, job):
+        cam, shelf = _world([tool('x'), tool('a')], [('Face', 1)], job)
         op = shelf.ops[0]
         values, expressions = library.operation_cutting_values(op)
         plan_ = presets.plan_preset_save(json.loads(op.tool.toJson()), op.toolPreset.name,
@@ -1014,8 +1108,9 @@ class TestWriteDocumentTool:
         assert written['n'] == 12000.0 and written['v_f'] == 1500.0 and written['guid'] == 'p-1'
         assert shelf.tools[0].data == tool('x')
 
-    def test_saving_a_new_preset_does_not_select_it_and_says_so(self, from_json):
-        cam, shelf = _world([tool('a')], [('Face', 0)])
+    @pytest.mark.parametrize('job', JOBS)
+    def test_saving_a_new_preset_does_not_select_it_and_says_so(self, from_json, job):
+        cam, shelf = _world([tool('a')], [('Face', 0)], job)
         op = shelf.ops[0]
         values, expressions = library.operation_cutting_values(op)
         doc_json = json.loads(op.tool.toJson())
@@ -1042,8 +1137,9 @@ class TestPullAndPushDocument:
     def _before(self, shelf):
         return json.loads(shelf.ops[0].tool.toJson())
 
-    def test_operations_sharing_a_tool_get_one_new_tool_and_the_old_one_goes(self, from_json):
-        cam, shelf = _world([tool('a')], [('Face', 0), ('Pocket', 0)])
+    @pytest.mark.parametrize('job', JOBS)
+    def test_operations_sharing_a_tool_get_one_new_tool_and_the_old_one_goes(self, from_json, job):
+        cam, shelf = _world([tool('a')], [('Face', 0), ('Pocket', 0)], job)
         ok, why, detail = library.replace_tool(cam, shelf.ops, tool('a', description='Library'),
                                                self._before(shelf))
         assert ok, why
@@ -1052,8 +1148,9 @@ class TestPullAndPushDocument:
         assert shelf.tools[0].data['description'] == 'Library'
         assert detail['notes'] == ['The replaced document tool was removed.']
 
-    def test_the_old_tool_is_kept_while_another_operation_uses_it(self, from_json):
-        cam, shelf = _world([tool('a')], [('Face', 0), ('Pocket', 0)])
+    @pytest.mark.parametrize('job', JOBS)
+    def test_the_old_tool_is_kept_while_another_operation_uses_it(self, from_json, job):
+        cam, shelf = _world([tool('a')], [('Face', 0), ('Pocket', 0)], job)
         ok, why, detail = library.replace_tool(cam, shelf.ops[:1], tool('a', description='Library'),
                                                self._before(shelf))
         assert ok, why
@@ -1069,8 +1166,9 @@ class TestPullAndPushDocument:
             assert (ok, why) == (False, library.TOOL_CHANGED)
         assert from_json == [] and len(shelf.tools) == 1
 
-    def test_push_writes_the_document_tool_once_for_all_its_operations(self, from_json):
-        cam, shelf = _world([tool('a')], [('Face', 0), ('Pocket', 0)])
+    @pytest.mark.parametrize('job', JOBS)
+    def test_push_writes_the_document_tool_once_for_all_its_operations(self, from_json, job):
+        cam, shelf = _world([tool('a')], [('Face', 0), ('Pocket', 0)], job)
         edited = tool('a', **{'start-values': {'presets': [dict(PRESET, v_f=1500.0)]}})
         ok, why, _ = library.write_planned_tool(cam, shelf.ops, edited, self._before(shelf))
         assert ok, why
@@ -1130,10 +1228,29 @@ class _Libraries:
         self.delete_refuses = False
         self.drop = ()                    # INJECTED: preset keys a cloud / local save loses
         self.fill = False                 # a save fills tip-diameter from DC and a timestamp
+        # Not measured (live check owed): whether toolLibraryAtURL answers None or raises for a
+        # url with no library. raise_on_missing models the second.
+        self.raise_on_missing = False
+        self.unreadable_after_delete = False   # INJECTED: a deleted url then fails to read
+        self.listing_raises = False            # INJECTED: childAssetURLs fails
+        self.refuse_delete_of = set()          # INJECTED: deleteAsset answers False for these
+        self.land_as = None                    # INJECTED: the next import lands under this name
+        self.unreadable = set()
 
     def toolLibraryAtURL(self, address):
-        data = self.store.get(unquote(address.toString()))
+        url = unquote(address.toString())
+        if url in self.unreadable:
+            raise RuntimeError('the library could not be opened')
+        data = self.store.get(url)
+        if data is None and self.raise_on_missing:
+            raise RuntimeError('no library at this url')
         return _StoredLibrary(copy.deepcopy(data)) if data is not None else None
+
+    def childAssetURLs(self, folder):
+        if self.listing_raises:
+            raise RuntimeError('the folder could not be listed')
+        parent = unquote(folder.toString()).rstrip('/')
+        return [_Address(url) for url in self.store if url.rpartition('/')[0] == parent]
 
     def updateToolLibrary(self, address, lib):
         url = address.toString()
@@ -1153,15 +1270,19 @@ class _Libraries:
     def deleteAsset(self, address):
         url = address.toString()
         self.calls.append(('delete', url))
-        if self.delete_refuses:
+        if self.delete_refuses or unquote(url) in self.refuse_delete_of:
             return False
-        return self.store.pop(unquote(url), None) is not None
+        gone = self.store.pop(unquote(url), None) is not None
+        if gone and self.unreadable_after_delete:
+            self.unreadable.add(unquote(url))
+        return gone
 
     def importToolLibrary(self, lib, folder, name):
         self.calls.append(('import', folder.toString(), name))
         if self.import_failures:
             self.import_failures -= 1
             raise RuntimeError('import failed')
+        name, self.land_as = self.land_as or name, None
         url = f"{folder.toString()}/{quote(name, safe='')}.hub"
         data = json.loads(lib.text)
         if self.import_corrupts:
@@ -1257,6 +1378,55 @@ class TestSaveLibrary:
         assert not ok and 'Nothing was changed.' in why and 'Fusion did not delete the library.' in why
         assert libraries.calls == [('delete', HUB)] and libraries.store[HUB] == OLD
 
+    def test_a_library_imported_under_another_name_is_removed_and_the_snapshot_restored(
+            self, libraries):
+        landed = 'hub://P3D Creations/zDev/FE Test Datron (1).hub'
+        libraries.land_as = 'FE Test Datron (1)'
+        ok, why = library.save_library(HUB, NEW, [1])
+        assert not ok and why.startswith(
+            'The hub library could not be written. Fusion imported the library as '
+            f'{app_data.library_label({}, landed)}, not {app_data.library_label({}, HUB)}. '
+            f'{app_data.library_label({}, landed)} was removed.')
+        assert 'was restored' in why
+        assert libraries.store == {HUB: OLD, 'cloud://Scratch.tools': OLD}
+
+    def test_a_misplaced_import_that_cannot_be_removed_is_named(self, libraries):
+        landed = 'hub://P3D Creations/zDev/FE Test Datron (1).hub'
+        libraries.land_as = 'FE Test Datron (1)'
+        libraries.refuse_delete_of = {landed}
+        ok, why = library.save_library(HUB, NEW, [1])
+        assert not ok and (f'It could not be removed and is still at '
+                           f'{app_data.library_label({}, landed)}.') in why
+        assert libraries.store[HUB] == OLD and libraries.store[landed] == NEW
+
+    def test_a_url_read_raising_for_a_missing_library_still_counts_as_deleted(self, libraries):
+        libraries.raise_on_missing = True              # the folder listing says it is gone
+        assert library.save_library(HUB, NEW, [1]) == (True, '')
+        assert libraries.store[HUB] == NEW
+
+    def test_a_deleted_library_that_cannot_be_read_again_stops_the_replace(self, libraries):
+        libraries.unreadable_after_delete = True
+        libraries.listing_raises = True
+        ok, why = library.save_library(HUB, NEW, [1])
+        assert not ok and 'Whether the library was deleted could not be read.' in why
+        assert 'It was not imported again.' in why
+        assert [c[0] for c in libraries.calls] == ['delete']
+
+    def test_a_restore_onto_an_unreadable_url_is_not_attempted(self, libraries, monkeypatch):
+        libraries.import_failures = 1
+        real = libraries.importToolLibrary
+
+        def import_then_lock(*args):
+            try:
+                return real(*args)
+            finally:
+                libraries.unreadable.add(HUB)
+                libraries.listing_raises = True
+        monkeypatch.setattr(libraries, 'importToolLibrary', import_then_lock)
+        ok, why = library.save_library(HUB, NEW, [1])
+        assert not ok and 'The library could not be read before the restore.' in why
+        assert [c[0] for c in libraries.calls] == ['delete', 'import']
+
     def test_an_unreadable_hub_library_is_never_deleted(self, libraries):
         ok, why = library.save_library('hub://P3D Creations/zDev/Missing.hub', NEW, [1])
         assert not ok and 'could not be read before it was replaced' in why
@@ -1294,10 +1464,11 @@ class TestEnginesThroughTheirAdapters:
         assert [(r['row'], r['status']) for r in results] == [('c0', 'failed')]
         assert results[0]['message'] == 'The tool is still in the document after the removal.'
 
-    def test_dedupe_merges_into_the_kept_tool_chosen_and_renumbers(self, from_json):
+    @pytest.mark.parametrize('job', JOBS)
+    def test_dedupe_merges_into_the_kept_tool_chosen_and_renumbers(self, from_json, job):
         cam, shelf = _world([tool('a', number=5), tool('b', number=7),
                              tool('c', number=7, geometry=geo(LB=35.0))],
-                            [('Face', 0), ('Pocket', 1), ('Contour', 1), ('Bore', 2)])
+                            [('Face', 0), ('Pocket', 1), ('Contour', 1), ('Bore', 2)], job)
         doc_tools = library.read_document_tools(cam)
         numbers = app_data.numbers_in_use(doc_tools)
         rows = document_tools.plan_dedupe(document_tools.find_duplicates(doc_tools),
@@ -1318,10 +1489,9 @@ class TestEnginesThroughTheirAdapters:
             ('done', 'Moved to T5 6mm 3FL.'), ('done', 'Moved to T5 6mm 3FL.'),
             ('done', 'Removed from the document.'),
             ('done', 'Renumbered to T9. The replaced document tool was removed.')]
-        guids = [t.data['guid'] for t in shelf.tools]
-        assert 'a' in guids and 'b' not in guids and 'c' not in guids
+        assert [t.data['post-process']['number'] for t in shelf.tools] == [5, 9]   # b, old c gone
         assert [op._tool.data['guid'] for op in shelf.ops[:3]] == ['a', 'a', 'a']
-        assert shelf.ops[3]._tool.data['post-process']['number'] == 9
+        assert shelf.ops[3]._tool is shelf.tools[1]
 
     def test_save_as_new_preset_is_applicable_and_lands_on_the_document_tool(self, from_json):
         cam, shelf = _world([tool('a')], [('Face', 0)])
@@ -1382,12 +1552,145 @@ class TestEntry:
         monkeypatch.setitem(entry._session, 'document', 'doc')
 
         def half(_data, _state, results):
+            entry._begin_write()
             results.append(app_data.result_line('c0', 'done', 'Removed from the document.'))
             raise RuntimeError('boom')
         monkeypatch.setitem(entry._APPLIERS, 'clean', half)
         reply = entry._on_apply({'plan_id': 7})
         assert reply['ok'] and [r['status'] for r in reply['results']] == ['done', 'failed']
         assert 'RuntimeError: boom' in reply['results'][1]['message']
+        assert entry._session['state'] is None
+
+    def test_a_refusal_before_any_write_keeps_the_preview_applicable(self, monkeypatch):
+        monkeypatch.setattr(library, 'document_identity', lambda: 'doc')
+        monkeypatch.setattr(library, 'get_cam', lambda: None)
+        state = {'mode': 'dedupe', 'rows': {}}
+        monkeypatch.setitem(entry._session, 'plan_id', 7)
+        monkeypatch.setitem(entry._session, 'state', state)
+        monkeypatch.setitem(entry._session, 'document', 'doc')
+        for _attempt in range(2):            # the second Apply is refused the same way
+            with pytest.raises(app_data.PageError, match='no Manufacture setups'):
+                entry._on_apply({'plan_id': 7, 'rows': []})
+            assert entry._session['state'] is state
+
+    def _wire(self, monkeypatch, cam, shelf):
+        monkeypatch.setattr(library, 'get_cam', lambda: cam)
+        monkeypatch.setattr(entry, '_operations_by_id',
+                            lambda: {str(op.operationId): op for op in shelf.ops})
+        monkeypatch.setitem(entry._session, 'state', {'mode': 'pull'})
+
+    @staticmethod
+    def _write(shelf, tool_json, ops=None):
+        ops = shelf.ops if ops is None else ops
+        return {'row': 'r0', 'ref': '0', 'tool': tool_json,
+                'before': json.loads(ops[0].tool.toJson()),
+                'operations': [{'id': str(op.operationId), 'name': op.name} for op in ops]}
+
+    @staticmethod
+    def _lines(results):
+        return [(r['status'], r['target'], r['message']) for r in results]
+
+    @pytest.mark.parametrize('job', JOBS)
+    def test_a_pull_reports_each_operation_with_the_group_notes_on_the_first(
+            self, monkeypatch, from_json, job):
+        cam, shelf = _world([tool('a')], [('Face', 0), ('Pocket', 0)], job)
+        self._wire(monkeypatch, cam, shelf)
+        results = []
+        entry._relink([self._write(shelf, tool('a', description='Library'))], results)
+        assert self._lines(results) == [
+            ('done', 'Face', 'Tool replaced. The replaced document tool was removed.'),
+            ('done', 'Pocket', 'Tool replaced.')]
+        assert entry._session['state'] is None and len(shelf.tools) == 1
+
+    @pytest.mark.parametrize('job', JOBS)
+    def test_a_pull_whose_old_tool_stays_adds_a_failed_line_for_the_tool(
+            self, monkeypatch, from_json, job):
+        cam, shelf = _world([tool('a')], [('Face', 0), ('Pocket', 0)], job)
+        shelf.remove_noop = True
+        self._wire(monkeypatch, cam, shelf)
+        results = []
+        entry._relink([self._write(shelf, tool('a', description='Library'))], results)
+        assert self._lines(results) == [
+            ('done', 'Face', 'Tool replaced.'), ('done', 'Pocket', 'Tool replaced.'),
+            ('failed', '6mm 3FL', library._KEPT + ' It is still in the document after the '
+                                                   'removal.')]
+
+    def test_a_pull_where_an_operation_stays_off_the_new_tool_fails_that_row(
+            self, monkeypatch, from_json):
+        cam, shelf = _world([tool('a')], [('Face', 0), ('Pocket', 0)], _DetachedJob)
+        self._wire(monkeypatch, cam, shelf)
+        results = []
+        entry._relink([self._write(shelf, tool('a', description='Library'))], results)
+        assert self._lines(results) == [
+            ('failed', 'Face', 'The operation does not use the new document tool after the '
+                               'change. The replaced document tool was kept, as the write did '
+                               'not complete.'),
+            ('done', 'Pocket', 'Tool replaced.')]
+
+    def test_a_pull_that_raises_after_the_first_operation_says_which_moved(
+            self, monkeypatch, from_json):
+        cam, shelf = _world([tool('a')], [('Face', 0), ('Pocket', 0)])
+        self._wire(monkeypatch, cam, shelf)
+
+        def first_then_raise(cam_, ops, tool_json, _before):
+            library.relink_preserving(ops[0], tool_json, '', cam=cam_)
+            raise RuntimeError('lost the session')
+        monkeypatch.setattr(library, 'replace_tool', first_then_raise)
+        results = []
+        entry._relink([self._write(shelf, tool('a', description='Library'))], results)
+        stopped = ('The update stopped (RuntimeError: lost the session). See the Text Commands '
+                   'window.')
+        assert self._lines(results) == [
+            ('failed', 'Face', f'Moved to the new document tool, but not verified. {stopped}'),
+            ('failed', 'Pocket', f'Not changed. {stopped}')]
+
+    @pytest.mark.parametrize('job', JOBS)
+    def test_push_also_saving_the_document_tool_reports_one_line(self, monkeypatch, from_json,
+                                                                 job):
+        cam, shelf = _world([tool('a')], [('Face', 0), ('Pocket', 0)], job)
+        self._wire(monkeypatch, cam, shelf)
+        edited = tool('a', **{'start-values': {'presets': [dict(PRESET, v_f=1500.0)]}})
+        results = []
+        entry._update_document_tools([self._write(shelf, edited)], results)
+        assert self._lines(results) == [
+            ('done', '6mm 3FL', 'Document tool preset updated. The replaced document tool was '
+                                'removed.')]
+        assert len(shelf.tools) == 1 and all(op._tool is shelf.tools[0] for op in shelf.ops)
+
+    def test_a_push_document_write_that_raises_names_the_moved_operations(
+            self, monkeypatch, from_json):
+        cam, shelf = _world([tool('a')], [('Face', 0), ('Pocket', 0)])
+        self._wire(monkeypatch, cam, shelf)
+
+        def first_then_raise(cam_, ops, tool_json, _before):
+            library.relink_preserving(ops[0], tool_json, '', cam=cam_)
+            raise RuntimeError('lost the session')
+        monkeypatch.setattr(library, 'write_planned_tool', first_then_raise)
+        results = []
+        entry._update_document_tools([self._write(shelf, tool('a', description='E'))], results)
+        ((status, _target, message),) = self._lines(results)
+        assert status == 'failed' and message.startswith(
+            'Face: Moved to the new document tool, but not verified.')
+        assert 'Pocket: Not changed.' in message
+
+    def test_a_clean_that_raises_midway_reports_what_was_removed(self, monkeypatch):
+        cam, shelf = _world([tool('a'), tool('b'), tool('c')], [('Face', 0)])
+        monkeypatch.setattr(library, 'get_cam', lambda: cam)
+        reply, state = entry._plan_clean({}, {}, {}, 'auto', None)
+
+        def half_remove(_cam, indices):
+            shelf.remove(max(indices))
+            raise RuntimeError('remove stopped')
+        monkeypatch.setattr(library, 'remove_document_tools', half_remove)
+        monkeypatch.setitem(entry._session, 'state', state)
+        results = []
+        entry._apply_clean({'rows': [{'id': r['id'], 'enabled': True} for r in reply['rows']]},
+                           state, results)
+        assert self._lines(results) == [
+            ('failed', '6mm 3FL', 'Not removed: the removal stopped (RuntimeError: remove '
+                                  'stopped). See the Text Commands window.'),
+            ('done', '6mm 3FL', 'Removed from the document.')]
+        assert [t.data['guid'] for t in shelf.tools] == ['a', 'b']
         assert entry._session['state'] is None
 
     def test_a_palette_left_by_an_earlier_load_gets_a_handler_once(self, monkeypatch):

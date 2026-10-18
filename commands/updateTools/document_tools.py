@@ -501,7 +501,7 @@ def _near_row(key, group, keepers, usage, taken):
         members.append(member)
     resolutions = [{'action': 'merge', 'keep_index': m['index'], 'keep_guid': m['guid'],
                     'label': f'Merge into {_label(m)}'} for m in members]
-    by_number = {}
+    by_number, unused = {}, []
     for m in members:
         if m['number'] is not None:
             by_number.setdefault(m['number'], []).append(m)
@@ -509,15 +509,20 @@ def _near_row(key, group, keepers, usage, taken):
         if len(sharing) < 2:
             continue
         for m in sharing:
+            if m['usage_known'] and not m['operations']:
+                # write_document_tool changes a document tool only through its operations
+                unused.append(f'{_label(m)} is not offered for renumbering: no operation uses it.')
+                continue
             free = next_free_number(taken)
             taken.add(free)
             resolutions.append({'action': 'renumber', 'index': m['index'], 'guid': m['guid'],
                                 'number': free,
                                 'label': f'Renumber {_label(m)} to T{free}'})
-    notes = list(group.get('notes') or [])
     words = [DIFFERENCE_WORDS.get(d, d) for d in differences]
     differ = words[0] if len(words) == 1 else ', '.join(words[:-1]) + ' and ' + words[-1]
+    notes = list(group.get('notes') or [])
     notes.append(f'The same cutter with a different {differ}.' if words else 'The same cutter.')
+    notes += unused
     return {'key': key, 'kind': 'near', 'status': 'near', 'enabled': False, 'choice': None,
             'members': members, 'differences': differences, 'resolutions': resolutions,
             'notes': notes}

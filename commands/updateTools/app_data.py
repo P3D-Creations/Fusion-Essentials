@@ -772,8 +772,9 @@ def _master_view(master, library_url, rpm_cap, inch):
     if rpm_cap:
         copy_line += f', limited to {rpm_cap:.0f} rpm'
     if not master.get('found'):
-        return {'lines': ['No master copy found in the master libraries.', copy_line + '.'],
-                'available': False}
+        missing = ('More than one master copy matches.' if master.get('reason') == 'several' else
+                   'No master copy found in the master libraries.')
+        return {'lines': [missing, copy_line + '.'], 'available': False}
     lines = [f"Master: {short_path(master['url'])}.", copy_line + '.']
     if master.get('why'):
         lines.append(sentence(master['why']))
@@ -1579,14 +1580,16 @@ def preset_field(field, inch):
     """(label, unit) for a diff field: a preset key ('v_f'), an operation parameter
     ('tool_feedCutting'), or either behind a path ('preset Slotting / v_f',
     'expressions.tool_feedPlunge', 'expression tool_feedPlunge'). An expression has no unit; an
-    unknown field reads as its last part."""
+    unknown field reads as 'Cutting value' and its raw name is logged (printed, as futil.log)."""
     text = str(field or '')
     leaf = text.split('/')[-1].strip().split('.')[-1]
     expression = 'expression' in text
     if leaf.startswith('expression '):
         leaf = leaf[len('expression '):]
     key = _PARAM_TO_KEY.get(leaf, leaf)
-    label, inch_unit, mm_unit = PRESET_FIELDS.get(key, (leaf, '', ''))
+    if key not in PRESET_FIELDS:
+        print(f'Tool sync: no label for the field {text!r}; shown as Cutting value')
+    label, inch_unit, mm_unit = PRESET_FIELDS.get(key, ('Cutting value', '', ''))
     if expression:
         return f'{label} (expression)', ''
     return label, inch_unit if inch else mm_unit

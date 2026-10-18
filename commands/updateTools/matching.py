@@ -146,6 +146,10 @@ MATCH_CONFIG = {
     'vendor_suffixes': frozenset({'tool', 'tools', 'inc', 'llc', 'co', 'corp', 'corporation',
                                   'company', 'ltd', 'gmbh', 'ag', 'sa', 'srl', 'bv'}),
     'vendor_aliases': {'sgs': 'kyocera', 'mcmastercarr': 'mcmaster'},
+    # words a longer vendor name may add and still name the same vendor ('Datron Dynamics')
+    'vendor_descriptors': frozenset({'dynamics', 'group', 'usa', 'inc', 'llc', 'gmbh', 'ltd', 'co',
+                                     'company', 'tools', 'tool', 'materials', 'solutions',
+                                     'cutting', 'carbide'}),
     'junk_ids': frozenset({'na', 'none', 'unknown', 'tbd', 'null', 'nil', 'xxx', 'default'}),
 }
 
@@ -212,10 +216,16 @@ def _typo_distance(a, b):
     return rows[-1][-1]
 
 
+def _words_within(short, long):
+    """(every word of short is in long, the set of long's other words)."""
+    return set(short) <= set(long), set(long) - set(short)
+
+
 def compare_vendors(a, b):
     """'equal' | 'similar' | 'different' | 'missing' for two vendor names. Equal: the same after
     case, punctuation, corporate suffixes and aliases, or one name's words inside the other's
-    ('Datron' / 'DATRON Dynamics'); similar: a typo ('Fraisa' / 'Friasa')."""
+    with only descriptor words added ('Datron' / 'DATRON Dynamics'); similar: other added words
+    ('Union Tool' / 'Union Butterfield') or a typo ('Fraisa' / 'Friasa')."""
     va, vb = _vendor_variants(a), _vendor_variants(b)
     if not va or not vb:
         return 'missing'
@@ -223,8 +233,12 @@ def compare_vendors(a, b):
     for x in va:
         for y in vb:
             jx, jy = ''.join(x), ''.join(y)
-            if jx == jy or set(x) <= set(y) or set(y) <= set(x):
+            if jx == jy:
                 return 'equal'
+            for within, extra in (_words_within(x, y), _words_within(y, x)):
+                if within and extra <= MATCH_CONFIG['vendor_descriptors']:
+                    return 'equal'
+                similar = similar or within
             if difflib.SequenceMatcher(None, jx, jy).ratio() >= MATCH_CONFIG['vendor_ratio'] or \
                     (min(len(jx), len(jy)) >= 5 and _typo_distance(jx, jy) <= 1):
                 similar = True
@@ -545,9 +559,9 @@ def shared(picks):
 
 
 def master_copy(lib_json, masters):
-    """{'url', 'index', 'json', 'found': n} for the one master-library tool that is a 'certain'
-    copy of a machine-library tool (same guid, or product id and geometry agreeing), or None
-    when there is none or more than one. masters: [{'url', 'tools': [(index, json)] or Index}]."""
+    """({'url', 'index', 'json', 'found': 1}, '') for the one master-library tool that is a
+    'certain' copy of a machine-library tool (same guid, or product id and geometry agreeing), or
+    (None, 'none' | 'several'). masters: [{'url', 'tools': [(index, json)] or Index}]."""
     found = []
     for master in masters or ():
         tools = master['tools']
@@ -557,5 +571,5 @@ def master_copy(lib_json, masters):
                 found.append({'url': master['url'], 'index': cand['ref'],
                               'json': dict(lookup)[cand['ref']]})
     if len(found) != 1:
-        return None
-    return dict(found[0], found=1)
+        return None, 'several' if found else 'none'
+    return dict(found[0], found=1), ''
