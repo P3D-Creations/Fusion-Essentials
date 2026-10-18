@@ -18,6 +18,14 @@ GROUPS (and the JSON each owns)
                  same-named one on the target (keeping the target's preset id, so operations that
                  point at it stay linked) or is added; a preset only the target has is kept
 
+DEFAULTS
+    DEFAULT_GROUPS is what the page ticks first. 'number' is OFF both ways: library tools carry
+    number 0 while a document numbers its tools, so pulling it would renumber every tool to T0.
+
+EQUALITY
+    Fusion stores 59.38 back as 59.379999999999995. Numbers equal within NUMBER_REL_TOL (relative)
+    or NUMBER_ABS_TOL (absolute) are the same value, so float noise never shows as a change.
+
 UNITS
     Tools can be in different units. Copying lengths between an inch tool and a mm tool converts
     them; a group that cannot be converted safely (presets across units) is refused with a reason
@@ -39,6 +47,13 @@ GROUP_LABELS = {
     'presets': 'Presets',
 }
 
+DEFAULT_GROUPS = {
+    'pull': ['lbh', 'holder', 'geometry', 'name', 'description', 'presets'],
+    'push': ['lbh', 'holder', 'geometry', 'name', 'description', 'presets'],
+}
+NUMBER_REL_TOL = 1e-6
+NUMBER_ABS_TOL = 1e-9
+
 _DESCRIPTION_FIELDS = ('vendor', 'product-id', 'product-link')
 _NUMBER_FIELDS = ('number', 'length-offset', 'diameter-offset')
 _GEOMETRY_TOP_FIELDS = ('type', 'shaft', 'BMC', 'GRADE')
@@ -58,8 +73,26 @@ def _converted_geometry(values, factor):
                 and not isinstance(v, bool) else v) for k, v in values.items()}
 
 
+def _is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def same_value(a, b):
+    """Equality that ignores float noise, recursing into dicts and lists."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if _is_number(a) and _is_number(b):
+        a, b = float(a), float(b)
+        return abs(a - b) <= max(NUMBER_ABS_TOL, NUMBER_REL_TOL * max(abs(a), abs(b)))
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(same_value(a[k], b[k]) for k in a)
+    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+        return len(a) == len(b) and all(same_value(x, y) for x, y in zip(a, b))
+    return a == b
+
+
 def _record(changes, group, field, before, after):
-    if before != after:
+    if not same_value(before, after):
         changes.append({'group': group, 'field': field, 'before': before, 'after': after})
 
 
@@ -130,7 +163,12 @@ def apply(target, source, groups):
 
 
 def merge_presets(target_presets, source_presets):
-    """Merge by name (case-insensitive): replace same-named, add new, keep target-only."""
+    """Merge by name (case-insensitive): replace same-named, add new, keep target-only.
+
+    A replaced preset contributes one change per differing key ('preset Slotting / v_f'), and one
+    per differing typed expression ('preset Slotting / expression tool_surfaceSpeed'), so the
+    preview says WHAT differs rather than two identical one-line summaries.
+    """
     by_name = {p.get('name', '').casefold(): i for i, p in enumerate(target_presets)}
     merged = [copy.deepcopy(p) for p in target_presets]
     changes = []
@@ -140,26 +178,56 @@ def merge_presets(target_presets, source_presets):
         incoming = copy.deepcopy(src)
         if index is None:
             merged.append(incoming)
+            by_name[name.casefold()] = len(merged) - 1
             changes.append({'group': 'presets', 'field': f'preset {name}', 'before': None,
-                            'after': _preset_line(incoming)})
+                            'after': 'added: ' + _preset_line(incoming)})
             continue
         current = merged[index]
         if current.get('guid'):
             incoming['guid'] = current['guid']      # operations reference presets by id
-        if _comparable(current) != _comparable(incoming):
-            changes.append({'group': 'presets', 'field': f'preset {name}',
-                            'before': _preset_line(current), 'after': _preset_line(incoming)})
+        changes.extend(preset_differences(name, current, incoming))
         merged[index] = incoming
     return merged, changes
 
 
-def _comparable(preset):
-    return {k: v for k, v in preset.items() if k != 'guid'}
+_PRESET_IDENTITY_KEYS = ('guid', 'name')
+
+
+def preset_differences(name, before, after):
+    """[change] for every key whose value differs between two versions of one preset."""
+    changes = []
+    keys = [k for k in list(before) + [k for k in after if k not in before]
+            if k not in _PRESET_IDENTITY_KEYS]
+    for key in keys:
+        old, new = before.get(key), after.get(key)
+        if key == 'expressions' and (isinstance(old, dict) or isinstance(new, dict)):
+            old, new = old if isinstance(old, dict) else {}, new if isinstance(new, dict) else {}
+            for param in list(old) + [p for p in new if p not in old]:
+                _record(changes, 'presets', f'preset {name} / expression {param}',
+                        old.get(param), new.get(param))
+            continue
+        _record(changes, 'presets', f'preset {name} / {key}', old, new)
+    return changes
 
 
 def _preset_line(preset):
-    """A one-line summary for the preview: rpm and cutting feed."""
+    """A one-line summary of a whole preset: rpm and cutting feed."""
     n, vf = preset.get('n'), preset.get('v_f')
-    rpm = f'{n:.0f} rpm' if isinstance(n, (int, float)) else '? rpm'
-    feed = f'feed {vf:.4g}' if isinstance(vf, (int, float)) else 'feed ?'
+    rpm = f'{n:.0f} rpm' if _is_number(n) else '? rpm'
+    feed = f'feed {vf:.4g}' if _is_number(vf) else 'feed ?'
     return f'{rpm}, {feed}'
+
+
+def preview(target, source):
+    """What every group would change, one group at a time: ({group: [change]}, {group: reason}).
+
+    The groups own disjoint fields, so the changes of any ticked subset are exactly the union of
+    those groups' lists - the page filters this preview by the ticks and still equals the write.
+    """
+    by_group, refused = {}, {}
+    for group in GROUPS:
+        try:
+            by_group[group] = apply(target, source, [group])[1]
+        except SyncRefused as refusal:
+            refused[group] = str(refusal)
+    return by_group, refused

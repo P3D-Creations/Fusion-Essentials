@@ -11,21 +11,25 @@ EVERY MATCH IS RETURNED - NONE IS GUESSED
     pushing changes upstream applies to all of them unless the user unticks one.
 
 METHODS
-    guid         the tool's own id - a document tool copied from a library keeps it, so this is the
-                 strongest "same tool" signal when it is available
-    product_id   the vendor's product id (case- and space-insensitive)
+    product_id   the vendor's product id (case- and space-insensitive) - the default
+    guid         the tool's own id. Fusion gives a tool copied into a document a NEW guid, so a
+                 document tool never shares one with its library original; guid only pairs two
+                 copies of the same library entry (library -> library), hence its label
     description  the tool's name ("Description" in Fusion), case- and space-insensitive
     geometry     tool type plus the cutting geometry within GEOMETRY_TOLERANCE_MM, ignoring length
                  below holder (a stick-out change is exactly what a sync carries, not an identity)
+                 and tip/shoulder diameter (Fusion fills tip-diameter = DC when a library saves,
+                 while the document copy keeps 0, so they would split one tool into two)
     number       the tool number
     An empty key never matches anything: two tools with no product id are not the same tool.
 """
 
 from . import toolrecord
 
-METHODS = ('guid', 'product_id', 'description', 'geometry', 'number')
+METHODS = ('product_id', 'description', 'geometry', 'number', 'guid')
+DEFAULT_METHOD = 'product_id'
 METHOD_LABELS = {
-    'guid': 'Same tool (library id)',
+    'guid': 'Same library copy (guid)',
     'product_id': 'Product ID',
     'description': 'Description (name)',
     'geometry': 'Geometry',
@@ -34,8 +38,7 @@ METHOD_LABELS = {
 
 GEOMETRY_TOLERANCE_MM = 0.001
 #: The geometry that identifies a cutter. LB (length below holder) is deliberately absent.
-_GEOMETRY_IDENTITY = ('DC', 'NOF', 'RE', 'LCF', 'OAL', 'SFDM', 'TA', 'SIG', 'tip-diameter', 'NT',
-                      'TP', 'shoulder-diameter')
+_GEOMETRY_IDENTITY = ('DC', 'NOF', 'RE', 'LCF', 'OAL', 'SFDM', 'TA', 'SIG', 'NT', 'TP')
 
 
 def _text(value):

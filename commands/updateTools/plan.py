@@ -3,20 +3,21 @@
 
 """Plan a pull (library -> document) or a push (document -> library) before anything is written.
 
-Pure - no adsk. A plan is a list of rows the review screen shows; each row carries the before and
-after tool JSON and the exact field changes (from sync.apply) and rpm clamps (from rpm.clamp_tool)
-that writing it would make. The writer later applies EXACTLY the rows' 'after' JSON, so the preview
-and the write cannot disagree.
+Pure - no adsk. A plan is a list of rows the review page shows. Every candidate carries its field
+changes GROUP BY GROUP (sync.preview) and the groups that cannot be copied with the reason, so the
+page can show exactly the ticked groups' changes. The write is recomputed from the final ticks by
+resolve_pull / resolve_push with the same sync.apply, so the preview and the write cannot disagree.
 
-PULL - every operation's document tool is matched against the chosen library. A document tool with
-exactly one match gets that match; several matches are an AMBIGUITY the user resolves on the screen
-(the row carries every candidate and no choice); none is a miss. The operation's preset is looked up
-by name on the matched tool, and a preset the library tool no longer has is flagged rather than
-silently dropped.
+PULL - every operation's document tool is matched against the chosen library. Exactly one match is
+pre-chosen; several are an AMBIGUITY the user resolves on the page (no choice is made); none is a
+miss. A preset an operation uses that the library tool lacks is noted - the document's own preset
+of that name is kept by the by-name merge, so nothing is silently dropped.
 
-PUSH - one document tool is matched against every library the user picked; EVERY match becomes a row,
-enabled by default (the user unticks any). Each row copies the ticked groups onto the library tool,
-then clamps its presets to the machine's rpm cap when the library sits in a machine folder with one.
+PUSH - one document tool is matched against every library the user picked; EVERY match becomes a
+candidate, enabled by default (the user unticks any). Each copies the ticked groups onto the library
+tool, then clamps its presets to the machine's rpm cap when the library sits in a machine folder
+with one. Clamping touches presets only, so a candidate carries two clamp lists - with and without
+the Presets group - and the page shows the one matching the tick.
 """
 
 import copy
@@ -36,19 +37,15 @@ def _rows_by_guid(tools):
     return [(guid, groups[guid]) for guid in order]
 
 
-def plan_pull(operations, library_tools, method, groups):
+def plan_pull(operations, library_tools, method):
     """Rows for pulling library tools into the document.
 
     operations:    [{'ref': op_ref, 'name': str, 'tool': tool_json, 'preset': preset_name or ''}]
     library_tools: [(lib_ref, tool_json)] - the chosen library's tools
-    groups:        sync groups previewed for every candidate (the user re-ticks them on the page;
-                   the write recomputes with the final groups)
 
     Returns rows: {'tool': doc_json, 'summary', 'operations': [op dicts], 'status':
                    'match'|'ambiguous'|'none'|'no_tool', 'chosen': lib_ref or None,
-                   'candidates': [{'ref', 'json', 'summary', 'after', 'changes', 'refused',
-                                   'presets_missing'}]}
-    A single match is pre-chosen; several are left for the user; none is reported.
+                   'candidates': [candidate(...)]}
     """
     rows = []
     # An operation with no tool cannot be matched; it gets its own row so it is reported, never
@@ -64,7 +61,7 @@ def plan_pull(operations, library_tools, method, groups):
         doc_json = members[0][1]
         ops = [ops_by_ref[ref] for ref, _ in members]
         refs = matching.find(doc_json, library_tools, method)
-        candidates = [candidate(doc_json, ops, ref, lib_by_ref[ref], groups) for ref in refs]
+        candidates = [candidate(doc_json, ops, ref, lib_by_ref[ref]) for ref in refs]
         status = 'match' if len(refs) == 1 else ('ambiguous' if refs else 'none')
         rows.append({'tool': doc_json, 'summary': toolrecord.summarize(doc_json), 'operations': ops,
                      'candidates': candidates, 'chosen': refs[0] if len(refs) == 1 else None,
@@ -72,25 +69,33 @@ def plan_pull(operations, library_tools, method, groups):
     return rows
 
 
-def candidate(doc_json, ops, ref, lib_json, groups):
-    """One library tool as a pull candidate: what the document tool becomes with it."""
-    out = {'ref': ref, 'json': lib_json, 'summary': toolrecord.summarize(lib_json), 'after': None,
-           'changes': [], 'refused': '', 'presets_missing': []}
-    try:
-        out['after'], out['changes'] = sync.apply(doc_json, lib_json, groups)
-    except sync.SyncRefused as refusal:
-        out['refused'] = str(refusal)
+def candidate(doc_json, ops, ref, lib_json):
+    """One library tool as a pull candidate.
+
+    {'ref', 'json', 'summary', 'changes': {group: [change]}, 'refused': {group: why},
+     'presets_missing': [preset names the operations use that the library tool lacks]}
+    """
+    changes, refused = sync.preview(doc_json, lib_json)
+    out = {'ref': ref, 'json': lib_json, 'summary': toolrecord.summarize(lib_json),
+           'changes': changes, 'refused': refused}
     have = {p.casefold() for p in out['summary']['presets']}
     wanted = {op.get('preset') for op in ops if op.get('preset')}
     out['presets_missing'] = sorted(p for p in wanted if p.casefold() not in have)
     return out
 
 
+def _refusal(refused, groups):
+    return next((refused[g] for g in groups if g in refused), '')
+
+
 def resolve_pull(row, ref, groups):
-    """The document tool JSON for a chosen candidate with the final groups, or (None, why)."""
+    """(document tool JSON for the chosen candidate with the final groups, '') or (None, why)."""
     cand = next((c for c in row['candidates'] if str(c['ref']) == str(ref)), None)
     if cand is None:
         return None, f'candidate {ref!r} is not a match for this tool'
+    why = _refusal(cand.get('refused') or {}, groups)
+    if why:
+        return None, why
     try:
         after, _changes = sync.apply(row['tool'], cand['json'], groups)
     except sync.SyncRefused as refusal:
@@ -98,14 +103,16 @@ def resolve_pull(row, ref, groups):
     return after, ''
 
 
-def plan_push(doc_json, libraries, method, groups, rpm_settings):
-    """Rows for pushing one document tool into the matching library tools.
+def plan_push(doc_json, libraries, method, rpm_settings, presets_refused=''):
+    """Candidates for pushing one document tool into the matching library tools.
 
-    libraries:    [{'url': str, 'tools': [(index, tool_json), ...]}]
-    rpm_settings: the Update Tools settings dict (machines.rpm_cap reads the per-machine caps)
+    libraries:       [{'url': str, 'tools': [(index, tool_json), ...]}]
+    rpm_settings:    the Tool Sync settings dict (machines.rpm_cap reads the per-machine caps)
+    presets_refused: a reason the Presets group cannot travel for this tool ('' when it can)
 
-    Returns rows: {'url', 'index', 'before', 'after', 'changes', 'rpm_changes', 'rpm_cap',
-                   'machine', 'enabled', 'refused'}
+    Returns rows: {'url', 'index', 'before', 'summary', 'machine', 'rpm_cap', 'changes':
+                   {group: [change]}, 'refused': {group: why}, 'rpm_changes': {'with_presets':
+                   [clamp], 'without_presets': [clamp]}, 'enabled'}
     """
     rows = []
     for library in libraries:
@@ -113,28 +120,32 @@ def plan_push(doc_json, libraries, method, groups, rpm_settings):
         machine = machines.machine_of(url)
         cap = machines.rpm_cap(rpm_settings, machine[0]) if machine else None
         candidates = [(index, tool_json) for index, tool_json in library['tools']]
+        by_index = dict(candidates)
         for index in matching.find(doc_json, candidates, method):
-            before = dict(candidates)[index]
-            row = {'url': url, 'index': index, 'before': before, 'after': None, 'changes': [],
-                   'rpm_changes': [], 'rpm_cap': cap, 'machine': machine[1] if machine else '',
-                   'enabled': True, 'refused': '', 'summary': toolrecord.summarize(before),
-                   'groups': list(groups)}
-            try:
-                after, changes = sync.apply(before, doc_json, groups)
-            except sync.SyncRefused as refusal:
-                row['refused'] = str(refusal)
-                rows.append(row)
-                continue
+            before = by_index[index]
+            changes, refused = sync.preview(before, doc_json)
+            if presets_refused:
+                refused['presets'] = presets_refused
+                changes.pop('presets', None)
+            clamps = {'with_presets': [], 'without_presets': []}
             if cap:
-                after, rpm_changes = rpm.clamp_tool(after, cap)
-                row['rpm_changes'] = rpm_changes
-            row['after'], row['changes'] = after, changes
-            rows.append(row)
+                clamps['without_presets'] = rpm.clamp_tool(before, cap)[1]
+                if 'presets' not in refused:
+                    with_presets = sync.apply(before, doc_json, ['presets'])[0]
+                    clamps['with_presets'] = rpm.clamp_tool(with_presets, cap)[1]
+            rows.append({'url': url, 'index': index, 'before': before,
+                         'summary': toolrecord.summarize(before),
+                         'machine': machine[1] if machine else '', 'rpm_cap': cap,
+                         'changes': changes, 'refused': refused, 'rpm_changes': clamps,
+                         'enabled': True})
     return rows
 
 
 def resolve_push(row, doc_json, groups):
-    """A push row's library tool JSON with the final groups (and its rpm clamp), or (None, why)."""
+    """(library tool JSON with the final groups and its rpm clamp, '') or (None, why)."""
+    why = _refusal(row.get('refused') or {}, groups)
+    if why:
+        return None, why
     try:
         after, _changes = sync.apply(row['before'], doc_json, groups)
     except sync.SyncRefused as refusal:
@@ -184,18 +195,27 @@ _FEED_LIKE = ('v_f', 'v_f_plunge', 'v_f_ramp', 'v_f_leadIn', 'v_f_leadOut', 'v_f
 _LENGTH_LIKE = ('f_z', 'f_n', 'stepdown', 'stepover')
 
 
+#: Fusion's internal length unit is the centimetre: a 0.15 mm chip load reads 0.015.
+_CM_TO_MM = 10.0
+
+
 def preset_from_operation(base_preset, values, expressions, unit):
     """A preset JSON carrying an operation's current cutting values.
 
     base_preset: the document tool's preset the operation uses (its name/id/material are kept)
-    values:      {parameter_name: value} in Fusion's INTERNAL units (mm/min feeds, mm lengths,
-                 rpm, mm/min surface speed) as the API's .value.value reports them
-    expressions: {parameter_name: expression} as typed in the operation dialog
+    values:      {parameter_name: value} in Fusion's INTERNAL units as .value.value reports them:
+                 feeds mm/min, lengths (feed per tooth/rev, stepdown, stepover) cm, rpm, surface
+                 speed mm/min
+    expressions: {parameter_name: expression} from the operation. A preset holds only what the user
+                 typed, so an expression is kept when it is a plain literal ('34000.', '600 fpm',
+                 '.003 in') or is the base preset's own expression for that field; Fusion's default
+                 formulas ('tool_diameter * Math.PI * tool_spindleSpeed') are dropped
     unit:        the tool's 'unit' ('inches' / 'millimeters') - preset numbers are in the tool's unit
     """
     out = copy.deepcopy(base_preset) if base_preset else {'name': 'From operation'}
+    base_expressions = (base_preset or {}).get('expressions') or {}
     inch = str(unit).lower().startswith('inch')
-    feed_div = toolrecord.INCH if inch else 1.0
+    to_tool_unit = toolrecord.INCH if inch else 1.0
     # Surface speed: fpm for inch tools (1 fpm = 304.8 mm/min), m/min for mm tools.
     vc_div = 304.8 if inch else 1000.0
     for param, key in _PRESET_VALUE_KEYS.items():
@@ -204,14 +224,19 @@ def preset_from_operation(base_preset, values, expressions, unit):
         value = float(values[param])
         if key == 'v_c':
             value /= vc_div
-        elif key in _FEED_LIKE or key in _LENGTH_LIKE:
-            value /= feed_div
+        elif key in _FEED_LIKE:
+            value /= to_tool_unit
+        elif key in _LENGTH_LIKE:
+            value = value * _CM_TO_MM / to_tool_unit
         out[key] = value
     for param, key in _PRESET_TEXT_KEYS.items():
         if param in values and values[param] is not None:
             out[key] = values[param]
     typed = {p: e for p, e in (expressions or {}).items()
-             if p in _PRESET_VALUE_KEYS and isinstance(e, str) and e.strip()}
+             if p in _PRESET_VALUE_KEYS and isinstance(e, str) and e.strip()
+             and (rpm.literal(e) is not None or base_expressions.get(p) == e)}
     if typed:
         out['expressions'] = typed
+    else:
+        out.pop('expressions', None)
     return out

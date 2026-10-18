@@ -165,23 +165,80 @@ def operations_in(entities):
     return out
 
 
+def _safe(getter, default=None):
+    try:
+        value = getter()
+        return default if value is None else value
+    except Exception:
+        return default
+
+
+def machine_facts(setup):
+    """{'vendor', 'model', 'description'} of a setup's machine, or None when it has none."""
+    machine = _safe(lambda: setup.machine)
+    if not machine:
+        return None
+    return {'vendor': str(_safe(lambda: machine.vendor, '')).strip(),
+            'model': str(_safe(lambda: machine.model, '')).strip(),
+            'description': str(_safe(lambda: machine.description, '')).strip()}
+
+
 def operation_rows(operations):
-    """[{'ref': operationId, 'op': op, 'name', 'tool': tool_json or None, 'preset': name,
-    'setup': setup name}] for plan_pull. 'ref' is the id (an Operation object is not hashable)."""
+    """[{'ref': str(operationId), 'op': op, 'name', 'tool': tool_json or None, 'preset': name,
+    'setup': name, 'setup_id': str, 'machine': machine_facts or None}]. 'ref' is the id as text
+    (an Operation is not hashable, and the page sends ids back as strings)."""
     rows = []
     for op in operations:
-        tool = op.tool
+        tool = _safe(lambda: op.tool)
         tool_json = json.loads(tool.toJson()) if tool else None
-        preset = op.toolPreset.name if op.toolPreset else ''
-        setup = ''
-        try:
-            parent = op.parentSetup
-            setup = parent.name if parent else ''
-        except Exception:
-            pass
-        rows.append({'ref': op.operationId, 'op': op, 'name': op.name, 'tool': tool_json,
-                     'preset': preset, 'setup': setup})
+        preset = _safe(lambda: op.toolPreset.name, '')
+        parent = _safe(lambda: op.parentSetup)
+        rows.append({'ref': str(op.operationId), 'op': op, 'name': op.name, 'tool': tool_json,
+                     'preset': preset,
+                     'setup': _safe(lambda: parent.name, '') if parent else '',
+                     'setup_id': str(_safe(lambda: parent.operationId, '')) if parent else '',
+                     'machine': machine_facts(parent) if parent else None})
     return rows
+
+
+def document_operations():
+    """Every operation in the active document's CAM, in browser order ([] without CAM)."""
+    cam = get_cam()
+    if cam is None:
+        return []
+    ops = cam.allOperations
+    return [ops.item(i) for i in range(ops.count)]
+
+
+def selected_operations():
+    """The operations under whatever is selected in Fusion's browser right now (setups and folders
+    expand to their operations)."""
+    entities = []
+    try:
+        sels = adsk.core.Application.get().userInterface.activeSelections
+        for i in range(sels.count):
+            entity = _safe(lambda: sels.item(i).entity)
+            if entity is not None:
+                entities.append(entity)
+    except Exception:
+        return []
+    try:
+        return operations_in(entities)
+    except Exception:
+        return []
+
+
+def document_identity():
+    """A string naming the active document, to refuse an apply after the user switched documents."""
+    doc = adsk.core.Application.get().activeDocument
+    if doc is None:
+        return ''
+    return str(_safe(lambda: doc.creationId, '') or _safe(lambda: doc.name, ''))
+
+
+def document_name():
+    doc = adsk.core.Application.get().activeDocument
+    return _safe(lambda: doc.name, '') if doc else ''
 
 
 def operation_cutting_values(op):
