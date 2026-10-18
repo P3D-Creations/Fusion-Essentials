@@ -7,13 +7,12 @@ Migrated from the standalone P3D "SetupSheets" add-in. This module is the Fusion
 pipeline it drives (cam_data, viewport, tool_renderer, markdown_writer, pdf_writer, clipboard,
 formatters, sheet_data) came across unchanged apart from its imports.
 
-THE UI IDs ARE DELIBERATELY THE OLD ONES
-    Fusion persists a user's promoted-button layout against command and panel ids. Keeping
-    P3D_SetupSheets_Generate, P3D_SetupSheets_Settings and the P3D_SetupSheetsPanel panel inside the
-    shared P3DToolsTab means the migrated feature lands exactly where the user already pinned it,
-    and cannot appear twice. The consequence to know about: the standalone add-in must be turned off
-    before this one runs - two add-ins cannot own the same command definition id, and the second one
-    to start will fail to create its buttons.
+WHERE THE BUTTONS LIVE
+    In the Fusion-Essentials tab of the Manufacture workspace, in a "Setup Sheets" panel of its own,
+    beside the add-in's other CAM tools. (The standalone add-in put them in a shared P3DTools tab; a
+    panel left there by an earlier version is removed at start, and the tab with it once empty.)
+    The command ids are still the standalone add-in's P3D_SetupSheets_* ids, so the standalone add-in
+    must be turned off before this one runs - two add-ins cannot own the same command definition id.
 
 WHAT DID CHANGE
     - Settings moved from the standalone add-in's config/defaults.json + config/user_settings.json
@@ -60,10 +59,14 @@ SETTINGS_CMD_NAME = 'Setup Sheet Settings'
 SETTINGS_CMD_Description = 'Configure output paths, toggles, and preferences.'
 
 WORKSPACE_ID = 'CAMEnvironment'
-PANEL_ID = 'P3D_SetupSheetsPanel'
+# The Fusion-Essentials tab in Manufacture (created by genPanels before any command starts).
+TAB_ID = config.cam_tab_id
+PANEL_ID = f'{config.ADDIN_NAME}_setupSheets_panel'
 PANEL_NAME = 'Setup Sheets'
-TAB_ID = 'P3DToolsTab'
-TAB_NAME = 'P3DTools'
+
+# Where the standalone add-in (and the first migrated version) put the buttons.
+LEGACY_TAB_ID = 'P3DToolsTab'
+LEGACY_PANEL_ID = 'P3D_SetupSheetsPanel'
 
 _RESOURCES = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'resources')
 GENERATE_ICON_FOLDER = os.path.join(_RESOURCES, 'generate')
@@ -74,7 +77,7 @@ local_handlers = []
 
 
 def start():
-    """Create the two command definitions and place them in the P3D Setup Sheets panel."""
+    """Create the two command definitions and place them in the Fusion-Essentials Setup Sheets panel."""
     try:
         panel = _ensure_panel()
         if panel is None:
@@ -94,21 +97,16 @@ def start():
 
 
 def stop():
-    """Remove the panel's controls, the panel, and the tab - the tab only if nothing else uses it."""
+    """Remove the panel's controls and the panel. The tab belongs to genPanels, which removes it."""
     try:
         workspace = ui.workspaces.itemById(WORKSPACE_ID)
         if workspace is not None:
             tab = workspace.toolbarTabs.itemById(TAB_ID)
-            if tab is not None:
-                panel = tab.toolbarPanels.itemById(PANEL_ID)
-                if panel is not None:
-                    for i in range(panel.controls.count - 1, -1, -1):
-                        panel.controls.item(i).deleteMe()
-                    panel.deleteMe()
-                # P3DToolsTab is shared with the user's other P3D add-ins, so it is only removed
-                # once it holds nothing.
-                if tab.toolbarPanels.count == 0:
-                    tab.deleteMe()
+            panel = tab.toolbarPanels.itemById(PANEL_ID) if tab is not None else None
+            if panel is not None:
+                for i in range(panel.controls.count - 1, -1, -1):
+                    panel.controls.item(i).deleteMe()
+                panel.deleteMe()
 
         for cmd_id in (GENERATE_CMD_ID, SETTINGS_CMD_ID):
             definition = ui.commandDefinitions.itemById(cmd_id)
@@ -124,19 +122,44 @@ def stop():
 # UI helpers
 # ---------------------------------------------------------------------------
 def _ensure_panel():
-    """The P3D Setup Sheets panel in the shared P3DTools tab, creating either if absent.
+    """The Setup Sheets panel in the Fusion-Essentials Manufacture tab, creating it if absent.
 
-    Returns None when the Manufacture workspace does not exist (a Fusion licence without CAM); the
-    feature is simply unavailable then, which is reported once rather than raised.
+    Returns None when the Manufacture workspace (or the add-in's tab in it) does not exist - a
+    Fusion licence without CAM; the feature is then unavailable, reported once rather than raised.
     """
     workspace = ui.workspaces.itemById(WORKSPACE_ID)
     if workspace is None:
         futil.log(f'{CMD_NAME}: the Manufacture workspace is not available - buttons not created',
                   force_console=True)
         return None
-    tab = workspace.toolbarTabs.itemById(TAB_ID) or workspace.toolbarTabs.add(TAB_ID, TAB_NAME)
+    _remove_legacy_panel(workspace)
+    tab = workspace.toolbarTabs.itemById(TAB_ID)
+    if tab is None:
+        futil.log(f'{CMD_NAME}: the Fusion-Essentials Manufacture tab is missing - buttons not created',
+                  force_console=True)
+        return None
     return tab.toolbarPanels.itemById(PANEL_ID) or tab.toolbarPanels.add(
         PANEL_ID, PANEL_NAME, '', False)
+
+
+def _remove_legacy_panel(workspace):
+    """Drop a Setup Sheets panel an earlier version left in the shared P3DTools tab.
+
+    The tab is shared with the user's other P3D add-ins, so it goes only once it holds nothing.
+    """
+    try:
+        tab = workspace.toolbarTabs.itemById(LEGACY_TAB_ID)
+        if tab is None:
+            return
+        panel = tab.toolbarPanels.itemById(LEGACY_PANEL_ID)
+        if panel is not None:
+            for i in range(panel.controls.count - 1, -1, -1):
+                panel.controls.item(i).deleteMe()
+            panel.deleteMe()
+        if tab.toolbarPanels.count == 0:
+            tab.deleteMe()
+    except Exception:
+        futil.log(f'{CMD_NAME}: could not tidy the old P3DTools panel')
 
 
 def _ensure_definition(cmd_id, name, description, icon_folder):
