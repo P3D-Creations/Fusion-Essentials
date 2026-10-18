@@ -13,7 +13,8 @@ Modules that import ``adsk`` are marked (*):
     cam_data.py        (*) read setups, tools and operations out of the CAM product
     viewport.py        (*) drive the viewport and capture one image per setup
     clipboard.py           put a captured image on the Windows clipboard
-    tool_renderer.py       draw each tool as an SVG
+    tool_renderer.py       draw each tool as an SVG (turning tools: a 3-image package)
+    tool_json.py           decode a tool's JSON (Tool.toJson / op.toolJson) into a ToolInfo
     markdown_writer.py     write the Obsidian note
     pdf_writer.py          write the optional PDF (vendors fpdf2 on first use)
     formatters.py          units, dimensions, feeds/speeds and duration formatting

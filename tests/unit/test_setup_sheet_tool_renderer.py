@@ -94,7 +94,9 @@ class TestTipShapes:
                   shoulder_diameter=0.3, shaft_diameter=0.3)
         pts, _ = _outline(r, t)
         assert pts[0] == pytest.approx((0.0, 0.0), abs=1e-3)
-        assert _r_at(pts, 1.5) < _r_at(pts, 2.4)
+        # On the cone: r = DC/2 + z * tan(30), up to the 3 mm shoulder diameter.
+        assert _r_at(pts, 1.2) == pytest.approx(0.5775 + 1.2 * 0.57735, rel=1e-3)
+        assert _r_at(pts, 2.4) == pytest.approx(1.5)
 
     def test_tapered_bull_keeps_a_flat_at_the_tip(self, r, ToolInfo):
         t = _mill(ToolInfo, tool_type="tapered mill", diameter=0.2, corner_radius=0.05,
