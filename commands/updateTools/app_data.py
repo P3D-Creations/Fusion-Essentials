@@ -7,6 +7,8 @@ entry.py reads Fusion (operations, libraries, settings) and writes it; this modu
     document_facts      operations / setups / machines for the scope and filter controls
     choose_operations   the operations a plan covers (scope + setup/machine filters)
     library_tree        the hub / cloud / local folder tree with machine badges and rpm caps
+    machine_suggestions, scope_suggestion, suggestion_notes
+                        the machine folder(s) a setup's machine suggests, for pre-ticking
     pull_plan, push_sources + push_plan, audit_plan
                         engine rows -> (page rows, state); 'state' stays in Python and holds the
                         JSON, the page only ever sees ids, ticks and formatted text
@@ -251,6 +253,88 @@ def library_tree(pairs, settings):
         siblings.append({'id': url, 'kind': 'library', 'name': leaf, 'url': url,
                          'path': display, 'machine': _machine_badge(machine, settings)})
     return roots
+
+
+# ---------------------------------------------------------------------------------------------
+# Which machine folder the setups' machines suggest
+# ---------------------------------------------------------------------------------------------
+def machine_folders(pairs):
+    """[(machine_id, folder name)] of every machine folder holding a library, in walk order."""
+    seen, out = set(), []
+    for url, _display in pairs or ():
+        machine = machines.machine_of(url)
+        if machine and machine[0] not in seen:
+            seen.add(machine[0])
+            out.append((machine[0], machines.folder_name(machine[0])))
+    return out
+
+
+def machine_suggestions(op_rows, pairs, settings):
+    """{machine_key: suggestion} for every machine the operations' setups use (init's reply).
+
+    suggestion: {'key', 'label', 'folders': [{'id', 'name', 'score', 'reason'}], 'text'}
+    'folders' is the confident top (machines.confident; several on a tie, [] when nothing is
+    confident) and 'text' the line the page shows. A setup without a machine has no entry:
+    there is nothing to match it by.
+    """
+    folders = machine_folders(pairs)
+    names = dict(folders)
+    overrides = machines.match_overrides(settings)
+    out = {}
+    for row in op_rows:
+        machine = row.get('machine')
+        key, label = machine_key(machine)
+        if key in out or key == NO_MACHINE_KEY:
+            continue
+        ranked = machines.suggest_machines(machine, folders, overrides)
+        best = [{'id': m, 'name': names[m], 'score': score, 'reason': why}
+                for m, score, why in machines.confident(ranked)]
+        if best:
+            text = f'Suggested for {label}: ' + '; '.join(
+                f"{f['name']} ({f['reason']})" for f in best)
+            if len(best) > 1:
+                text += ' - a tie, so every one is suggested'
+        else:
+            text = f'No machine folder matches {label} confidently'
+            if ranked:
+                text += f' (closest: {names[ranked[0][0]]}, {ranked[0][2]})'
+            text += (' - pick the libraries by hand, or give a folder match terms in Settings > '
+                     'Tool Sync.')
+        out[key] = {'key': key, 'label': label, 'folders': best, 'text': text}
+    return out
+
+
+def scope_suggestion(op_rows, pairs, settings):
+    """{'folders': [machine_id], 'lines': [str], 'mixed': bool} for the operations of one plan,
+    or None when no setup in scope has a machine. 'mixed': the setups use different machines;
+    each one's folder is suggested and the first line says so."""
+    per_machine = machine_suggestions(op_rows, pairs, settings)
+    if not per_machine:
+        return None
+    folders = []
+    for entry in per_machine.values():
+        folders += [f['id'] for f in entry['folders'] if f['id'] not in folders]
+    lines = [entry['text'] for entry in per_machine.values()]
+    mixed = len(per_machine) > 1
+    if mixed:
+        lines.insert(0, f'The setups in scope use {len(per_machine)} different machines - each '
+                        "one's folder is suggested.")
+    return {'folders': folders, 'lines': lines, 'mixed': mixed}
+
+
+def suggestion_notes(suggestion, urls, library_labels):
+    """A plan note naming the picked libraries outside every suggested machine folder ([] when
+    there is no confident suggestion or every pick is inside one): the rpm cap and the tools
+    come from the folder, so a pick from another machine's folder deserves a second look."""
+    if not suggestion or not suggestion['folders']:
+        return []
+    outside = [u for u in urls if (machines.machine_of(u) or (None,))[0] not in suggestion['folders']]
+    if not outside:
+        return []
+    folders = ', '.join(machines.folder_name(m) for m in suggestion['folders'])
+    picked = ', '.join(library_labels.get(u, u) for u in outside)
+    return [f'{len(outside)} picked library(ies) sit outside the machine folder suggested for the '
+            f'setups in scope ({folders}): {picked}']
 
 
 # ---------------------------------------------------------------------------------------------

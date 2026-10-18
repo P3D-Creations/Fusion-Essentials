@@ -18,6 +18,9 @@
   Python answers through returnData (the promise fusionSendData returns) AND
   sendInfoToHTML('reply', json); whichever arrives first wins, the other is ignored by rid.
   Python may also push sendInfoToHTML('preselect', json) - the page then re-reads 'init'.
+  'init' carries suggestions {machine_key: {folders, text}}: the machine folder(s) each setup
+  machine matches. While the user has not changed the library picks in a mode, the page pre-ticks
+  (push) or pre-selects (pull) the libraries under the folders the operations in scope suggest.
 -->
 <style>
 :root {
@@ -116,6 +119,11 @@ legend { font-size: 12px; color: var(--muted); padding: 0 4px; }
 .badge.bad { background: var(--bad-bg); color: var(--bad); }
 .badge.ok { background: var(--ok-bg); color: var(--ok); }
 .hl { background: var(--warn-bg); border-radius: 2px; }
+.trow.suggested { background: var(--ok-bg); }
+#libs-suggest { margin: 0 0 6px; }
+#libs-suggest .sline { font-size: 12px; padding: 1px 0; }
+#libs-suggest.on { padding: 6px 8px; border-radius: 6px; background: var(--ok-bg); color: var(--ok); }
+#libs-suggest.off { color: var(--muted); }
 
 /* review */
 #review { margin-top: 14px; }
@@ -221,6 +229,7 @@ label.dis { opacity: .5; cursor: not-allowed; }
           <input id="lib-filter" type="search" placeholder="Filter libraries and folders..." style="flex:1 1 180px">
           <button id="btn-libs-refresh" title="Walk the hub, cloud and local libraries again">Refresh list</button>
         </div>
+        <div id="libs-suggest"></div>
         <div id="libs-picked" class="subtle"></div>
         <div id="lib-tree" class="list tree"></div>
         <div id="libs-notes" class="note"></div>
@@ -277,6 +286,8 @@ const S = {
   open: new Set(), libFilter: '', opFilter: '',
   plan: null, lastRequest: null, dec: {}, results: null, replaceIn: 'selected',
   busy: false, chooseCollapsed: false,
+  libsTouched: {pull: false, push: false}, // the user changed the picks: stop following suggestions
+  suggestSig: null,                       // the suggestion last applied (mode | machines | folders)
 };
 
 // ------------------------------------------------------------------------------------------------
@@ -467,6 +478,7 @@ function renderChooseState() {
   $('btn-toggle-choose').classList.toggle('hidden', !S.plan);
   $('btn-toggle-choose').textContent = S.chooseCollapsed ? 'Edit choices' : 'Hide choices';
   $('choose-summary').textContent = chooseSummary();
+  syncSuggestion(false);
 }
 
 function chooseSummary() {
@@ -586,6 +598,7 @@ function updateOpsCount() {
   const ops = S.init.facts.operations;
   const n = ops.filter(opInScope).length;
   $('ops-count').textContent = plural(n, 'operation') + ' in scope of ' + ops.length + '.';
+  syncSuggestion(false);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -599,13 +612,94 @@ function matches(node, q) {
 }
 function pickedSet() { return S.mode === 'push' ? S.pushLibraries : S.auditLibraries; }
 
+// ------------------------------------------------------------------------------------------------
+// Machine folder suggestion: the folder(s) the scope's setup machines match (init.suggestions)
+// ------------------------------------------------------------------------------------------------
+function scopeSuggestion() {
+  if (!S.init || S.mode === 'audit' || S.scope === 'active') return null;
+  const per = S.init.suggestions || {};
+  const keys = [];
+  S.init.facts.operations.filter(opInScope).forEach(o => {
+    if (Object.prototype.hasOwnProperty.call(per, o.machine_key) && !keys.includes(o.machine_key)) keys.push(o.machine_key);
+  });
+  if (!keys.length) return null;
+  const folders = [];
+  keys.forEach(k => per[k].folders.forEach(f => { if (!folders.includes(f.id)) folders.push(f.id); }));
+  const lines = keys.map(k => per[k].text);
+  if (keys.length > 1) lines.unshift('The setups in scope use ' + keys.length + " different machines - each one's folder is suggested.");
+  return {folders: folders, lines: lines, sig: S.mode + '|' + keys.join(',') + '|' + folders.join(',')};
+}
+
+// [{node, path: [ancestor folder ids]}] for the machine folders named by id, in tree order.
+function suggestedFolders(ids) {
+  const out = [];
+  const walk = (n, path) => {
+    if (n.kind !== 'folder') return;
+    if (n.machine && ids.includes(n.machine.id)) out.push({node: n, path: path.concat([n.id])});
+    n.children.forEach(c => walk(c, path.concat([n.id])));
+  };
+  S.init.libraries.tree.forEach(r => walk(r, []));
+  return out;
+}
+
+function suggestedLibs(s) { return suggestedFolders(s.folders).flatMap(f => libsOf(f.node)); }
+
+function picksMatch(s) {
+  const libs = suggestedLibs(s);
+  if (!libs.length) return true;
+  if (S.mode === 'pull') return libs.some(l => l.url === S.pullLibrary);
+  return libs.length === S.pushLibraries.size && libs.every(l => S.pushLibraries.has(l.url));
+}
+
+function applySuggestion(s) {
+  const found = suggestedFolders(s.folders);
+  const libs = found.flatMap(f => libsOf(f.node));
+  if (!libs.length) return;
+  if (S.mode === 'push') S.pushLibraries = new Set(libs.map(l => l.url));
+  else if (S.mode === 'pull') S.pullLibrary = libs[0].url;
+  found.forEach(f => f.path.forEach(id => S.open.add(id)));
+}
+
+// Follow the scope's suggestion until the user changes the picks in this mode; a scope with no
+// confident folder leaves the picks as they are. force: the "Use suggestion" button.
+function syncSuggestion(force) {
+  if (!S.init || S.mode === 'audit') return;
+  const s = scopeSuggestion();
+  const sig = s ? s.sig : S.mode + '|';
+  if (!force && sig === S.suggestSig) return;
+  S.suggestSig = sig;
+  if (s && s.folders.length && (force || !S.libsTouched[S.mode])) {
+    applySuggestion(s);
+    if (force) S.libsTouched[S.mode] = false;
+  }
+  renderLibs();
+  $('choose-summary').textContent = chooseSummary();
+}
+
+function renderSuggestion() {
+  const box = clear($('libs-suggest'));
+  box.className = '';
+  const s = S.mode === 'audit' ? null : scopeSuggestion();
+  if (!s) return;
+  box.className = s.folders.length ? 'on' : 'off';
+  s.lines.forEach(t => box.appendChild(h('div', {class: 'sline', text: t})));
+  if (s.folders.length && !picksMatch(s)) {
+    box.appendChild(h('button', {class: 'link', style: 'padding-left:0',
+      text: S.mode === 'pull' ? 'Pick the suggested library' : 'Tick the suggested libraries only',
+      onclick: () => syncSuggestion(true)}));
+  }
+}
+
 function renderLibs() {
   $('libs-title').textContent = S.mode === 'pull' ? 'Library to pull from (pick one)' : (S.mode === 'push' ? 'Libraries to push to (tick any)' : 'Libraries to audit (tick any)');
   const tree = clear($('lib-tree'));
   if (!S.init) return;
+  renderSuggestion();
   const q = S.libFilter.trim().toLowerCase();
   const roots = S.init.libraries.tree;
-  roots.forEach(n => { const el = renderNode(n, q, true); if (el) tree.appendChild(el); });
+  const s = scopeSuggestion();
+  const suggested = new Set(s ? s.folders : []);
+  roots.forEach(n => { const el = renderNode(n, q, true, suggested); if (el) tree.appendChild(el); });
   if (!roots.length) tree.appendChild(h('div', {class: 'empty', style: 'padding:6px 8px', text: 'No tool libraries were found.'}));
   const notes = clear($('libs-notes'));
   (S.init.libraries.notes || []).forEach(n => notes.appendChild(h('div', {text: n})));
@@ -620,34 +714,38 @@ function libPath(url) {
   return hit ? hit.path : url;
 }
 
-function renderNode(node, q, root) {
+function touchLibs() { if (S.mode in S.libsTouched) S.libsTouched[S.mode] = true; }
+
+function renderNode(node, q, root, suggested) {
   if (!matches(node, q)) return null;
   if (node.kind === 'library') {
     const multi = S.mode !== 'pull';
     const input = multi
       ? h('input', {type: 'checkbox', checked: pickedSet().has(node.url), onchange: e => {
-          if (e.target.checked) pickedSet().add(node.url); else pickedSet().delete(node.url); renderLibs(); renderChooseState(); }})
-      : h('input', {type: 'radio', name: 'pull-lib', checked: S.pullLibrary === node.url, onchange: () => { S.pullLibrary = node.url; renderLibs(); renderChooseState(); }});
+          touchLibs(); if (e.target.checked) pickedSet().add(node.url); else pickedSet().delete(node.url); renderLibs(); renderChooseState(); }})
+      : h('input', {type: 'radio', name: 'pull-lib', checked: S.pullLibrary === node.url, onchange: () => { touchLibs(); S.pullLibrary = node.url; renderLibs(); renderChooseState(); }});
     return h('div', {class: 'tnode'}, h('label', {class: 'trow', title: node.path},
       h('span', {class: 'caret'}), input, h('span', {text: node.name})));
   }
   const open = q ? true : S.open.has(node.id);
   const libs = libsOf(node);
-  const row = h('div', {class: 'trow'},
+  const isSuggested = !!(node.machine && suggested && suggested.has(node.machine.id));
+  const row = h('div', {class: 'trow' + (isSuggested ? ' suggested' : '')},
     h('span', {class: 'caret', text: open ? '▾' : '▸', onclick: () => { toggleOpen(node.id); }}));
   if (S.mode !== 'pull' && libs.length) {
     const set = pickedSet();
     const n = libs.filter(l => set.has(l.url)).length;
     const box = h('input', {type: 'checkbox', checked: n === libs.length, title: 'Tick every library in this folder', onchange: e => {
-      libs.forEach(l => e.target.checked ? set.add(l.url) : set.delete(l.url)); renderLibs(); renderChooseState(); }});
+      touchLibs(); libs.forEach(l => e.target.checked ? set.add(l.url) : set.delete(l.url)); renderLibs(); renderChooseState(); }});
     box.indeterminate = n > 0 && n < libs.length;
     row.appendChild(box);
   }
   row.appendChild(h('span', {class: 'fname', text: node.name, onclick: () => toggleOpen(node.id), style: 'cursor:pointer'}));
   row.appendChild(h('span', {class: 'subtle', text: '(' + libs.length + ')'}));
   if (node.machine) row.appendChild(machineBadge(node.machine.name, node.machine.cap));
+  if (isSuggested) row.appendChild(h('span', {class: 'badge ok', title: "Matches the machine of the setups in scope", text: 'suggested'}));
   const el = h('div', {class: 'tnode' + (root ? ' root' : '')}, row);
-  if (open) node.children.forEach(c => { const k = renderNode(c, q, false); if (k) el.appendChild(k); });
+  if (open) node.children.forEach(c => { const k = renderNode(c, q, false, suggested); if (k) el.appendChild(k); });
   return el;
 }
 function toggleOpen(id) { if (S.open.has(id)) S.open.delete(id); else S.open.add(id); renderLibs(); }
