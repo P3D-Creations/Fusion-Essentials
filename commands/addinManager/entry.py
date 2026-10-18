@@ -286,8 +286,8 @@ def _run_action(inputs, action, index):
         ok, message = _reload.reload_script(script)
     message = message if ok else f'FAILED - {message}'
     futil.log(f'{CMD_NAME}: {message}', force_console=not ok)
-    show = inputs.itemById(_INPUT_SHOW_SHIPPED)
-    _build_table(inputs, show_shipped=bool(show and show.value), note=message)
+    _refresh_row(inputs, index)
+    _set_status(inputs, message)
 
 
 def _toggle_startup(inputs, toggle, index):
@@ -338,6 +338,7 @@ def _remove(inputs, index):
 
     if plan.action == removal.ACTION_UNLINK:
         done = _unlink(script) and not _still_listed(entry['path'])
+        removed_ok = done
         message = (f"{entry['name']} removed from Fusion's list; its files were not touched." if done
                    else f"{entry['name']}: Fusion refused to unlink it - nothing changed. See the Text Commands log.")
     else:
@@ -347,18 +348,66 @@ def _remove(inputs, index):
         if linked:
             _safe(lambda: script.unlink(), False)
         moved, detail = removal.move_to_trash(plan.target)
+        removed_ok = moved
         message = (f"{entry['name']} removed - its folder was {detail}. Fusion will not find it again."
                    if moved else
                    f"{entry['name']}: NOT removed - {detail}. Run on startup was turned off.")
     futil.log(f'{CMD_NAME}: {message}', force_console=True)
-    show = inputs.itemById(_INPUT_SHOW_SHIPPED)
-    _build_table(inputs, show_shipped=bool(show and show.value), note=message)
+    if removed_ok:
+        _mark_removed(inputs, index)
+    else:
+        _refresh_row(inputs, index)
+    _set_status(inputs, message)
 
 
 def _is_linked(script):
     """Whether Fusion holds this entry as a "+"-linked add-in - the only kind unlink() accepts."""
     linked = getattr(adsk.core.ScriptSourceLocations, 'LinkedScriptSourceLocation', 5)
     return _safe(lambda: script.location, None) == linked
+
+
+# The table is never deleted or rebuilt from inside a click on one of its own cells: destroying the
+# input whose event is running leaves Fusion's dialog unresponsive (seen live after Remove). Rows
+# are updated in place instead; only the 'show shipped' checkbox, outside the table, rebuilds it.
+def _refresh_row(inputs, index):
+    """Re-read one add-in's state from Fusion and update its row's cells in place."""
+    if index >= len(_rows):
+        return
+    entry = _rows[index]
+    script = entry['script']
+    running = bool(_safe(lambda: script.isRunning, False))
+    entry['is_running'] = running
+    shipped = classify.is_shipped(entry['classification'].kind)
+    cell = inputs.itemById(f'run_{index}')
+    if cell:
+        cell.text = 'yes' if running else 'no'
+    start, stop, restart = (inputs.itemById(f'{kind}_{index}') for kind in ('start', 'stop', 'restart'))
+    if start:
+        start.isEnabled = not shipped and not running
+    if stop:
+        stop.isEnabled = not shipped and running and not entry['is_self']
+    if restart:
+        restart.isEnabled = not shipped and running
+    toggle = inputs.itemById(f'toggle_{index}')
+    if toggle:
+        on = bool(_safe(lambda: script.isRunOnStartup, False))
+        toggle.value = on
+        toggle.resourceFolder = TOGGLE_ON_ICON if on else TOGGLE_OFF_ICON
+
+
+def _mark_removed(inputs, index):
+    """Grey out a removed add-in's row: struck-through name, every control disabled."""
+    entry = _rows[index]
+    name = inputs.itemById(f'name_{index}')
+    if name:
+        name.formattedText = f"<s>{entry['name']}</s>  (removed)"
+    run = inputs.itemById(f'run_{index}')
+    if run:
+        run.text = '-'
+    for kind in ('start', 'stop', 'restart', 'toggle', 'remove'):
+        control = inputs.itemById(f'{kind}_{index}')
+        if control:
+            control.isEnabled = False
 
 
 def _still_listed(path):
@@ -413,8 +462,9 @@ def _reload_all_now() -> str:
 
 def _do_reload_all(inputs):
     summary = _reload_all_now()
-    show = inputs.itemById(_INPUT_SHOW_SHIPPED)
-    _build_table(inputs, show_shipped=bool(show and show.value), note=summary)
+    for index in range(len(_rows)):
+        _refresh_row(inputs, index)
+    _set_status(inputs, summary)
 
 
 # ---------------------------------------------------------------------------
