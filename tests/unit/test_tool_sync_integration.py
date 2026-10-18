@@ -47,7 +47,7 @@ class TestSlotDecision:
 
     def test_only_our_two_actions_open_the_page(self):
         assert integration.mode_for('selectAssembly') == 'pull'
-        assert integration.mode_for('getCuttingData') == 'push'
+        assert integration.mode_for('getCuttingData') == 'preset'
         for other in ('editAssembly', 'getToolRecommendation', 'setMaterial', None):
             assert integration.mode_for(other) is None
 
@@ -84,7 +84,7 @@ class TestHandlers:
         integration._on_integration(SimpleNamespace(action='editAssembly', contextObject=OPERATION))
         integration._on_integration(SimpleNamespace(action='selectAssembly', contextObject=SETUP))
         assert [(p['mode'], p['operation_ids'], p['source']) for p in opened] == \
-            [('pull', ['42'], 'operation_dialog'), ('push', ['42'], 'operation_dialog')]
+            [('pull', ['42'], 'operation_dialog'), ('preset', ['42'], 'operation_dialog')]
 
     def test_start_adds_both_handlers_and_stop_removes_them(self, api):
         assert integration.start(lambda p: None, lambda: True, lambda t: None) is True

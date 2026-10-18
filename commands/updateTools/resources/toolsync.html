@@ -9,264 +9,241 @@
   Self-contained: inline CSS and JS, no network, no build step.
 
   Messages (every request carries 'rid'; Python echoes it in the reply):
-    adsk.fusionSendData('init',      {rid, refresh_libraries?})
+    adsk.fusionSendData('init',      {rid, refresh_libraries?, remembered_libraries: {machine_key: url}})
     adsk.fusionSendData('selection', {rid})
-    adsk.fusionSendData('plan',      {rid, mode, scope, operation_ids, setups, machines, method,
-                                      library | libraries, push_values})
-    adsk.fusionSendData('apply',     {rid, plan_id, replace_in?, rows: [...]})
+    adsk.fusionSendData('plan',      {rid, mode, ...})
+        pull / push / audit: {scope, operation_ids, setups, machines, method, library | libraries, push_values}
+        clean / dedupe:      {}            (the document tool library)
+        preset:              {operation_ids: [id], preset_action: 'update'|'new', new_name}
+    adsk.fusionSendData('apply',     {rid, plan_id, ...})
+        pull: {replace_in, rows: [{id, chosen, groups}]}   push: {rows: [{id, update_document, candidates}]}
+        audit / clean: {rows: [{id, enabled}]}
+        dedupe: {rows: [{id, action: 'merge'|'renumber'|'skip', keep, renumber: {index: number}}]}
+        preset: {action: 'update'|'new', name}
     adsk.fusionSendData('cancel',    {rid})
   Python answers through returnData (the promise fusionSendData returns) AND
   sendInfoToHTML('reply', json); whichever arrives first wins, the other is ignored by rid.
   Python may also push sendInfoToHTML('preselect', json) - the page then re-reads 'init'.
-  'init' carries suggestions {machine_key: {folders, text}}: the machine folder(s) each setup
-  machine matches. While the user has not changed the library picks in a mode, the page pre-ticks
-  (push) or pre-selects (pull) the libraries under the folders the operations in scope suggest.
+  'init' carries 'route' (app_data.dialog_route): an operation-dialog button or right-click entry
+  that opens straight into Update tool from library (Pull review) or Save preset.
+  A preset apply that succeeded replies 'next': {mode: 'push', operation_ids}, for Push to libraries.
 -->
 <style>
 :root {
-  --bg: #f4f5f7; --panel: #ffffff; --panel2: #f8f9fb; --fg: #1d2127; --muted: #5f6873;
-  --line: #d5dae1; --line2: #e7eaee; --accent: #0a66c2; --accent-fg: #ffffff; --pick: #e8f1fb;
-  --add: #17733a; --del: #b42318; --warn: #8a5a00; --warn-bg: #fff4d6; --bad: #b42318;
-  --bad-bg: #fde8e7; --ok: #17733a; --ok-bg: #e3f4e8; --thumb: #eef0f3; --chip: #eceff3;
-  --shadow: 0 1px 2px rgba(0,0,0,.06);
-}
-:root[data-theme="dark"] {
-  --bg: #1f242b; --panel: #2a3038; --panel2: #262b33; --fg: #e5e8ec; --muted: #a2abb6;
-  --line: #434b56; --line2: #363d47; --accent: #4a9eff; --accent-fg: #0d1117; --pick: #24394f;
-  --add: #5fcf86; --del: #ff8a80; --warn: #f0c060; --warn-bg: #43391f; --bad: #ff8a80;
-  --bad-bg: #4a2626; --ok: #5fcf86; --ok-bg: #1f3d2a; --thumb: #323943; --chip: #363d47;
-  --shadow: none;
+  --bg: #f0f0f0; --panel: #ffffff; --head: #f7f7f7; --fg: #1f1f1f; --muted: #646464;
+  --line: #c6c6c6; --line2: #e1e1e1; --accent: #0696d7; --sel: #e5f1fa; --focus: #0696d7;
+  --bad: #b3261e; --warn: #8a5300; --ok: #1e6b2e; --thumb: #f6f6f6;
 }
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
-    --bg: #1f242b; --panel: #2a3038; --panel2: #262b33; --fg: #e5e8ec; --muted: #a2abb6;
-    --line: #434b56; --line2: #363d47; --accent: #4a9eff; --accent-fg: #0d1117; --pick: #24394f;
-    --add: #5fcf86; --del: #ff8a80; --warn: #f0c060; --warn-bg: #43391f; --bad: #ff8a80;
-    --bad-bg: #4a2626; --ok: #5fcf86; --ok-bg: #1f3d2a; --thumb: #323943; --chip: #363d47;
-    --shadow: none;
+  :root {
+    --bg: #262626; --panel: #2f2f2f; --head: #353535; --fg: #e4e4e4; --muted: #a3a3a3;
+    --line: #4a4a4a; --line2: #3c3c3c; --accent: #3ba7e5; --sel: #2b3d4c; --focus: #3ba7e5;
+    --bad: #f2a29b; --warn: #e2b55c; --ok: #8fcf9a; --thumb: #2a2a2a;
   }
 }
 * { box-sizing: border-box; }
 html, body { margin: 0; background: var(--bg); color: var(--fg);
-  font: 13px/1.45 -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; }
+  font: 12px/1.45 -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; }
 body { overflow-wrap: anywhere; }
 button, input, select { font: inherit; color: inherit; }
-button { padding: 5px 12px; border-radius: 5px; border: 1px solid var(--line); background: var(--panel);
-  cursor: pointer; }
+button { min-height: 24px; padding: 2px 10px; border-radius: 2px; border: 1px solid var(--line);
+  background: var(--panel); cursor: pointer; }
 button:hover:not(:disabled) { border-color: var(--accent); }
-button.primary { background: var(--accent); color: var(--accent-fg); border-color: var(--accent);
-  font-weight: 600; }
-button.link { border: none; background: none; color: var(--accent); padding: 2px 4px; }
+button:focus-visible, input:focus-visible, select:focus-visible { outline: 1px solid var(--focus); outline-offset: 1px; }
+button.default { font-weight: 600; }
+button.link { border: none; background: none; color: var(--accent); padding: 0 2px; min-height: 0; }
 button:disabled { opacity: .5; cursor: default; }
-input[type=text], input[type=search], select { background: var(--panel2); border: 1px solid var(--line);
-  border-radius: 5px; padding: 5px 8px; min-width: 0; }
-input[type=checkbox], input[type=radio] { accent-color: var(--accent); margin: 0 6px 0 0;
-  vertical-align: -2px; flex: 0 0 auto; }
+input[type=text], input[type=search], input[type=number], select { background: var(--panel);
+  border: 1px solid var(--line); border-radius: 2px; padding: 2px 6px; min-height: 24px; min-width: 0; }
+input[type=number] { width: 72px; }
+input[type=checkbox], input[type=radio] { accent-color: var(--accent); margin: 1px 6px 0 0;
+  flex: 0 0 auto; }
 label { cursor: pointer; }
+table { border-collapse: collapse; width: 100%; }
+th { text-align: left; font-weight: 600; color: var(--muted); }
+th, td { padding: 3px 6px; border-bottom: 1px solid var(--line2); vertical-align: top; }
 .muted { color: var(--muted); }
-.small { font-size: 12px; }
-
-header { position: sticky; top: 0; z-index: 5; background: var(--panel); border-bottom: 1px solid var(--line);
-  padding: 8px 14px; display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; }
-header h1 { font-size: 15px; margin: 0; }
-#docname { color: var(--muted); }
-.tabs { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
-.tabs button { border: none; border-radius: 0; border-right: 1px solid var(--line); padding: 6px 12px; }
-.tabs button:last-child { border-right: none; }
-.tabs button.on { background: var(--accent); color: var(--accent-fg); font-weight: 600; }
-.spacer { flex: 1 1 auto; }
-
-main { padding: 12px 14px 90px; }
-.banner { padding: 8px 10px; border-radius: 6px; margin: 0 0 10px; border: 1px solid var(--line); }
-.banner.warn { background: var(--warn-bg); color: var(--warn); border-color: transparent; }
-.banner.bad { background: var(--bad-bg); color: var(--bad); border-color: transparent; }
-.banner.ok { background: var(--ok-bg); color: var(--ok); border-color: transparent; }
-
-.section-head { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: baseline; margin: 4px 0 8px; }
-.section-head h2 { font-size: 14px; margin: 0; }
-#choose-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 12px;
-  align-items: start; }
-.card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px;
-  box-shadow: var(--shadow); min-width: 0; }
-.card h3 { margin: 0 0 6px; font-size: 13px; }
-.row { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; }
-.opt { display: flex; align-items: flex-start; padding: 2px 0; }
-.note { font-size: 12px; color: var(--muted); margin: 6px 0; }
-.list { border: 1px solid var(--line2); border-radius: 6px; max-height: 320px; overflow: auto;
-  background: var(--panel2); }
-.list .grp { padding: 4px 8px; font-weight: 600; background: var(--panel); border-bottom: 1px solid var(--line2);
-  position: sticky; top: 0; }
-.list .item { display: flex; align-items: flex-start; padding: 3px 8px; border-bottom: 1px solid var(--line2); }
-.list .item.out { opacity: .45; }
-.list .item:last-child { border-bottom: none; }
-.subtle { font-size: 12px; color: var(--muted); }
-fieldset { border: 1px solid var(--line2); border-radius: 6px; margin: 8px 0 0; padding: 4px 8px 6px; min-width: 0; }
-legend { font-size: 12px; color: var(--muted); padding: 0 4px; }
-.checks { display: flex; flex-wrap: wrap; gap: 2px 14px; }
-
-/* library tree */
-.tree { max-height: 380px; }
-.tnode { padding-left: 14px; }
-.tnode.root { padding-left: 0; }
-.trow { display: flex; align-items: center; gap: 4px; padding: 2px 6px; border-radius: 4px; }
-.trow:hover { background: var(--pick); }
-.caret { width: 16px; flex: 0 0 16px; text-align: center; color: var(--muted); cursor: pointer; user-select: none; }
-.trow .fname { font-weight: 600; }
-.badge { display: inline-block; font-size: 11px; padding: 0 6px; border-radius: 9px; background: var(--chip);
-  color: var(--muted); white-space: nowrap; }
-.badge.machine { background: var(--pick); color: var(--accent); }
-.badge.warn { background: var(--warn-bg); color: var(--warn); }
-.badge.bad { background: var(--bad-bg); color: var(--bad); }
-.badge.ok { background: var(--ok-bg); color: var(--ok); }
-.hl { background: var(--warn-bg); border-radius: 2px; }
-.trow.suggested { background: var(--ok-bg); }
-#libs-suggest { margin: 0 0 6px; }
-#libs-suggest .sline { font-size: 12px; padding: 1px 0; }
-#libs-suggest.on { padding: 6px 8px; border-radius: 6px; background: var(--ok-bg); color: var(--ok); }
-#libs-suggest.off { color: var(--muted); }
-
-/* review */
-#review { margin-top: 14px; }
-.strip { display: grid; grid-template-columns: minmax(230px, 300px) 1px minmax(0, 1fr); gap: 12px;
-  background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px; margin-bottom: 12px;
-  box-shadow: var(--shadow); }
-.strip .divider { background: var(--line); width: 1px; }
-.strip .left { min-width: 0; }
-.cands { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 10px;
-  align-content: start; min-width: 0; }
-.cand { border: 1px solid var(--line); border-radius: 7px; padding: 8px 10px; min-width: 0; background: var(--panel2); }
-.cand.picked { border-color: var(--accent); background: var(--pick); }
-.cand.dim { opacity: .6; }
-.cand .ctl { display: flex; align-items: center; font-weight: 600; margin-bottom: 4px; }
-.title { font-weight: 600; font-size: 13px; }
-.where { font-size: 11.5px; color: var(--muted); }
-.thumb { margin: 6px 0; height: 150px; display: flex; align-items: center; justify-content: center;
-  background: var(--thumb); border-radius: 6px; color: var(--fg); overflow: hidden; }
-.thumb svg { max-height: 144px; max-width: 100%; width: auto; height: auto; }
-.thumb .none { font-size: 11px; color: var(--muted); }
-.facts { display: flex; flex-wrap: wrap; gap: 3px; margin: 2px 0 4px; }
-.facts span { font-size: 11px; background: var(--chip); border-radius: 4px; padding: 0 5px; }
-.status { margin-bottom: 4px; }
-.used { font-size: 12px; margin: 4px 0; }
-.changes { margin-top: 6px; border-top: 1px solid var(--line2); }
-.chg { display: grid; grid-template-columns: minmax(84px, 38%) minmax(0, 1fr); gap: 2px 8px; padding: 3px 0;
-  border-bottom: 1px solid var(--line2); font-size: 12px; }
-.chg .f { color: var(--muted); }
-.chg .f .badge { margin-right: 4px; }
-.del { color: var(--del); text-decoration: line-through; text-decoration-thickness: 1px; }
-.add { color: var(--add); }
-.arrow { color: var(--muted); padding: 0 4px; }
-.rename { margin: 4px 0; padding: 4px 6px; border-radius: 5px; background: var(--warn-bg); color: var(--warn);
-  font-size: 12px; }
-.refused { margin: 4px 0; padding: 4px 6px; border-radius: 5px; background: var(--bad-bg); color: var(--bad);
-  font-size: 12px; }
-.clamps { margin-top: 6px; font-size: 12px; }
-.clamps .cl { padding: 3px 0; border-bottom: 1px solid var(--line2); }
-.empty { color: var(--muted); font-size: 12px; padding: 6px 0; }
-.outcome { margin-top: 8px; font-size: 12px; }
-.outcome div { padding: 2px 0; }
-label.dis { opacity: .5; cursor: not-allowed; }
-.audit-row { display: grid; grid-template-columns: auto minmax(160px, 220px) minmax(0, 1fr); gap: 12px;
-  align-items: start; }
-
-#bar { position: fixed; left: 0; right: 0; bottom: 0; z-index: 6; background: var(--panel);
-  border-top: 1px solid var(--line); padding: 8px 14px; display: flex; flex-wrap: wrap; gap: 8px 12px;
-  align-items: center; }
-#msg { flex: 1 1 260px; color: var(--muted); }
-#msg.bad { color: var(--bad); } #msg.ok { color: var(--ok); }
-.spin { display: inline-block; width: 12px; height: 12px; border: 2px solid var(--line); border-top-color: var(--accent);
-  border-radius: 50%; animation: spin .8s linear infinite; vertical-align: -2px; margin-right: 6px; }
-@keyframes spin { to { transform: rotate(360deg); } }
+.small { font-size: 11px; }
+.bad { color: var(--bad); } .warn { color: var(--warn); } .ok { color: var(--ok); }
 .hidden { display: none !important; }
 
-@media (max-width: 760px) {
+header { position: sticky; top: 0; z-index: 5; background: var(--bg); border-bottom: 1px solid var(--line); }
+.titlebar { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; padding: 6px 12px 4px; }
+.titlebar h1 { font-size: 13px; margin: 0; font-weight: 600; }
+.spacer { flex: 1 1 auto; }
+.tabs { display: flex; flex-wrap: wrap; padding: 0 12px; gap: 0; }
+.tabs button { border: none; border-bottom: 2px solid transparent; border-radius: 0; background: none;
+  padding: 4px 10px; min-height: 26px; }
+.tabs button.on { border-bottom-color: var(--accent); font-weight: 600; }
+
+main { padding: 10px 12px 72px; }
+#view-title { font-size: 13px; font-weight: 600; margin: 0 0 6px; }
+.lines div { padding: 1px 0; }
+.section-head { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; margin: 2px 0 6px; }
+.section-head h2 { font-size: 12px; margin: 0; font-weight: 600; }
+#choose-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 10px;
+  align-items: start; }
+.group { background: var(--panel); border: 1px solid var(--line); min-width: 0; }
+.group-head { padding: 4px 8px; font-weight: 600; background: var(--head); border-bottom: 1px solid var(--line2);
+  display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: baseline; }
+.group-body { padding: 6px 8px; }
+.row { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; }
+.opt { display: flex; align-items: flex-start; padding: 1px 0; }
+.line { margin: 4px 0; }
+.list { border: 1px solid var(--line2); max-height: 340px; overflow: auto; background: var(--panel); }
+.setup { padding: 4px 6px 2px; border-top: 1px solid var(--line2); }
+.setup:first-child { border-top: none; }
+.setup .name { font-weight: 600; }
+.sub { padding-left: 20px; color: var(--muted); font-size: 11px; }
+.op { display: flex; align-items: flex-start; padding: 2px 6px 2px 26px; }
+.op.out { opacity: .45; }
+.op .tool { color: var(--muted); font-size: 11px; }
+fieldset { border: 1px solid var(--line2); margin: 6px 0 0; padding: 2px 8px 4px; min-width: 0; }
+legend { color: var(--muted); padding: 0 4px; }
+.checks { display: flex; flex-wrap: wrap; gap: 0 12px; }
+
+/* library tree */
+.tree { max-height: 360px; }
+.tnode { padding-left: 14px; }
+.tnode.root { padding-left: 0; }
+.trow { display: flex; align-items: center; gap: 4px; padding: 1px 6px; }
+.trow:hover { background: var(--sel); }
+.caret { width: 14px; flex: 0 0 14px; text-align: center; color: var(--muted); cursor: pointer; user-select: none; }
+.fname { font-weight: 600; cursor: pointer; }
+.marker { color: var(--muted); font-size: 11px; }
+
+/* review */
+#review { margin-top: 12px; }
+.strip { display: grid; grid-template-columns: minmax(200px, 260px) minmax(0, 1fr); background: var(--panel);
+  border: 1px solid var(--line); margin-bottom: 10px; }
+.strip > .left { padding: 8px; border-right: 1px solid var(--line2); min-width: 0; }
+.cands { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 8px; padding: 8px;
+  align-content: start; min-width: 0; }
+.cand { border: 1px solid var(--line2); padding: 6px 8px; min-width: 0; }
+.cand.picked { border-color: var(--accent); background: var(--sel); }
+.cand.dim { opacity: .6; }
+.ctl { display: flex; align-items: flex-start; font-weight: 600; margin-bottom: 4px; }
+.title { font-weight: 600; }
+.thumb { margin: 6px 0; height: 120px; display: flex; align-items: center; justify-content: center;
+  background: var(--thumb); border: 1px solid var(--line2); color: var(--fg); overflow: hidden; }
+.thumb svg { max-height: 114px; max-width: 100%; width: auto; height: auto; }
+.thumb.small { height: 40px; width: 64px; margin: 0; }
+.thumb.small svg { max-height: 36px; }
+.thumb .none { font-size: 11px; color: var(--muted); }
+.facts { color: var(--muted); font-size: 11px; margin: 2px 0 4px; }
+.changes { margin-top: 6px; }
+.changes td:first-child { color: var(--muted); width: 38%; }
+.changes .before { color: var(--muted); }
+.outcome { margin-top: 6px; }
+.outcome div { padding: 1px 0; }
+label.dis { opacity: .5; cursor: default; }
+.doc-group { background: var(--panel); border: 1px solid var(--line); margin-bottom: 10px; }
+.doc-group .group-body > div { margin: 3px 0; }
+.choices .opt { padding: 2px 0; align-items: center; }
+.diff { max-width: 640px; }
+
+#bar { position: fixed; left: 0; right: 0; bottom: 0; z-index: 6; background: var(--bg);
+  border-top: 1px solid var(--line); padding: 6px 12px; display: flex; flex-wrap: wrap; gap: 6px 8px;
+  align-items: center; }
+#msg { flex: 1 1 240px; color: var(--muted); }
+#msg.bad { color: var(--bad); } #msg.ok { color: var(--ok); }
+.spin { display: inline-block; width: 10px; height: 10px; border: 2px solid var(--line); border-top-color: var(--accent);
+  border-radius: 50%; animation: spin .8s linear infinite; vertical-align: -1px; margin-right: 6px; }
+@keyframes spin { to { transform: rotate(360deg); } }
+
+@media (max-width: 720px) {
   .strip { grid-template-columns: minmax(0, 1fr); }
-  .strip .divider { width: auto; height: 1px; }
-  .audit-row { grid-template-columns: auto minmax(0, 1fr); }
-  .audit-row .thumbcell { display: none; }
+  .strip > .left { border-right: none; border-bottom: 1px solid var(--line2); }
 }
 </style>
 </head>
 <body>
 <header>
-  <h1>Tool Sync</h1>
-  <span id="docname"></span>
-  <div class="tabs" role="tablist">
-    <button data-mode="pull" title="Library tools replace the document's tools">Pull: library &rarr; document</button>
-    <button data-mode="push" title="Document tools update the library tools">Push: document &rarr; libraries</button>
-    <button data-mode="audit" title="Clamp library presets to each machine's rpm cap">Audit RPM caps</button>
+  <div class="titlebar">
+    <h1>Tool Sync</h1>
+    <span id="docname" class="muted"></span>
+    <span class="spacer"></span>
+    <button id="btn-refresh" title="Read the document and its operations again">Refresh</button>
   </div>
-  <span class="spacer"></span>
-  <button id="btn-theme" class="link" title="Colour theme">Theme: auto</button>
-  <button id="btn-refresh" title="Re-read the document and its operations">Refresh document</button>
+  <nav class="tabs" role="tablist">
+    <button data-mode="pull" title="Update the document's tools from a Tool Library">Pull</button>
+    <button data-mode="push" title="Copy document tools and their presets to Tool Libraries">Push</button>
+    <button data-mode="audit" title="Clamp library presets to each machine folder's RPM limit">Audit RPM</button>
+    <button data-mode="clean" title="Remove document tools that no operation uses">Clean Unused Tools</button>
+    <button data-mode="dedupe" title="Merge or renumber duplicate document tools">Deduplicate Tools</button>
+  </nav>
 </header>
 
 <main>
-  <div id="banners"></div>
+  <div id="view-title" class="hidden"></div>
+  <div id="notes" class="lines"></div>
+
   <section id="choose">
     <div class="section-head">
-      <h2>1. Choose</h2>
-      <span id="choose-summary" class="muted small"></span>
-      <button id="btn-toggle-choose" class="link hidden">Edit choices</button>
+      <h2>Options</h2>
+      <span id="choose-summary" class="muted"></span>
+      <button id="btn-toggle-choose" class="link hidden">Show Options</button>
     </div>
     <div id="choose-grid">
-      <div class="card" id="card-ops">
-        <h3>Operations</h3>
-        <div id="scope-opts"></div>
-        <div class="note">To start from one operation, right-click it in the browser and choose
-          <b>Pull tool from library</b> or <b>Push tool to library</b>: this page opens with it ticked.
-          Inside an operation dialog, Fusion's own tool-assembly and cutting-data buttons (Fusion
-          words them for Sandvik; Settings &gt; Tool Sync &gt; Operation dialog) open this page in
-          Pull or Push mode for that operation.</div>
-        <div id="filters"></div>
-        <div id="ops-tools" class="row" style="margin:6px 0"></div>
-        <div id="ops-list" class="list"></div>
-        <div id="ops-count" class="subtle" style="margin-top:4px"></div>
-      </div>
-      <div class="card" id="card-libs">
-        <h3 id="libs-title">Library</h3>
-        <div class="row" style="margin-bottom:6px">
-          <input id="lib-filter" type="search" placeholder="Filter libraries and folders..." style="flex:1 1 180px">
-          <button id="btn-libs-refresh" title="Walk the hub, cloud and local libraries again">Refresh list</button>
+      <div class="group" id="grp-ops">
+        <div class="group-head">Operations</div>
+        <div class="group-body">
+          <div id="scope-opts"></div>
+          <div id="ops-tools" class="row line"></div>
+          <div id="ops-list" class="list"></div>
+          <div id="ops-count" class="muted line"></div>
+          <div class="muted small line" id="entry-note">The two operation-dialog buttons carry Fusion's fixed labels (Select Assembly... = Update tool from library; Get Cutting Data = Save preset).</div>
+          <div class="muted small">Right-click an operation for Update Tool from Library, Push Tool to Library or Save Preset.</div>
         </div>
-        <div id="libs-suggest"></div>
-        <div id="libs-picked" class="subtle"></div>
-        <div id="lib-tree" class="list tree"></div>
-        <div id="libs-notes" class="note"></div>
       </div>
-      <div class="card" id="card-match">
-        <h3>Match and what to sync</h3>
-        <div class="row"><label for="method">Match tools by</label><select id="method"></select></div>
-        <div id="method-note" class="note"></div>
-        <fieldset><legend>What to sync (starting ticks - change them per tool in the review)</legend>
-          <div id="group-defaults" class="checks"></div></fieldset>
-        <div class="note">Tool number is off by default: library tools carry number 0, so pulling it
-          would renumber the document's tools.</div>
-        <fieldset id="push-values"><legend>Presets pushed from</legend>
-          <label class="opt"><input type="radio" name="pv" value="operation" checked>
-            <span>each operation's current cutting values (written into the preset the operation uses)</span></label>
-          <label class="opt"><input type="radio" name="pv" value="tool">
-            <span>the document tool's stored presets, as they are</span></label>
-        </fieldset>
+      <div class="group" id="grp-libs">
+        <div class="group-head"><span id="libs-title">Library</span><span id="libs-hint" class="muted"></span></div>
+        <div class="group-body">
+          <div class="row" style="margin-bottom:4px">
+            <input id="lib-filter" type="search" placeholder="Filter libraries" style="flex:1 1 160px">
+            <button id="btn-libs-refresh" title="Read the hub, cloud and local libraries again">Refresh</button>
+          </div>
+          <div id="libs-suggest" class="lines muted"></div>
+          <div id="lib-tree" class="list tree"></div>
+          <div id="libs-picked" class="muted line"></div>
+          <div id="libs-notes" class="muted small lines"></div>
+        </div>
+      </div>
+      <div class="group" id="grp-match">
+        <div class="group-head">Matching</div>
+        <div class="group-body">
+          <div class="row"><label for="method">Match tools by</label><select id="method"></select></div>
+          <div id="method-note" class="muted line"></div>
+          <fieldset><legend title="Initial selection. Change it per tool in the review.">Sync</legend>
+            <div id="group-defaults" class="checks"></div></fieldset>
+          <div class="muted small line">Tool number is cleared by default: library tools carry number 0.</div>
+          <fieldset id="push-values"><legend>Preset values from</legend><div id="push-values-opts"></div></fieldset>
+        </div>
+      </div>
+      <div class="group" id="grp-doc">
+        <div class="group-head" id="doc-title"></div>
+        <div class="group-body"><div id="doc-desc" class="muted"></div></div>
       </div>
     </div>
   </section>
 
   <section id="review" class="hidden">
     <div class="section-head">
-      <h2>2. Review</h2>
-      <span id="review-summary" class="muted small"></span>
+      <h2>Review</h2>
+      <span id="review-summary" class="muted"></span>
     </div>
-    <div id="review-notes"></div>
+    <div id="review-notes" class="lines"></div>
     <div id="review-controls"></div>
     <div id="review-rows"></div>
   </section>
+
+  <section id="preset" class="hidden"></section>
 </main>
 
 <div id="bar">
-  <button id="btn-plan" class="primary">Preview changes</button>
-  <button id="btn-apply" class="primary hidden">Apply</button>
-  <button id="btn-again" class="hidden">Preview again</button>
+  <button id="btn-plan" class="default">Preview</button>
+  <button id="btn-apply" class="default hidden">Apply</button>
+  <button id="btn-push-next" class="hidden" title="Continue to the Push review for this tool, with the preset already saved">Push to libraries</button>
   <span id="msg"></span>
   <button id="btn-close">Close</button>
 </div>
@@ -276,18 +253,38 @@ label.dis { opacity: .5; cursor: not-allowed; }
 // ------------------------------------------------------------------------------------------------
 // State
 // ------------------------------------------------------------------------------------------------
+const MODE_INFO = {
+  pull: {ops: true, libs: 'one', match: true},
+  push: {ops: true, libs: 'many', match: true},
+  audit: {ops: false, libs: 'many', match: false},
+  clean: {ops: false, libs: false, match: false, doc: true, title: 'Clean Unused Tools',
+    desc: 'Lists the document tools that no operation uses. Changes are applied when you select Apply.',
+    needs: ['library.document_tool_usage', 'document_tools.plan_clean', 'library.remove_document_tools']},
+  dedupe: {ops: false, libs: false, match: false, doc: true, title: 'Deduplicate Tools',
+    desc: 'Lists identical and similar document tools. Changes are applied when you select Apply.',
+    needs: ['library.document_tool_usage', 'document_tools.find_duplicates', 'document_tools.plan_dedupe',
+      'document_tools.apply_dedupe']},
+};
+// The engine names this view needs that this build lacks (init.engine lists the missing ones).
+function missingEngine(mode) {
+  const missing = (S.init && S.init.engine) || [];
+  return (MODE_INFO[mode].needs || []).filter(n => missing.includes(n));
+}
 const S = {
-  init: null, mode: 'pull', scope: 'document',
-  ticked: new Set(),            // operation ids ticked in the list ('selected' scope)
-  setups: null, machines: null, // Sets of ticked filter keys (null until init)
-  method: 'product_id',
+  init: null, mode: 'pull', view: 'main', route: null,
+  scope: 'document',
+  ticked: new Set(),            // operation ids selected in the list ('selected' scope)
+  setups: null,                 // Set of selected setup ids ('document' scope filter)
+  method: 'product_id', pushValues: 'operation',
   groupDefaults: {pull: new Set(), push: new Set()},
   pullLibrary: null, pushLibraries: new Set(), auditLibraries: new Set(),
   open: new Set(), libFilter: '', opFilter: '',
   plan: null, lastRequest: null, dec: {}, results: null, replaceIn: 'selected',
   busy: false, chooseCollapsed: false,
-  libsTouched: {pull: false, push: false}, // the user changed the picks: stop following suggestions
-  suggestSig: null,                       // the suggestion last applied (mode | machines | folders)
+  libsTouched: {pull: false, push: false}, // the user changed the selection: stop following suggestions
+  suggestSig: null,
+  remembered: {},               // {machine_key: library url}: the default library per machine
+  preset: {opId: null, action: null, name: '', view: null, next: null},
 };
 
 // ------------------------------------------------------------------------------------------------
@@ -313,14 +310,14 @@ function call(action, payload) {
   return new Promise(resolve => {
     pending[id] = resolve;
     setTimeout(() => {
-      if (pending[id]) { delete pending[id]; resolve({ok: false, error: 'No reply from Fusion for "' + action + '" - see the Text Commands log.'}); }
+      if (pending[id]) { delete pending[id]; resolve({ok: false, error: 'No reply from Fusion for ' + action + '. See the Text Commands log.'}); }
     }, TIMEOUT_MS);
     let r;
     try {
       r = window.adsk.fusionSendData(action, JSON.stringify(payload));
     } catch (e) {
       delete pending[id];
-      resolve({ok: false, error: 'This page only works inside the Fusion Tool Sync palette (' + e + ').'});
+      resolve({ok: false, error: 'This page works only inside the Tool Sync palette in Fusion (' + e + ').'});
       return;
     }
     if (r && typeof r.then === 'function') { r.then(deliver, () => {}); } else { deliver(r); }
@@ -370,41 +367,42 @@ function groupLabel(key) {
 }
 function allGroups() { return ((S.init && S.init.settings.groups) || []).map(g => g.key); }
 
-function thumb(svg) {
-  const box = h('div', {class: 'thumb'});
+function thumb(svg, small) {
+  const box = h('div', {class: 'thumb' + (small ? ' small' : '')});
   if (svg && svg.indexOf('<svg') !== -1) { box.innerHTML = svg; }
-  else { box.appendChild(h('span', {class: 'none', text: 'no drawing'})); }
+  else { box.appendChild(h('span', {class: 'none', text: 'No preview'})); }
   return box;
 }
-function factChips(facts) { return h('div', {class: 'facts'}, (facts || []).map(f => h('span', {text: f}))); }
-function machineBadge(name, cap) {
+function factLine(facts) { return (facts && facts.length) ? h('div', {class: 'facts', text: facts.join(', ')}) : null; }
+function machineText(name, cap) {
   if (!name) return null;
-  const label = name + ': ' + (cap ? ('max ' + Math.round(cap) + ' rpm') : 'no rpm cap');
-  return h('span', {class: 'badge machine', title: 'Machine folder - set its rpm cap in Settings > Tool Sync', text: label});
+  return h('div', {class: 'muted', title: 'Machine folder. Set its RPM limit in Settings > Tool Sync.',
+    text: name + ' - ' + (cap ? ('max ' + Math.round(cap) + ' rpm') : 'no RPM limit')});
+}
+const STATUS_WORD = {done: 'Done', failed: 'Failed', skipped: 'Skipped'};
+function noteLines(box, lines, kind) {
+  (lines || []).forEach(t => box.appendChild(h('div', {class: kind || '', text: t})));
 }
 
 // ------------------------------------------------------------------------------------------------
-// Theme (per-viewer convenience only)
+// Per-viewer convenience: the default library per machine (storage may be unavailable)
 // ------------------------------------------------------------------------------------------------
-const THEMES = ['auto', 'dark', 'light'];
-function applyTheme(t) {
-  if (t === 'auto') document.documentElement.removeAttribute('data-theme');
-  else document.documentElement.setAttribute('data-theme', t);
-  $('btn-theme').textContent = 'Theme: ' + t;
+function loadRemembered() {
+  try { const v = JSON.parse(localStorage.getItem('toolsync.pullLibraries') || '{}'); return (v && typeof v === 'object') ? v : {}; }
+  catch (e) { return {}; }
 }
-function loadTheme() { try { return localStorage.getItem('toolsync.theme') || 'auto'; } catch (e) { return 'auto'; } }
-$('btn-theme').addEventListener('click', () => {
-  const t = THEMES[(THEMES.indexOf(loadTheme()) + 1) % THEMES.length];
-  try { localStorage.setItem('toolsync.theme', t); } catch (e) { /* storage unavailable */ }
-  applyTheme(t);
-});
+function remember(machineKey, url) {
+  if (!machineKey || !url) return;
+  S.remembered[machineKey] = url;
+  try { localStorage.setItem('toolsync.pullLibraries', JSON.stringify(S.remembered)); } catch (e) { /* storage unavailable */ }
+}
 
 // ------------------------------------------------------------------------------------------------
 // Init
 // ------------------------------------------------------------------------------------------------
 async function loadInit(refreshLibraries) {
-  setBusy(true, refreshLibraries ? 'Reading the document and walking the libraries...' : 'Reading the document...');
-  const r = await call('init', {refresh_libraries: !!refreshLibraries});
+  setBusy(true, refreshLibraries ? 'Reading the document and the libraries...' : 'Reading the document...');
+  const r = await call('init', {refresh_libraries: !!refreshLibraries, remembered_libraries: S.remembered});
   setBusy(false);
   if (!r.ok) { setMsg(r.error, 'bad'); return; }
   const first = !S.init;
@@ -415,44 +413,76 @@ async function loadInit(refreshLibraries) {
     S.groupDefaults.pull = new Set(r.settings.default_groups.pull);
     S.groupDefaults.push = new Set(r.settings.default_groups.push);
   }
-  // Filters: keep the user's choices across refreshes, tick new keys.
-  const keepOrAll = (old, keys) => {
-    if (!old) return new Set(keys);
-    const out = new Set([...old].filter(k => keys.includes(k)));
-    keys.forEach(k => { if (!S._seenKeys.has(k)) out.add(k); });
-    return out;
-  };
-  S._seenKeys = S._seenKeys || new Set();
-  S.setups = keepOrAll(S.setups, facts.setups.map(s => s.id));
-  S.machines = keepOrAll(S.machines, facts.machines.map(m => m.key));
-  facts.setups.forEach(s => S._seenKeys.add(s.id));
-  facts.machines.forEach(m => S._seenKeys.add(m.key));
-  const ids = new Set(facts.operations.map(o => o.id));
-  S.ticked = new Set([...S.ticked].filter(i => ids.has(i)));
+  // Setup filter: keep the user's choices across refreshes, select setups not seen before.
+  S._seen = S._seen || new Set();
+  const ids = facts.setups.map(s => s.id);
+  if (!S.setups) S.setups = new Set(ids);
+  else S.setups = new Set([...ids.filter(i => S.setups.has(i)), ...ids.filter(i => !S._seen.has(i))]);
+  ids.forEach(i => S._seen.add(i));
+  const opIds = new Set(facts.operations.map(o => o.id));
+  S.ticked = new Set([...S.ticked].filter(i => opIds.has(i)));
   if (first) {
     S.open = new Set();
     r.libraries.tree.forEach(n => { S.open.add(n.id); n.children.forEach(c => { if (c.kind === 'folder') S.open.add(c.id); }); });
   }
+  setMsg('');
+  if (r.route) { applyRoute(r.route); return; }
   if (r.preselect) {
-    S.fromDialog = r.preselect.source === 'operation_dialog';
+    S.route = null; S.view = 'main';
     if (r.preselect.mode) S.mode = r.preselect.mode;
     S.scope = 'selected';
     S.ticked = new Set((r.preselect.operation_ids || []).map(String));
-    S.chooseCollapsed = false;
+    S.plan = null; S.results = null; S.chooseCollapsed = false;
   }
   renderAll();
-  setMsg(r.document.has_cam ? 'Ready.' : 'The active document has no Manufacture setups - only the RPM audit applies.');
+}
+
+// An operation-dialog button or right-click entry: open straight into its view when it resolves.
+function applyRoute(route) {
+  S.route = route;
+  S.plan = null; S.results = null;
+  if (route.mode === 'preset') {
+    S.view = 'preset';
+    S.preset = {opId: route.operation_ids.length === 1 ? route.operation_ids[0] : null, action: null, name: '', view: null, next: null};
+    renderAll();
+    if (route.note) setMsg(route.note, 'bad');
+    if (route.auto_plan) runPresetPlan();
+    return;
+  }
+  S.view = 'main';
+  S.mode = 'pull';
+  S.scope = 'selected';
+  S.ticked = new Set(route.operation_ids);
+  S.chooseCollapsed = false;
+  if (route.library) {
+    S.pullLibrary = route.library;
+    S.libsTouched.pull = true;
+    openPathTo(route.library);
+  }
+  renderAll();
+  if (route.auto_plan) runPlan(planRequest());
 }
 
 // ------------------------------------------------------------------------------------------------
 // Rendering: header, choices
 // ------------------------------------------------------------------------------------------------
 function renderAll() {
-  document.querySelectorAll('.tabs button').forEach(b => b.classList.toggle('on', b.dataset.mode === S.mode));
+  document.querySelectorAll('.tabs button').forEach(b => b.classList.toggle('on', S.view === 'main' && b.dataset.mode === S.mode));
   $('docname').textContent = S.init ? (S.init.document.name || '(no document)') : '';
-  renderBanners();
+  const vt = $('view-title');
+  vt.classList.toggle('hidden', !S.route);
+  vt.textContent = S.route ? S.route.title : '';
+  renderNotes();
+  if (S.view === 'preset') {
+    $('choose').classList.add('hidden');
+    $('review').classList.add('hidden');
+    renderPreset();
+    renderBar();
+    return;
+  }
+  $('preset').classList.add('hidden');
+  $('choose').classList.remove('hidden');
   renderScope();
-  renderFilters();
   renderOps();
   renderLibs();
   renderMatch();
@@ -460,33 +490,44 @@ function renderAll() {
   renderReview();
 }
 
-function renderBanners() {
-  const b = clear($('banners'));
-  if (S.fromDialog && S.mode !== 'audit') {
-    b.appendChild(h('div', {class: 'banner warn', text: "Opened from an operation dialog. Tool Sync reads the operation as last saved, and nothing is written until you press Apply - press OK (or Cancel) in that dialog before you Preview and Apply, so Fusion is not editing the operation while Tool Sync reads or writes it."}));
-  }
-  if (S.init && !S.init.document.has_cam && S.mode !== 'audit') {
-    b.appendChild(h('div', {class: 'banner warn', text: 'The active document has no Manufacture setups, so there are no operations to pull into or push from. Open a CAM document and press Refresh document, or use Audit RPM caps.'}));
+function renderNotes() {
+  const b = clear($('notes'));
+  if (!S.init) return;
+  if (S.route && S.route.note && S.view === 'main') b.appendChild(h('div', {text: S.route.note}));
+  if (S.route) b.appendChild(h('div', {class: 'muted', text: 'Values are read from the operation as last saved. Select OK in the operation dialog before you apply.'}));
+  const info = MODE_INFO[S.mode];
+  if (!S.init.document.has_cam && (S.view === 'preset' || info.ops || info.doc)) {
+    b.appendChild(h('div', {class: 'warn', text: 'The active document has no Manufacture setups. Open a document with setups and select Refresh.'}));
   }
 }
 
 function renderChooseState() {
-  const audit = S.mode === 'audit';
-  $('card-ops').classList.toggle('hidden', audit);
-  $('card-match').classList.toggle('hidden', audit);
+  const info = MODE_INFO[S.mode];
+  $('grp-ops').classList.toggle('hidden', !info.ops);
+  $('grp-match').classList.toggle('hidden', !info.match);
+  $('grp-libs').classList.toggle('hidden', !info.libs);
+  $('grp-doc').classList.toggle('hidden', !info.doc);
+  $('doc-title').textContent = info.title || '';
+  const missing = missingEngine(S.mode);
+  $('doc-desc').textContent = missing.length
+    ? (info.title + ' is not available in this build of Tool Sync (' + missing.join(', ') + ' is missing).')
+    : (info.desc || '');
   $('choose-grid').classList.toggle('hidden', S.chooseCollapsed);
   $('btn-toggle-choose').classList.toggle('hidden', !S.plan);
-  $('btn-toggle-choose').textContent = S.chooseCollapsed ? 'Edit choices' : 'Hide choices';
+  $('btn-toggle-choose').textContent = S.chooseCollapsed ? 'Show Options' : 'Hide Options';
   $('choose-summary').textContent = chooseSummary();
   syncSuggestion(false);
 }
 
 function chooseSummary() {
-  const libs = S.mode === 'pull' ? (S.pullLibrary ? 1 : 0) : (S.mode === 'push' ? S.pushLibraries.size : S.auditLibraries.size);
+  const info = MODE_INFO[S.mode];
+  if (info.doc) return 'Document tool library';
+  const libs = S.mode === 'pull' ? (S.pullLibrary ? 1 : 0) : pickedSet().size;
   const libText = plural(libs, 'library', 'libraries');
-  if (S.mode === 'audit') return libText + ' to audit';
-  const scope = {document: 'whole document', selected: plural(S.ticked.size, 'ticked operation'), active: "Fusion's current selection"}[S.scope];
-  return scope + ' | ' + libText + ' | match by ' + methodLabel(S.method);
+  if (S.mode === 'audit') return libText;
+  const scope = {document: 'All operations in ' + plural(S.setups ? S.setups.size : 0, 'setup'),
+    selected: plural(S.ticked.size, 'selected operation'), active: 'Browser selection'}[S.scope];
+  return scope + ', ' + libText + ', match by ' + methodLabel(S.method);
 }
 function methodLabel(k) {
   const m = ((S.init && S.init.settings.methods) || []).find(x => x.key === k);
@@ -496,108 +537,118 @@ function methodLabel(k) {
 function renderScope() {
   const box = clear($('scope-opts'));
   const opts = [
-    ['document', 'Whole document', 'every operation, narrowed by the Setup and Machine filters'],
-    ['selected', 'Operations ticked below', 'pick them in the list'],
-    ['active', "Fusion's current selection", 'the operation(s) selected in the browser when you press Preview'],
+    ['document', 'All operations', 'Every operation in the selected setups'],
+    ['selected', 'Selected operations', 'The operations selected in the list below'],
+    ['active', 'Browser selection', 'The operations selected in the browser when you select Preview'],
   ];
-  opts.forEach(([v, label, hint]) => box.appendChild(h('label', {class: 'opt'},
+  box.appendChild(h('div', {class: 'row'}, opts.map(([v, label, tip]) => h('label', {class: 'opt', title: tip},
     h('input', {type: 'radio', name: 'scope', value: v, checked: S.scope === v,
-      onchange: () => { S.scope = v; renderFilters(); renderOps(); renderChooseState(); }}),
-    h('span', {}, h('b', {text: label}), ' ', h('span', {class: 'muted small', text: '- ' + hint})))));
-}
-
-function renderFilters() {
-  const box = clear($('filters'));
-  if (!S.init || S.scope !== 'document') return;
-  const f = S.init.facts;
-  const set = (title, items, keyOf, labelOf, which) => {
-    const fs = h('fieldset', {}, h('legend', {text: title}));
-    const all = items.every(i => S[which].has(keyOf(i)));
-    fs.appendChild(h('div', {class: 'row small'},
-      h('button', {class: 'link', text: all ? 'Untick all' : 'Tick all', onclick: () => {
-        S[which] = all ? new Set() : new Set(items.map(keyOf)); renderFilters(); renderOps(); }})));
-    const checks = h('div', {class: 'checks'});
-    items.forEach(i => checks.appendChild(h('label', {class: 'opt'},
-      h('input', {type: 'checkbox', checked: S[which].has(keyOf(i)), onchange: e => {
-        if (e.target.checked) S[which].add(keyOf(i)); else S[which].delete(keyOf(i));
-        renderFilters(); renderOps(); }}),
-      h('span', {text: labelOf(i)}))));
-    fs.appendChild(checks);
-    box.appendChild(fs);
-  };
-  set('Setups', f.setups, s => s.id, s => s.name + ' (' + s.count + ')', 'setups');
-  set('Machines', f.machines, m => m.key, m => m.label + ' (' + m.count + ' op' + (m.count === 1 ? '' : 's') + ')', 'machines');
+      onchange: () => { S.scope = v; renderOps(); renderChooseState(); }}),
+    h('span', {text: label})))));
 }
 
 function opInScope(o) {
-  if (S.scope === 'document') return S.setups.has(o.setup_id) && S.machines.has(o.machine_key);
+  if (S.scope === 'document') return S.setups.has(o.setup_id);
   if (S.scope === 'selected') return S.ticked.has(o.id);
   return false;
 }
 
 function renderOps() {
   const tools = clear($('ops-tools'));
-  const list = clear($('ops-list'));
+  const list = $('ops-list');
   if (!S.init) return;
   const ops = S.init.facts.operations;
   if (S.scope === 'active') {
-    list.classList.add('hidden');
-    tools.appendChild(h('button', {text: 'Check the selection now', onclick: async () => {
+    clear(list); list.classList.add('hidden');
+    tools.appendChild(h('button', {text: 'Read Selection', title: 'Show the operations selected in the browser now', onclick: async () => {
       const r = await call('selection', {});
       if (!r.ok) { setMsg(r.error, 'bad'); return; }
       const names = ops.filter(o => r.operation_ids.includes(o.id)).map(o => o.name);
-      $('ops-count').textContent = names.length ? ('Selected now: ' + names.join(', ')) : 'Nothing is selected in the browser.';
+      $('ops-count').textContent = names.length ? ('Selected in the browser: ' + names.join(', ')) : 'No operations are selected in the browser.';
     }}));
     $('ops-count').textContent = '';
     return;
   }
   list.classList.remove('hidden');
-  tools.appendChild(h('input', {type: 'search', placeholder: 'Filter operations...', value: S.opFilter, style: 'flex:1 1 160px',
+  tools.appendChild(h('input', {type: 'search', placeholder: 'Filter operations', value: S.opFilter, style: 'flex:1 1 140px',
     oninput: e => { S.opFilter = e.target.value; renderOpsList(); }}));
   if (S.scope === 'selected') {
-    tools.appendChild(h('button', {text: 'Tick shown', onclick: () => { visibleOps().forEach(o => S.ticked.add(o.id)); renderOpsList(); renderChooseState(); }}));
-    tools.appendChild(h('button', {text: 'Untick all', onclick: () => { S.ticked.clear(); renderOpsList(); renderChooseState(); }}));
-    tools.appendChild(h('button', {text: 'Tick Fusion selection', title: "Tick the operations selected in Fusion's browser", onclick: async () => {
+    tools.appendChild(h('button', {text: 'Select Shown', title: 'Select every operation shown in the list', onclick: () => { visibleOps().forEach(o => S.ticked.add(o.id)); renderOpsList(); renderChooseState(); }}));
+    tools.appendChild(h('button', {text: 'Clear', title: 'Clear the operation selection', onclick: () => { S.ticked.clear(); renderOpsList(); renderChooseState(); }}));
+    tools.appendChild(h('button', {text: 'Add Browser Selection', title: 'Select the operations selected in the browser', onclick: async () => {
       const r = await call('selection', {});
       if (!r.ok) { setMsg(r.error, 'bad'); return; }
       r.operation_ids.forEach(i => S.ticked.add(String(i)));
-      setMsg(r.operation_ids.length ? ('Ticked ' + plural(r.operation_ids.length, 'selected operation')) : 'Nothing is selected in the browser.');
+      setMsg(r.operation_ids.length ? (plural(r.operation_ids.length, 'operation') + ' added from the browser selection.') : 'No operations are selected in the browser.');
       renderOpsList(); renderChooseState();
     }}));
+  } else {
+    const all = S.init.facts.setups.every(s => S.setups.has(s.id));
+    tools.appendChild(h('button', {text: all ? 'Clear All' : 'Select All', title: 'Setups to include', onclick: () => {
+      S.setups = all ? new Set() : new Set(S.init.facts.setups.map(s => s.id)); renderOpsList(); renderChooseState(); }}));
   }
   renderOpsList();
 }
 
+function opMatches(o, q) {
+  return !q || (o.name + ' ' + o.setup + ' ' + (o.tool ? o.tool.name : '') + ' ' + o.preset).toLowerCase().includes(q);
+}
 function visibleOps() {
   const q = S.opFilter.trim().toLowerCase();
-  return S.init.facts.operations.filter(o => !q || (o.name + ' ' + o.setup + ' ' + (o.tool ? o.tool.name : '') + ' ' + o.preset).toLowerCase().includes(q));
+  return S.init.facts.operations.filter(o => opMatches(o, q));
+}
+function toolText(o) {
+  if (!o.tool) return 'No tool';
+  return (o.tool.number != null ? 'T' + o.tool.number + ' ' : '') + o.tool.name + (o.preset ? ' - Preset: ' + o.preset : '');
 }
 
+// Setups stacked in browser order, the machine under each, operations indented beneath.
 function renderOpsList() {
   const list = clear($('ops-list'));
-  const shown = visibleOps();
-  let setup = null;
-  shown.forEach(o => {
-    if (o.setup !== setup) { setup = o.setup; list.appendChild(h('div', {class: 'grp', text: (o.setup || '(no setup)') + '  -  ' + o.machine})); }
-    const toolText = o.tool ? ((o.tool.number != null ? 'T' + o.tool.number + ' ' : '') + o.tool.name) : 'no tool';
-    const inScope = opInScope(o);
-    const body = h('span', {}, h('span', {text: o.name}), ' ',
-      h('span', {class: 'subtle', text: '- ' + toolText + (o.preset ? ' (preset ' + o.preset + ')' : '')}));
-    if (S.scope === 'selected') {
-      list.appendChild(h('label', {class: 'item'}, h('input', {type: 'checkbox', checked: S.ticked.has(o.id), onchange: e => {
-        if (e.target.checked) S.ticked.add(o.id); else S.ticked.delete(o.id); updateOpsCount(); renderChooseState(); }}), body));
+  const q = S.opFilter.trim().toLowerCase();
+  const byId = {};
+  S.init.facts.operations.forEach(o => { byId[o.id] = o; });
+  let shownAny = false;
+  S.init.facts.setups.forEach(setup => {
+    const ops = setup.operation_ids.map(i => byId[i]).filter(o => o && opMatches(o, q));
+    if (q && !ops.length) return;
+    shownAny = true;
+    const block = h('div', {class: 'setup'});
+    let head;
+    if (S.scope === 'document') {
+      head = h('label', {class: 'opt'}, h('input', {type: 'checkbox', checked: S.setups.has(setup.id), onchange: e => {
+        if (e.target.checked) S.setups.add(setup.id); else S.setups.delete(setup.id); renderOpsList(); renderChooseState(); }}),
+        h('span', {class: 'name', text: setup.name || '(unnamed setup)'}));
     } else {
-      list.appendChild(h('div', {class: 'item' + (inScope ? '' : ' out')}, body));
+      const n = ops.filter(o => S.ticked.has(o.id)).length;
+      const box = h('input', {type: 'checkbox', checked: ops.length > 0 && n === ops.length, disabled: !ops.length,
+        title: 'Select every operation in this setup', onchange: e => {
+          ops.forEach(o => e.target.checked ? S.ticked.add(o.id) : S.ticked.delete(o.id)); renderOpsList(); renderChooseState(); }});
+      box.indeterminate = n > 0 && n < ops.length;
+      head = h('label', {class: 'opt'}, box, h('span', {class: 'name', text: setup.name || '(unnamed setup)'}));
     }
+    block.appendChild(head);
+    block.appendChild(h('div', {class: 'sub', text: setup.machine}));
+    list.appendChild(block);
+    if (!ops.length) list.appendChild(h('div', {class: 'op muted', text: 'No operations'}));
+    ops.forEach(o => {
+      const body = h('span', {}, h('div', {text: o.name}), h('div', {class: 'tool', text: toolText(o)}));
+      if (S.scope === 'selected') {
+        list.appendChild(h('label', {class: 'op'}, h('input', {type: 'checkbox', checked: S.ticked.has(o.id), onchange: e => {
+          if (e.target.checked) S.ticked.add(o.id); else S.ticked.delete(o.id); renderOpsList(); renderChooseState(); }}), body));
+      } else {
+        list.appendChild(h('div', {class: 'op' + (opInScope(o) ? '' : ' out')}, body));
+      }
+    });
   });
-  if (!shown.length) list.appendChild(h('div', {class: 'empty', style: 'padding:6px 8px', text: 'No operations.'}));
+  if (!shownAny) list.appendChild(h('div', {class: 'op muted', text: S.init.facts.setups.length ? 'No operations match the filter.' : 'No setups.'}));
   updateOpsCount();
 }
 
 function updateOpsCount() {
   const ops = S.init.facts.operations;
   const n = ops.filter(opInScope).length;
-  $('ops-count').textContent = plural(n, 'operation') + ' in scope of ' + ops.length + '.';
+  $('ops-count').textContent = n + ' of ' + plural(ops.length, 'operation') + ' included.';
   syncSuggestion(false);
 }
 
@@ -612,11 +663,18 @@ function matches(node, q) {
 }
 function pickedSet() { return S.mode === 'push' ? S.pushLibraries : S.auditLibraries; }
 
-// ------------------------------------------------------------------------------------------------
-// Machine folder suggestion: the folder(s) the scope's setup machines match (init.suggestions)
-// ------------------------------------------------------------------------------------------------
+function openPathTo(url) {
+  const walk = (n, path) => {
+    if (n.kind === 'library') return n.url === url ? path : null;
+    for (const c of n.children) { const p = walk(c, path.concat([n.id])); if (p) return p; }
+    return null;
+  };
+  for (const r of S.init.libraries.tree) { const p = walk(r, []); if (p) { p.forEach(id => S.open.add(id)); return; } }
+}
+
+// The folder(s) the scope's setup machines suggest (init.suggestions), as app_data.scope_suggestion.
 function scopeSuggestion() {
-  if (!S.init || S.mode === 'audit' || S.scope === 'active') return null;
+  if (!S.init || !(S.mode === 'pull' || S.mode === 'push') || S.scope === 'active') return null;
   const per = S.init.suggestions || {};
   const keys = [];
   S.init.facts.operations.filter(opInScope).forEach(o => {
@@ -625,12 +683,12 @@ function scopeSuggestion() {
   if (!keys.length) return null;
   const folders = [];
   keys.forEach(k => per[k].folders.forEach(f => { if (!folders.includes(f.id)) folders.push(f.id); }));
-  const lines = keys.map(k => per[k].text);
-  if (keys.length > 1) lines.unshift('The setups in scope use ' + keys.length + " different machines - each one's folder is suggested.");
+  const lines = keys.length > 1
+    ? ['The setups use ' + keys.length + " machines. Each machine's folder is suggested."].concat(keys.map(k => per[k].line))
+    : [per[keys[0]].text];
   return {folders: folders, lines: lines, sig: S.mode + '|' + keys.join(',') + '|' + folders.join(',')};
 }
 
-// [{node, path: [ancestor folder ids]}] for the machine folders named by id, in tree order.
 function suggestedFolders(ids) {
   const out = [];
   const walk = (n, path) => {
@@ -641,7 +699,6 @@ function suggestedFolders(ids) {
   S.init.libraries.tree.forEach(r => walk(r, []));
   return out;
 }
-
 function suggestedLibs(s) { return suggestedFolders(s.folders).flatMap(f => libsOf(f.node)); }
 
 function picksMatch(s) {
@@ -660,10 +717,9 @@ function applySuggestion(s) {
   found.forEach(f => f.path.forEach(id => S.open.add(id)));
 }
 
-// Follow the scope's suggestion until the user changes the picks in this mode; a scope with no
-// confident folder leaves the picks as they are. force: the "Use suggestion" button.
+// Follow the scope's suggestion until the user changes the selection in this mode.
 function syncSuggestion(force) {
-  if (!S.init || S.mode === 'audit') return;
+  if (!S.init || !(S.mode === 'pull' || S.mode === 'push')) return;
   const s = scopeSuggestion();
   const sig = s ? s.sig : S.mode + '|';
   if (!force && sig === S.suggestSig) return;
@@ -678,34 +734,33 @@ function syncSuggestion(force) {
 
 function renderSuggestion() {
   const box = clear($('libs-suggest'));
-  box.className = '';
-  const s = S.mode === 'audit' ? null : scopeSuggestion();
+  const s = scopeSuggestion();
   if (!s) return;
-  box.className = s.folders.length ? 'on' : 'off';
-  s.lines.forEach(t => box.appendChild(h('div', {class: 'sline', text: t})));
+  s.lines.forEach(t => box.appendChild(h('div', {text: t})));
   if (s.folders.length && !picksMatch(s)) {
-    box.appendChild(h('button', {class: 'link', style: 'padding-left:0',
-      text: S.mode === 'pull' ? 'Pick the suggested library' : 'Tick the suggested libraries only',
-      onclick: () => syncSuggestion(true)}));
+    box.appendChild(h('div', {}, h('button', {class: 'link', title: 'Select the libraries in the suggested machine folder',
+      text: 'Use Suggested', onclick: () => syncSuggestion(true)})));
   }
 }
 
 function renderLibs() {
-  $('libs-title').textContent = S.mode === 'pull' ? 'Library to pull from (pick one)' : (S.mode === 'push' ? 'Libraries to push to (tick any)' : 'Libraries to audit (tick any)');
+  if (!S.init || !MODE_INFO[S.mode].libs) return;
+  const one = S.mode === 'pull';
+  $('libs-title').textContent = one ? 'Library' : 'Libraries';
+  $('libs-hint').textContent = one ? 'Select one' : 'Select one or more';
   const tree = clear($('lib-tree'));
-  if (!S.init) return;
   renderSuggestion();
   const q = S.libFilter.trim().toLowerCase();
   const roots = S.init.libraries.tree;
   const s = scopeSuggestion();
   const suggested = new Set(s ? s.folders : []);
   roots.forEach(n => { const el = renderNode(n, q, true, suggested); if (el) tree.appendChild(el); });
-  if (!roots.length) tree.appendChild(h('div', {class: 'empty', style: 'padding:6px 8px', text: 'No tool libraries were found.'}));
+  if (!roots.length) tree.appendChild(h('div', {class: 'op muted', text: 'No Tool Libraries were found.'}));
   const notes = clear($('libs-notes'));
-  (S.init.libraries.notes || []).forEach(n => notes.appendChild(h('div', {text: n})));
-  const picked = clear($('libs-picked'));
-  if (S.mode === 'pull') picked.textContent = S.pullLibrary ? ('Picked: ' + libPath(S.pullLibrary)) : 'Pick one library.';
-  else picked.textContent = plural(pickedSet().size, 'library', 'libraries') + ' ticked of ' + S.init.libraries.count + '.';
+  noteLines(notes, S.init.libraries.notes);
+  $('libs-picked').textContent = one
+    ? (S.pullLibrary ? ('Selected: ' + libPath(S.pullLibrary)) : 'No library selected.')
+    : (pickedSet().size + ' of ' + plural(S.init.libraries.count, 'library', 'libraries') + ' selected.');
 }
 
 function libPath(url) {
@@ -719,8 +774,7 @@ function touchLibs() { if (S.mode in S.libsTouched) S.libsTouched[S.mode] = true
 function renderNode(node, q, root, suggested) {
   if (!matches(node, q)) return null;
   if (node.kind === 'library') {
-    const multi = S.mode !== 'pull';
-    const input = multi
+    const input = S.mode !== 'pull'
       ? h('input', {type: 'checkbox', checked: pickedSet().has(node.url), onchange: e => {
           touchLibs(); if (e.target.checked) pickedSet().add(node.url); else pickedSet().delete(node.url); renderLibs(); renderChooseState(); }})
       : h('input', {type: 'radio', name: 'pull-lib', checked: S.pullLibrary === node.url, onchange: () => { touchLibs(); S.pullLibrary = node.url; renderLibs(); renderChooseState(); }});
@@ -730,20 +784,21 @@ function renderNode(node, q, root, suggested) {
   const open = q ? true : S.open.has(node.id);
   const libs = libsOf(node);
   const isSuggested = !!(node.machine && suggested && suggested.has(node.machine.id));
-  const row = h('div', {class: 'trow' + (isSuggested ? ' suggested' : '')},
-    h('span', {class: 'caret', text: open ? '▾' : '▸', onclick: () => { toggleOpen(node.id); }}));
+  const row = h('div', {class: 'trow'},
+    h('span', {class: 'caret', text: open ? '▾' : '▸', onclick: () => toggleOpen(node.id)}));
   if (S.mode !== 'pull' && libs.length) {
     const set = pickedSet();
     const n = libs.filter(l => set.has(l.url)).length;
-    const box = h('input', {type: 'checkbox', checked: n === libs.length, title: 'Tick every library in this folder', onchange: e => {
+    const box = h('input', {type: 'checkbox', checked: n === libs.length, title: 'Select every library in this folder', onchange: e => {
       touchLibs(); libs.forEach(l => e.target.checked ? set.add(l.url) : set.delete(l.url)); renderLibs(); renderChooseState(); }});
     box.indeterminate = n > 0 && n < libs.length;
     row.appendChild(box);
   }
-  row.appendChild(h('span', {class: 'fname', text: node.name, onclick: () => toggleOpen(node.id), style: 'cursor:pointer'}));
-  row.appendChild(h('span', {class: 'subtle', text: '(' + libs.length + ')'}));
-  if (node.machine) row.appendChild(machineBadge(node.machine.name, node.machine.cap));
-  if (isSuggested) row.appendChild(h('span', {class: 'badge ok', title: "Matches the machine of the setups in scope", text: 'suggested'}));
+  row.appendChild(h('span', {class: 'fname', text: node.name, onclick: () => toggleOpen(node.id)}));
+  row.appendChild(h('span', {class: 'marker', text: '(' + libs.length + ')'}));
+  if (node.machine) row.appendChild(h('span', {class: 'marker', title: 'Machine folder. Set its RPM limit in Settings > Tool Sync.',
+    text: node.machine.cap ? ('max ' + Math.round(node.machine.cap) + ' rpm') : 'no RPM limit'}));
+  if (isSuggested) row.appendChild(h('span', {class: 'marker', title: 'Matches the machine of the setups', text: '- suggested'}));
   const el = h('div', {class: 'tnode' + (root ? ' root' : '')}, row);
   if (open) node.children.forEach(c => { const k = renderNode(c, q, false, suggested); if (k) el.appendChild(k); });
   return el;
@@ -751,17 +806,17 @@ function renderNode(node, q, root, suggested) {
 function toggleOpen(id) { if (S.open.has(id)) S.open.delete(id); else S.open.add(id); renderLibs(); }
 
 // ------------------------------------------------------------------------------------------------
-// Match card
+// Matching group
 // ------------------------------------------------------------------------------------------------
 const METHOD_NOTES = {
-  product_id: "The vendor's product id - the reliable key when tools carry one.",
-  description: "The tool's name. Two tools with one name both show up - nothing is guessed.",
-  geometry: 'Type plus cutting geometry (diameter, flutes, corner radius, lengths), ignoring stick-out.',
-  number: 'The tool number. Library tools often carry 0, so this rarely matches a library.',
-  guid: "Fusion gives a tool copied into a document a new id, so this only pairs two copies of one library entry; it finds nothing between a document and a library.",
+  product_id: "The vendor's product ID. Reliable when tools carry one.",
+  description: "The tool's name. When two tools share a name, both are listed.",
+  geometry: 'Type and cutting geometry (diameter, flutes, corner radius, lengths). Stick-out is ignored.',
+  number: 'The tool number. Library tools often carry 0, so this rarely finds a match.',
+  guid: 'Pairs only two copies of one library entry. A tool copied into a document gets a new ID, so this finds no document-to-library match.',
 };
 function renderMatch() {
-  if (!S.init) return;
+  if (!S.init || !MODE_INFO[S.mode].match) return;
   const sel = clear($('method'));
   S.init.settings.methods.forEach(m => sel.appendChild(h('option', {value: m.key, text: m.label})));
   sel.value = S.method;
@@ -773,6 +828,11 @@ function renderMatch() {
       if (e.target.checked) S.groupDefaults[mode].add(gr.key); else S.groupDefaults[mode].delete(gr.key); }}),
     h('span', {text: gr.label}))));
   $('push-values').classList.toggle('hidden', S.mode !== 'push');
+  const pv = clear($('push-values-opts'));
+  [['operation', 'Operation cutting values', 'Each operation\'s current cutting values, written into the preset it uses'],
+   ['tool', 'Document tool presets', "The document tool's stored presets, unchanged"]].forEach(([v, label, tip]) =>
+    pv.appendChild(h('label', {class: 'opt', title: tip}, h('input', {type: 'radio', name: 'pv', value: v, checked: S.pushValues === v,
+      onchange: () => { S.pushValues = v; }}), h('span', {text: label}))));
 }
 $('method').addEventListener('change', e => { S.method = e.target.value; $('method-note').textContent = METHOD_NOTES[S.method] || ''; renderChooseState(); });
 $('lib-filter').addEventListener('input', e => { S.libFilter = e.target.value; renderLibs(); });
@@ -781,35 +841,43 @@ $('lib-filter').addEventListener('input', e => { S.libFilter = e.target.value; r
 // Plan
 // ------------------------------------------------------------------------------------------------
 function planRequest() {
+  if (MODE_INFO[S.mode].doc) return {mode: S.mode};
   const f = S.init.facts;
   const allSetups = f.setups.every(s => S.setups.has(s.id));
-  const allMachines = f.machines.every(m => S.machines.has(m.key));
   const req = {mode: S.mode, scope: S.scope, method: S.method,
-    operation_ids: [...S.ticked],
-    setups: allSetups ? [] : [...S.setups], machines: allMachines ? [] : [...S.machines],
-    push_values: (document.querySelector('input[name=pv]:checked') || {}).value || 'operation'};
+    operation_ids: [...S.ticked], setups: allSetups ? [] : [...S.setups], machines: [],
+    push_values: S.pushValues};
   if (S.mode === 'pull') req.library = S.pullLibrary;
   else req.libraries = [...pickedSet()];
   return req;
 }
 
 function planProblem(req) {
-  if (req.mode === 'pull' && !req.library) return 'Pick the library to pull from.';
-  if (req.mode !== 'pull' && !req.libraries.length) return 'Tick at least one library.';
+  if (MODE_INFO[req.mode].doc) return S.init.document.has_cam ? '' : 'The active document has no Manufacture setups.';
+  if (req.mode === 'pull' && !req.library) return 'Select the library to update from.';
+  if (req.mode !== 'pull' && !req.libraries.length) return 'Select at least one library.';
   if (req.mode === 'audit') return '';
   if (!S.init.document.has_cam) return 'The active document has no Manufacture setups.';
-  if (req.scope === 'selected' && !req.operation_ids.length) return 'Tick at least one operation.';
-  if (req.scope === 'document' && (!S.setups.size || !S.machines.size)) return 'The Setup / Machine filters leave nothing in scope.';
+  if (req.scope === 'selected' && !req.operation_ids.length) return 'Select at least one operation.';
+  if (req.scope === 'document' && !S.setups.size) return 'Select at least one setup.';
   return '';
+}
+
+function scopeMachineKey(req) {
+  const ops = S.init.facts.operations.filter(o => req.scope === 'selected' ? req.operation_ids.includes(o.id)
+    : (req.scope === 'document' && (!req.setups.length || req.setups.includes(o.setup_id))));
+  const keys = [...new Set(ops.map(o => o.machine_key))];
+  return keys.length === 1 ? keys[0] : null;
 }
 
 async function runPlan(req) {
   const problem = planProblem(req);
   if (problem) { setMsg(problem, 'bad'); return; }
-  setBusy(true, 'Loading libraries and matching tools...');
+  setBusy(true, MODE_INFO[req.mode].doc ? 'Reading the document tools...' : 'Matching tools...');
   const r = await call('plan', JSON.parse(JSON.stringify(req)));
   setBusy(false);
   if (!r.ok) { setMsg(r.error, 'bad'); return; }
+  if (req.mode === 'pull' && req.scope !== 'active') remember(scopeMachineKey(req), req.library);
   S.lastRequest = req;
   S.plan = r; S.results = null; S.dec = {};
   S.replaceIn = 'selected';
@@ -829,12 +897,16 @@ function initDecisions() {
     } else if (p.mode === 'push') {
       const cands = {};
       row.candidates.forEach(c => {
-        const groups = new Set([...S.groupDefaults.push].filter(g => !(g in c.refused)));
-        cands[c.ref] = {enabled: c.enabled, groups: groups};
+        cands[c.ref] = {enabled: c.enabled, groups: new Set([...S.groupDefaults.push].filter(g => !(g in c.refused)))};
       });
       S.dec[row.id] = {update_document: false, cands: cands};
+    } else if (p.mode === 'dedupe') {
+      const opt = (row.renumber_options || [])[0];
+      S.dec[row.id] = row.status === 'identical'
+        ? {action: 'merge', keep: row.keep, renumberIndex: null, number: ''}
+        : {action: null, keep: null, renumberIndex: opt ? opt.index : null, number: opt && opt.number != null ? String(opt.number) : ''};
     } else {
-      S.dec[row.id] = {enabled: row.enabled};
+      S.dec[row.id] = {enabled: p.mode === 'clean' ? row.checked : row.enabled};
     }
   });
 }
@@ -842,8 +914,11 @@ function initDecisions() {
 function reviewHeadline() {
   const p = S.plan;
   if (!p) return '';
-  if (!p.rows.length) return p.mode === 'audit' ? 'Nothing to clamp: every preset is within its machine cap.' : 'Nothing to review.';
-  return plural(pendingWrites(), 'change') + ' ticked to write. Review, then Apply.';
+  if (!p.rows.length) {
+    return {audit: 'No presets exceed their machine RPM limit.', clean: 'Every document tool is used by an operation.',
+      dedupe: 'No duplicate document tools were found.'}[p.mode] || 'No differences were found.';
+  }
+  return plural(pendingWrites(), 'change') + ' selected.';
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -854,6 +929,20 @@ function effectivePullGroups(row) {
   const cand = row.candidates.find(c => c.ref === d.chosen);
   const refused = cand ? cand.refused : {};
   return new Set([...d.groups].filter(g => !(g in refused)));
+}
+
+function numberProblem(row, d) {
+  const n = String(d.number).trim();
+  if (!/^\d+$/.test(n) || Number(n) <= 0) return 'Enter a positive tool number.';
+  if ((S.plan.numbers_in_use || []).includes(Number(n))) return 'Tool number ' + n + ' is already in use.';
+  return '';
+}
+
+function dedupeActive(row) {
+  const d = S.dec[row.id];
+  if (d.action === 'merge') return d.keep != null;
+  if (d.action === 'renumber') return d.renumberIndex != null && !numberProblem(row, d);
+  return false;
 }
 
 function pendingWrites() {
@@ -874,6 +963,8 @@ function pendingWrites() {
         if (c.changes.some(x => cd.groups.has(x.group)) || clampsFor(c, cd).length) n += 1;
       });
       if (d.update_document) n += 1;
+    } else if (p.mode === 'dedupe') {
+      if (dedupeActive(row)) n += 1;
     } else if (d.enabled) n += 1;
   });
   return n;
@@ -881,30 +972,34 @@ function pendingWrites() {
 
 function clampsFor(c, cd) { return cd.groups.has('presets') ? c.clamps.with_presets : c.clamps.without_presets; }
 
+const MODE_SUMMARY = {pull: 'Document tools to update', push: 'Library tools to update',
+  audit: 'Library tools above the machine RPM limit', clean: 'Unused document tools', dedupe: 'Duplicate document tools'};
+
 function renderReview() {
   const sec = $('review');
   const p = S.plan;
   sec.classList.toggle('hidden', !p);
-  $('btn-plan').classList.toggle('hidden', !!p && S.chooseCollapsed);
-  $('btn-apply').classList.toggle('hidden', !p || !!S.results);
-  $('btn-again').classList.toggle('hidden', !p);
+  renderBar();
   if (!p) return;
   const notes = clear($('review-notes'));
-  (p.notes || []).forEach(n => notes.appendChild(h('div', {class: 'banner warn', text: n})));
-  if (S.results) {
-    const failed = S.results.results.filter(r => r.status === 'failed').length;
-    notes.appendChild(h('div', {class: 'banner ' + (failed ? 'bad' : 'ok'),
-      text: 'Applied: ' + S.results.summary + '. Each row shows its outcome below. Press Preview again to start the next round.'}));
-  }
+  noteLines(notes, p.notes, 'warn');
+  if (S.results) notes.appendChild(h('div', {class: 'muted', text: 'Results are shown for each row. Select Preview to continue.'}));
+  else if (p.rows.length) notes.appendChild(h('div', {class: 'muted', text: 'Changes are applied when you select Apply.'}));
   const counts = {};
   p.rows.forEach(r => { counts[r.status] = (counts[r.status] || 0) + 1; });
-  const modeText = {pull: 'Pull: document tools that would change', push: 'Push: library tools that would change', audit: 'RPM audit: tools with presets above their machine cap'}[p.mode];
-  $('review-summary').textContent = modeText + ' - ' + plural(p.rows.length, 'row') +
-    (counts.ambiguous ? ', ' + counts.ambiguous + ' need a choice' : '') + (counts.none ? ', ' + counts.none + ' without a match' : '');
+  let text = MODE_SUMMARY[p.mode] + ': ' + p.rows.length;
+  if (p.mode === 'pull' || p.mode === 'push') {
+    if (counts.ambiguous) text += ', ' + counts.ambiguous + ' with multiple matches';
+    if (counts.none) text += ', ' + counts.none + ' without a match';
+  }
+  if (p.mode === 'dedupe') text += ' groups (' + (counts.identical || 0) + ' identical, ' + (counts.near || 0) + ' similar)';
+  if (p.mode === 'clean' && p.tool_count != null) text += ' of ' + p.tool_count;
+  $('review-summary').textContent = text;
   renderReviewControls();
   const rows = clear($('review-rows'));
-  if (!p.rows.length) rows.appendChild(h('div', {class: 'card empty', text: reviewHeadline()}));
-  p.rows.forEach(row => rows.appendChild(p.mode === 'pull' ? pullStrip(row) : (p.mode === 'push' ? pushStrip(row) : auditRow(row))));
+  if (!p.rows.length) rows.appendChild(h('div', {class: 'muted', text: reviewHeadline()}));
+  if (p.mode === 'clean') { if (p.rows.length) rows.appendChild(cleanTable(p.rows)); }
+  else p.rows.forEach(row => rows.appendChild({pull: pullStrip, push: pushStrip, audit: auditRow, dedupe: dedupeGroup}[p.mode](row)));
   updateApply();
 }
 
@@ -914,10 +1009,10 @@ function renderReviewControls() {
   if (p.mode === 'pull' && S.lastRequest && S.lastRequest.scope !== 'document') {
     const opt = (v, text) => h('label', {class: 'opt'}, h('input', {type: 'radio', name: 'replace-in', value: v, checked: S.replaceIn === v,
       disabled: !!S.results, onchange: () => { S.replaceIn = v; renderReview(); }}), h('span', {text: text}));
-    box.appendChild(h('div', {class: 'card', style: 'margin-bottom:10px'}, h('b', {text: 'Replace the tool in: '}),
-      h('div', {class: 'row'}, opt('selected', 'only the operations in scope'), opt('all', 'every operation in the document that uses it'))));
+    box.appendChild(h('div', {class: 'row line'}, h('span', {text: 'Replace the tool in:'}),
+      opt('selected', 'Selected operations only'), opt('all', 'Every operation that uses it')));
   }
-  if (p.mode !== 'pull' && p.rows.length && !S.results) {
+  if ((p.mode === 'push' || p.mode === 'audit') && p.rows.length && !S.results) {
     const setAll = on => {
       p.rows.forEach(r => {
         const d = S.dec[r.id];
@@ -926,18 +1021,18 @@ function renderReviewControls() {
       });
       renderReview();
     };
-    box.appendChild(h('div', {class: 'row', style: 'margin-bottom:8px'},
-      h('button', {text: 'Tick all', onclick: () => setAll(true)}), h('button', {text: 'Untick all', onclick: () => setAll(false)})));
+    box.appendChild(h('div', {class: 'row line'},
+      h('button', {text: 'Select All', onclick: () => setAll(true)}), h('button', {text: 'Clear All', onclick: () => setAll(false)})));
   }
 }
 
 const STATUS = {
-  match: ['Matched', 'ok'], ambiguous: ['Several matches - choose one', 'warn'],
-  none: ['No match in this library', 'bad'], no_tool: ['Operation has no tool', 'bad'],
+  match: ['Matched', ''], ambiguous: ['Multiple matches. Select one.', 'warn'],
+  none: ['No match in this library', 'bad'], no_tool: ['The operation has no tool', 'bad'],
 };
 
 function groupBoxes(groups, refused, onChange) {
-  const box = h('div', {class: 'checks small'});
+  const box = h('div', {class: 'checks'});
   allGroups().forEach(g => {
     const why = refused && refused[g];
     box.appendChild(h('label', {class: 'opt' + (why ? ' dis' : ''), title: why || ''},
@@ -948,49 +1043,43 @@ function groupBoxes(groups, refused, onChange) {
   return box;
 }
 
-function changeList(changes, groups) {
-  const shown = changes.filter(c => groups.has(c.group));
-  const box = h('div', {class: 'changes'});
-  if (!shown.length) {
-    box.appendChild(h('div', {class: 'empty', text: changes.length ? 'No differences in the ticked groups.' : 'No differences.'}));
-    return box;
-  }
-  shown.forEach(c => box.appendChild(h('div', {class: 'chg'},
-    h('div', {class: 'f'}, h('span', {class: 'badge', text: c.label}), h('span', {text: c.field})),
-    h('div', {}, h('span', {class: 'del', text: c.before}), h('span', {class: 'arrow', text: '->'}), h('span', {class: 'add', text: c.after})))));
-  return box;
-}
-
-function renameBanner(changes, groups) {
-  const r = groups.has('name') && changes.find(c => c.group === 'name');
-  return r ? h('div', {class: 'rename', text: 'Renames the tool: "' + r.before + '" -> "' + r.after + '"'}) : null;
+function changeTable(changes, groups, heads) {
+  const shown = groups ? changes.filter(c => groups.has(c.group)) : changes;
+  if (!shown.length) return h('div', {class: 'muted changes', text: changes.length ? 'No differences in the selected groups.' : 'No differences.'});
+  heads = heads || ['Field', 'Before', 'After'];
+  return h('table', {class: 'changes'},
+    h('tr', {}, heads.map(t => h('th', {text: t}))),
+    shown.map(c => h('tr', {}, h('td', {text: (c.group ? c.label + ': ' : '') + c.field}),
+      h('td', {class: 'before', text: c.before}), h('td', {text: c.after}))));
 }
 
 function refusedList(refused) {
   const keys = Object.keys(refused || {});
-  return keys.length ? h('div', {}, keys.map(g => h('div', {class: 'refused', text: groupLabel(g) + ' cannot be copied: ' + refused[g]}))) : null;
+  return keys.length ? h('div', {}, keys.map(g => h('div', {class: 'warn', text: groupLabel(g) + ' cannot be copied: ' + refused[g]}))) : null;
 }
 
+function outcomeLines(list) {
+  if (!list.length) return null;
+  return h('div', {class: 'outcome'}, list.map(r => h('div', {},
+    h('span', {class: r.status === 'done' ? 'ok' : (r.status === 'failed' ? 'bad' : 'muted'), text: STATUS_WORD[r.status] || r.status}),
+    h('span', {text: ' - ' + (r.target ? r.target + ': ' : '') + r.message}))));
+}
 function outcomeFor(rowId, ref) {
   if (!S.results) return null;
-  const mine = S.results.results.filter(r => r.row === rowId && (ref === undefined || r.ref === ref || r.ref == null));
-  if (!mine.length) return null;
-  return h('div', {class: 'outcome'}, mine.map(r => h('div', {},
-    h('span', {class: 'badge ' + (r.status === 'done' ? 'ok' : (r.status === 'failed' ? 'bad' : '')), text: r.status}), ' ',
-    h('span', {text: (r.target ? r.target + ': ' : '') + r.message}))));
+  return outcomeLines(S.results.results.filter(r => r.row === rowId && (ref === undefined || r.ref === ref || r.ref == null)));
 }
 
 function leftCard(row) {
-  const st = STATUS[row.status] || [row.status, ''];
+  const st = STATUS[row.status] || [row.status || '', ''];
   const left = h('div', {class: 'left'},
-    row.status ? h('div', {class: 'status'}, h('span', {class: 'badge ' + st[1], text: st[0]})) : null,
-    h('div', {class: 'title', text: row.left.title}), thumb(row.left.svg), factChips(row.left.facts));
+    st[0] ? h('div', {class: st[1], text: st[0]}) : null,
+    h('div', {class: 'title', text: row.left.title}), thumb(row.left.svg), factLine(row.left.facts));
   const ops = row.left.operations || [];
-  if (ops.length) left.appendChild(h('div', {class: 'used'}, h('span', {class: 'muted', text: 'Used by: '}), ops.join(', ')));
+  if (ops.length) left.appendChild(h('div', {class: 'line'}, h('span', {class: 'muted', text: 'Used by: '}), ops.join(', ')));
   const all = row.left.all_operations || [];
   if (S.plan.mode === 'pull' && all.length > ops.length) {
-    left.appendChild(h('div', {class: 'used muted', text: (all.length - ops.length) + ' more operation(s) in the document use this tool' +
-      (S.replaceIn === 'all' ? ' and will be replaced too.' : ' (not touched unless you pick "every operation").')}));
+    left.appendChild(h('div', {class: 'muted line', text: plural(all.length - ops.length, 'more operation') + ' use this tool. ' +
+      (S.replaceIn === 'all' ? 'They are updated too.' : 'They are updated only with Every operation that uses it.')}));
   }
   return left;
 }
@@ -1001,98 +1090,319 @@ function pullStrip(row) {
   const eff = effectivePullGroups(row);
   if (row.candidates.length) {
     const picked = row.candidates.find(c => c.ref === d.chosen);
-    left.appendChild(h('div', {class: 'small', style: 'margin-top:6px;font-weight:600', text: 'What to sync'}));
+    left.appendChild(h('div', {class: 'line', style: 'font-weight:600', text: 'Sync'}));
     left.appendChild(groupBoxes(d.groups, picked ? picked.refused : {}, () => renderReview()));
   }
   const cands = h('div', {class: 'cands'});
   row.candidates.forEach(c => {
     const isPicked = d.chosen === c.ref;
-    const card = h('div', {class: 'cand' + (isPicked ? ' picked' : (d.chosen ? ' dim' : ''))},
+    cands.appendChild(h('div', {class: 'cand' + (isPicked ? ' picked' : (d.chosen ? ' dim' : ''))},
       h('label', {class: 'ctl'}, h('input', {type: 'radio', name: 'pick-' + row.id, checked: isPicked, disabled: !!S.results,
         onchange: () => { d.chosen = c.ref; renderReview(); }}), h('span', {text: 'Use this tool'})),
-      h('div', {class: 'title', text: c.title}), thumb(c.svg), factChips(c.facts),
-      renameBanner(c.changes, eff), refusedList(c.refused),
-      (c.notes || []).map(n => h('div', {class: 'note', text: n})),
-      changeList(c.changes, eff), outcomeFor(row.id, c.ref));
-    cands.appendChild(card);
+      h('div', {class: 'title', text: c.title}), thumb(c.svg), factLine(c.facts),
+      refusedList(c.refused), (c.notes || []).map(n => h('div', {class: 'muted', text: n})),
+      changeTable(c.changes, eff), outcomeFor(row.id, c.ref)));
   });
   if (!row.candidates.length) {
-    cands.appendChild(h('div', {class: 'empty', text: row.status === 'no_tool' ? 'Nothing to match.' :
-      'No tool in this library matches by ' + methodLabel(S.lastRequest.method) + '. Try another match method, or leave it.'}));
+    cands.appendChild(h('div', {class: 'muted', text: row.status === 'no_tool' ? 'The operation has no tool.' :
+      'No tool in this library matches by ' + methodLabel(S.lastRequest.method) + '.'}));
   } else {
     cands.appendChild(h('div', {class: 'cand' + (d.chosen ? ' dim' : ' picked')},
       h('label', {class: 'ctl'}, h('input', {type: 'radio', name: 'pick-' + row.id, checked: !d.chosen, disabled: !!S.results,
         onchange: () => { d.chosen = null; renderReview(); }}), h('span', {text: 'None'})),
-      h('div', {class: 'note', text: 'Leave this tool as it is (match it by hand later).'}),
+      h('div', {class: 'muted', text: 'Leave this tool unchanged.'}),
       d.chosen ? null : outcomeFor(row.id)));
   }
-  return h('div', {class: 'strip'}, left, h('div', {class: 'divider'}), cands);
+  return h('div', {class: 'strip'}, left, cands);
 }
 
 function pushStrip(row) {
   const d = S.dec[row.id];
   const left = leftCard(row);
-  (row.left.notes || []).forEach(n => left.appendChild(h('div', {class: 'rename', text: n})));
+  (row.left.notes || []).forEach(n => left.appendChild(h('div', {class: 'warn line', text: n})));
   if ((row.left.preset_changes || []).length) {
-    left.appendChild(h('div', {class: 'small', style: 'margin-top:6px;font-weight:600', text: "Operation values vs the document tool's presets"}));
-    left.appendChild(changeList(row.left.preset_changes, new Set(['presets'])));
+    left.appendChild(h('div', {class: 'line', style: 'font-weight:600', text: "Operation values compared with the document tool's presets"}));
+    left.appendChild(changeTable(row.left.preset_changes, null, ['Field', 'Preset', 'Operation']));
   }
   if (row.left.can_update_document) {
-    left.appendChild(h('label', {class: 'opt small', style: 'margin-top:6px'},
+    left.appendChild(h('label', {class: 'opt line'},
       h('input', {type: 'checkbox', checked: d.update_document, disabled: !!S.results, onchange: e => { d.update_document = e.target.checked; updateApply(); }}),
-      h('span', {text: "Also save these values into the document tool's preset"})));
+      h('span', {text: "Also save these values to the document tool's preset"})));
     const docOutcome = outcomeFor(row.id, 'document');
     if (docOutcome) left.appendChild(docOutcome);
   }
   const cands = h('div', {class: 'cands'});
   row.candidates.forEach(c => {
     const cd = d.cands[c.ref];
-    const clamps = clampsFor(c, cd);
-    const card = h('div', {class: 'cand' + (cd.enabled ? ' picked' : ' dim')},
+    cands.appendChild(h('div', {class: 'cand' + (cd.enabled ? ' picked' : ' dim')},
       h('label', {class: 'ctl'}, h('input', {type: 'checkbox', checked: cd.enabled, disabled: !!S.results,
-        onchange: e => { cd.enabled = e.target.checked; renderReview(); }}), h('span', {text: 'Sync to this tool'})),
+        onchange: e => { cd.enabled = e.target.checked; renderReview(); }}), h('span', {text: 'Update this library tool'})),
       h('div', {class: 'title', text: c.title}),
-      h('div', {class: 'where', text: c.library}), machineBadge(c.machine, c.cap),
-      thumb(c.svg), factChips(c.facts),
-      h('div', {class: 'small', style: 'margin-top:4px;font-weight:600', text: 'What to sync'}),
+      h('div', {class: 'muted', text: c.library}), machineText(c.machine, c.cap),
+      thumb(c.svg), factLine(c.facts),
+      h('div', {class: 'line', style: 'font-weight:600', text: 'Sync'}),
       groupBoxes(cd.groups, c.refused, () => renderReview()),
-      renameBanner(c.changes, cd.groups), refusedList(c.refused),
-      changeList(c.changes, cd.groups), clampList(clamps, c.cap), outcomeFor(row.id, c.ref));
-    cands.appendChild(card);
+      refusedList(c.refused), changeTable(c.changes, cd.groups), clampList(clampsFor(c, cd), c.cap), outcomeFor(row.id, c.ref)));
   });
-  if (!row.candidates.length) cands.appendChild(h('div', {class: 'empty', text: 'No tool in the ticked libraries matches by ' + methodLabel(S.lastRequest.method) + '.'}));
-  return h('div', {class: 'strip'}, left, h('div', {class: 'divider'}), cands);
+  if (!row.candidates.length) cands.appendChild(h('div', {class: 'muted', text: 'No tool in the selected libraries matches by ' + methodLabel(S.lastRequest.method) + '.'}));
+  return h('div', {class: 'strip'}, left, cands);
 }
 
 function clampList(clamps, cap) {
   if (!clamps || !clamps.length) return null;
-  return h('div', {class: 'clamps'},
-    h('div', {style: 'font-weight:600', text: 'RPM clamp to the machine cap (' + Math.round(cap) + ' rpm), feeds scaled:'}),
-    clamps.map(cl => h('div', {class: 'cl'}, h('b', {text: cl.name + ': '}), cl.line,
-      cl.expressions.map(e => h('div', {class: 'subtle'}, e[0] + ': ', h('span', {class: 'del', text: e[1]}), h('span', {class: 'arrow', text: '->'}), h('span', {class: 'add', text: e[2]}))))));
+  return h('div', {class: 'changes'},
+    h('div', {style: 'font-weight:600', text: 'Clamped to the machine RPM limit (' + Math.round(cap) + ' rpm), feeds scaled:'}),
+    clamps.map(cl => h('div', {class: 'line'}, h('span', {style: 'font-weight:600', text: cl.name + ': '}), cl.line,
+      cl.expressions.map(e => h('div', {class: 'muted'}, e[0] + ': ' + e[1] + ' -> ' + e[2])))));
 }
 
 function auditRow(row) {
   const d = S.dec[row.id];
-  return h('div', {class: 'strip', style: 'grid-template-columns:minmax(0,1fr)'},
-    h('div', {class: 'audit-row'},
-      h('input', {type: 'checkbox', checked: d.enabled, disabled: !!S.results, onchange: e => { d.enabled = e.target.checked; updateApply(); }}),
-      h('div', {class: 'thumbcell'}, thumb(row.svg)),
-      h('div', {}, h('div', {class: 'title', text: row.title}), h('div', {class: 'where', text: row.library}),
-        machineBadge(row.machine, row.cap), factChips(row.facts), clampList(row.clamps, row.cap), outcomeFor(row.id))));
+  return h('div', {class: 'strip'},
+    h('div', {class: 'left'},
+      h('label', {class: 'ctl'}, h('input', {type: 'checkbox', checked: d.enabled, disabled: !!S.results, onchange: e => { d.enabled = e.target.checked; updateApply(); }}),
+        h('span', {text: row.title})),
+      thumb(row.svg)),
+    h('div', {class: 'cands', style: 'display:block'},
+      h('div', {class: 'muted', text: row.library}), machineText(row.machine, row.cap), factLine(row.facts),
+      clampList(row.clamps, row.cap), outcomeFor(row.id)));
+}
+
+// ------------------------------------------------------------------------------------------------
+// Clean Unused Tools and Deduplicate Tools
+// ------------------------------------------------------------------------------------------------
+function cleanTable(rows) {
+  const all = rows.every(r => S.dec[r.id].enabled);
+  const head = h('input', {type: 'checkbox', checked: all, disabled: !!S.results, title: 'Select all', onchange: e => {
+    rows.forEach(r => { S.dec[r.id].enabled = e.target.checked; }); renderReview(); }});
+  head.indeterminate = !all && rows.some(r => S.dec[r.id].enabled);
+  return h('table', {class: 'group', style: 'background:var(--panel)'},
+    h('tr', {}, h('th', {}, head), h('th', {}), h('th', {text: 'Tool'}), h('th', {text: 'Number'}), h('th', {text: 'Diameter'}),
+      S.results ? h('th', {text: 'Result'}) : null),
+    rows.map(r => h('tr', {},
+      h('td', {}, h('input', {type: 'checkbox', checked: S.dec[r.id].enabled, disabled: !!S.results, onchange: e => {
+        S.dec[r.id].enabled = e.target.checked; renderReview(); }})),
+      h('td', {}, thumb(r.svg, true)),
+      h('td', {}, h('div', {text: r.title}), r.type ? h('div', {class: 'muted small', text: r.type}) : null,
+        r.note ? h('div', {class: 'muted small', text: r.note}) : null),
+      h('td', {text: r.number}), h('td', {text: r.diameter}),
+      S.results ? h('td', {}, outcomeFor(r.id)) : null)));
+}
+
+function toolTitle(t) { return (t.number ? t.number + ' ' : '') + t.title; }
+
+function dedupeGroup(row) {
+  const d = S.dec[row.id];
+  const identical = row.status === 'identical';
+  const byIndex = {};
+  row.tools.forEach(t => { byIndex[t.index] = t; });
+  const body = h('div', {class: 'group-body'});
+  body.appendChild(h('table', {},
+    h('tr', {}, h('th', {}), h('th', {text: 'Tool'}), h('th', {text: 'Number'}), h('th', {text: 'Operations'}), h('th', {})),
+    row.tools.map(t => h('tr', {},
+      h('td', {}, thumb(t.svg, true)),
+      h('td', {}, h('div', {text: t.title}), h('div', {class: 'muted small', text: t.facts.slice(0, 4).join(', ')}),
+        (t.differences || []).map(x => h('div', {class: 'muted small', text: x}))),
+      h('td', {text: t.number}),
+      h('td', {}, h('div', {text: String(t.uses)}), t.operations.length ? h('div', {class: 'muted small', text: t.operations.join(', ')}) : null),
+      h('td', {class: 'muted', text: (identical && t.index === row.keep) ? 'Kept' : ''})))));
+  const choices = h('div', {class: 'choices line'});
+  if (identical) {
+    const keep = byIndex[row.keep];
+    choices.appendChild(h('label', {class: 'opt'}, h('input', {type: 'checkbox', checked: d.action === 'merge', disabled: !!S.results || !keep,
+      onchange: e => { d.action = e.target.checked ? 'merge' : 'skip'; renderReview(); }}),
+      h('span', {text: keep ? 'Merge into ' + toolTitle(keep) : 'No tool to keep was identified.'})));
+  } else {
+    row.tools.forEach(t => choices.appendChild(h('label', {class: 'opt'},
+      h('input', {type: 'radio', name: 'dd-' + row.id, checked: d.action === 'merge' && d.keep === t.index, disabled: !!S.results,
+        onchange: () => { d.action = 'merge'; d.keep = t.index; renderReview(); }}),
+      h('span', {text: 'Merge into ' + toolTitle(t)}))));
+    (row.renumber_options || []).forEach(o => {
+      const on = d.action === 'renumber' && d.renumberIndex === o.index;
+      const num = h('input', {type: 'number', min: '1', step: '1', value: on ? d.number : (o.number != null ? String(o.number) : ''),
+        disabled: !!S.results, title: 'Next free tool number. You can change it.',
+        oninput: e => { d.action = 'renumber'; d.renumberIndex = o.index; d.number = e.target.value; updateApply(); renderDedupeHint(row, hint); }});
+      choices.appendChild(h('label', {class: 'opt'},
+        h('input', {type: 'radio', name: 'dd-' + row.id, checked: on, disabled: !!S.results,
+          onchange: () => { d.action = 'renumber'; d.renumberIndex = o.index; d.number = num.value; renderReview(); }}),
+        h('span', {text: 'Renumber ' + o.title + ' to '}), num));
+    });
+  }
+  body.appendChild(choices);
+  const hint = h('div', {class: 'lines'});
+  body.appendChild(hint);
+  renderDedupeHint(row, hint);
+  body.appendChild(outcomeFor(row.id) || h('span'));
+  return h('div', {class: 'doc-group'},
+    h('div', {class: 'group-head'}, h('span', {text: identical ? 'Identical tools' : 'Similar tools'}),
+      h('span', {class: 'muted', text: identical ? 'Same cutter, holder, stick-out and presets.' : 'Same cutter. Holder, stick-out or presets differ.'})),
+    body);
+}
+
+// What the selected resolution does: the operations relinked and the tools removed or renumbered.
+function renderDedupeHint(row, box) {
+  clear(box);
+  const d = S.dec[row.id];
+  if (d.action === 'merge' && d.keep != null) {
+    const keep = row.tools.find(t => t.index === d.keep);
+    const others = row.tools.filter(t => t.index !== d.keep);
+    const engineOps = row.status === 'identical' ? row.relink.map(r => r.op_name) : [];
+    const ops = engineOps.length ? engineOps : others.flatMap(t => t.operations);
+    box.appendChild(h('div', {text: ops.length ? ('Operations relinked to ' + toolTitle(keep) + ': ' + ops.join(', ') + '.') : 'No operations to relink.'}));
+    box.appendChild(h('div', {class: 'muted', text: "Each operation's cutting parameters are preserved."}));
+    box.appendChild(h('div', {text: 'Removed: ' + others.map(toolTitle).join(', ') + '.'}));
+  } else if (d.action === 'renumber' && d.renumberIndex != null) {
+    const problem = numberProblem(row, d);
+    box.appendChild(h('div', {class: problem ? 'bad' : '', text: problem || 'The tool stays a separate assembly with number ' + String(d.number).trim() + '.'}));
+  } else if (row.status === 'near') {
+    box.appendChild(h('div', {class: 'muted', text: 'Not changed unless a resolution is selected.'}));
+  }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Save preset (Get Cutting Data)
+// ------------------------------------------------------------------------------------------------
+let presetTimer = null;
+async function runPresetPlan() {
+  const P = S.preset;
+  if (!P.opId) { setMsg('Select one operation to save a preset from.', 'bad'); return; }
+  const req = {mode: 'preset', operation_ids: [P.opId]};
+  if (P.action) req.preset_action = P.action;
+  if (P.action === 'new') req.new_name = P.name;
+  setBusy(true, 'Reading the operation...');
+  const r = await call('plan', req);
+  setBusy(false);
+  if (!r.ok) { setMsg(r.error, 'bad'); return; }
+  S.plan = r; S.results = null; P.view = r.preset; P.next = null;
+  if (!P.action) P.action = r.preset.mode;
+  renderPreset(); renderBar();
+  setMsg(r.preset.note || '', r.preset.collision ? 'bad' : '');
+}
+
+function presetCollision() {
+  const P = S.preset;
+  if (P.action !== 'new' || !P.view) return '';
+  const name = P.name.trim().toLowerCase();
+  const hit = (P.view.existing || []).find(n => n.trim().toLowerCase() === name);
+  return name && hit ? hit : (P.view.collision || '');
+}
+
+function renderPreset() {
+  const sec = clear($('preset'));
+  sec.classList.remove('hidden');
+  const P = S.preset;
+  const v = P.view;
+  if (!v) { sec.appendChild(h('div', {class: 'muted', text: S.busy ? '' : 'Select Preview to read the operation.'})); return; }
+  const done = !!S.results;
+  sec.appendChild(h('div', {class: 'group'},
+    h('div', {class: 'group-head'}, h('span', {text: 'Operation'})),
+    h('div', {class: 'group-body'},
+      h('div', {class: 'title', text: v.operation.name}),
+      h('div', {class: 'muted', text: (v.operation.setup || '(no setup)') + ' - ' + v.operation.machine}),
+      h('div', {class: 'line'}, h('span', {class: 'muted', text: 'Preset: '}), v.operation.preset || 'None'))));
+  sec.appendChild(h('div', {class: 'group', style: 'margin-top:10px'},
+    h('div', {class: 'group-head'}, h('span', {text: 'Tool'}), h('span', {class: 'muted', text: 'Document tool, values in ' + v.unit})),
+    h('div', {class: 'group-body', style: 'display:flex;flex-wrap:wrap;gap:10px'},
+      h('div', {style: 'flex:0 0 160px'}, thumb(v.tool.svg)),
+      h('div', {style: 'flex:1 1 200px;min-width:0'}, h('div', {class: 'title', text: v.tool.title}), factLine(v.tool.facts),
+        h('div', {class: 'muted', text: 'Presets: ' + ((v.existing || []).join(', ') || 'None')})))));
+  const opts = h('div', {class: 'group-body choices'});
+  const pick = action => { if (P.action === action) return; P.action = action; S.results = null; runPresetPlan(); };
+  opts.appendChild(h('label', {class: 'opt' + (v.can_update ? '' : ' dis'), title: v.can_update ? '' : 'The operation uses no preset.'},
+    h('input', {type: 'radio', name: 'preset-action', checked: P.action === 'update', disabled: !v.can_update || done, onchange: () => pick('update')}),
+    h('span', {text: v.can_update ? 'Update preset ' + v.operation.preset : 'Update preset'})));
+  const nameBox = h('input', {type: 'text', value: P.name, placeholder: 'Name', disabled: P.action !== 'new' || done, style: 'flex:1 1 160px',
+    oninput: e => {
+      P.name = e.target.value;
+      renderPresetHint(); renderBar();
+      clearTimeout(presetTimer);
+      presetTimer = setTimeout(runPresetPlan, 400);
+    }});
+  opts.appendChild(h('div', {class: 'row'}, h('label', {class: 'opt'},
+    h('input', {type: 'radio', name: 'preset-action', checked: P.action === 'new', disabled: done, onchange: () => pick('new')}),
+    h('span', {text: 'Save as new preset'})), nameBox));
+  opts.appendChild(h('div', {id: 'preset-hint', class: 'lines'}));
+  sec.appendChild(h('div', {class: 'group', style: 'margin-top:10px'}, h('div', {class: 'group-head'}, h('span', {text: 'Save to'})), opts));
+  const diffBox = h('div', {class: 'group-body'});
+  if (v.mode === 'update' && v.unchanged) diffBox.appendChild(h('div', {class: 'muted', text: v.note}));
+  else if (!v.diff.length) diffBox.appendChild(h('div', {class: 'muted', text: v.mode === 'new' && !v.target ? 'Enter a name to see the values.' : 'No differences.'}));
+  else diffBox.appendChild(h('table', {class: 'changes diff'},
+    h('tr', {}, h('th', {text: 'Field'}), h('th', {text: v.mode === 'update' ? 'Preset ' + v.target : 'Current'}), h('th', {text: 'Operation'})),
+    v.diff.map(x => h('tr', {}, h('td', {text: x.label}), h('td', {class: 'before', text: x.before}), h('td', {text: x.after})))));
+  sec.appendChild(h('div', {class: 'group', style: 'margin-top:10px'}, h('div', {class: 'group-head'}, h('span', {text: 'Differences'})), diffBox));
+  if (S.results) sec.appendChild(outcomeLines(S.results.results) || h('span'));
+  renderPresetHint();
+}
+
+function renderPresetHint() {
+  const box = $('preset-hint');
+  if (!box) return;
+  clear(box);
+  const P = S.preset;
+  if (P.action !== 'new') return;
+  const hit = presetCollision();
+  if (!P.name.trim()) box.appendChild(h('div', {class: 'muted', text: 'Enter a name for the new preset.'}));
+  else if (hit) box.appendChild(h('div', {class: 'bad', text: 'A preset named ' + hit + ' already exists on this tool.'}));
+}
+
+function presetReady() {
+  const P = S.preset, v = P.view;
+  if (!v || S.results || S.busy) return false;
+  if (P.action !== v.mode) return false;
+  if (P.action === 'new') return !!P.name.trim() && P.name.trim() === v.target && !presetCollision() && v.can_save;
+  return v.can_save;
+}
+
+async function runPresetApply() {
+  const P = S.preset;
+  if (!presetReady()) return;
+  setBusy(true, 'Saving the preset...');
+  const r = await call('apply', {plan_id: S.plan.plan_id, action: P.action, name: P.name.trim()});
+  setBusy(false);
+  if (!r.ok) { setMsg(r.error, 'bad'); return; }
+  S.results = r; P.next = r.next || null;
+  renderPreset(); renderBar();
+  const failed = r.results.some(x => x.status === 'failed');
+  setMsg(failed ? ('Not saved: ' + r.summary + '.') : 'Preset saved to the document tool.', failed ? 'bad' : 'ok');
+}
+
+// Push to libraries: the Push review for this tool, its preset already saved to the document tool.
+function continueToPush() {
+  const next = S.preset.next;
+  if (!next) return;
+  S.view = 'main'; S.route = null;
+  S.mode = 'push'; S.scope = 'selected'; S.ticked = new Set(next.operation_ids.map(String));
+  S.pushValues = 'tool';
+  S.plan = null; S.results = null; S.chooseCollapsed = false; S.suggestSig = null;
+  renderAll();
+  if (S.pushLibraries.size) runPlan(planRequest());
+  else setMsg('Select the libraries to push to, then select Preview.');
+}
+
+// ------------------------------------------------------------------------------------------------
+// Bar and Apply
+// ------------------------------------------------------------------------------------------------
+function renderBar() {
+  const p = S.plan;
+  const preset = S.view === 'preset';
+  const apply = $('btn-apply');
+  $('btn-plan').classList.toggle('hidden', !preset && !!p && S.chooseCollapsed && !S.results);
+  apply.classList.toggle('hidden', preset ? !S.preset.view : (!p || !!S.results));
+  $('btn-push-next').classList.toggle('hidden', !(preset && S.preset.next));
+  if (preset) {
+    apply.textContent = S.preset.action === 'new' ? 'Save preset' : 'Update preset';
+    apply.disabled = !presetReady();
+  } else {
+    apply.textContent = 'Apply';
+    apply.disabled = !p || !pendingWrites() || S.busy || !!S.results;
+  }
 }
 
 function updateApply() {
-  const n = pendingWrites();
-  const b = $('btn-apply');
-  b.textContent = n ? ('Apply ' + plural(n, 'change')) : 'Apply';
-  b.disabled = !n || S.busy || !!S.results;
-  if (S.plan && !S.results && !S.busy) setMsg(reviewHeadline());
+  renderBar();
+  if (S.plan && !S.results && !S.busy && S.view === 'main') setMsg(reviewHeadline());
 }
 
-// ------------------------------------------------------------------------------------------------
-// Apply
-// ------------------------------------------------------------------------------------------------
 function applyPayload() {
   const p = S.plan;
   const out = {plan_id: p.plan_id, rows: []};
@@ -1102,15 +1412,20 @@ function applyPayload() {
     else if (p.mode === 'push') out.rows.push({id: row.id, update_document: d.update_document,
       candidates: row.candidates.map(c => ({ref: c.ref, enabled: d.cands[c.ref].enabled,
         groups: [...d.cands[c.ref].groups].filter(g => !(g in c.refused))}))});
-    else out.rows.push({id: row.id, enabled: d.enabled});
+    else if (p.mode === 'dedupe') {
+      const renumber = {};
+      if (d.action === 'renumber' && d.renumberIndex != null) renumber[d.renumberIndex] = String(d.number).trim();
+      out.rows.push({id: row.id, action: dedupeActive(row) ? d.action : 'skip', keep: d.keep, renumber: renumber});
+    } else out.rows.push({id: row.id, enabled: d.enabled});
   });
   if (p.mode === 'pull') out.replace_in = (S.lastRequest.scope === 'document') ? 'selected' : S.replaceIn;
   return out;
 }
 
 async function runApply() {
+  if (S.view === 'preset') { runPresetApply(); return; }
   if (!S.plan || S.results) return;
-  setBusy(true, 'Writing and verifying...');
+  setBusy(true, 'Applying...');
   const r = await call('apply', applyPayload());
   setBusy(false);
   if (!r.ok) { setMsg(r.error, 'bad'); return; }
@@ -1122,37 +1437,37 @@ async function runApply() {
 
 function setBusy(on, text) {
   S.busy = on;
-  ['btn-plan', 'btn-apply', 'btn-again', 'btn-refresh', 'btn-libs-refresh'].forEach(id => { $(id).disabled = on; });
+  ['btn-plan', 'btn-apply', 'btn-refresh', 'btn-libs-refresh', 'btn-push-next'].forEach(id => { $(id).disabled = on; });
   if (on) setMsg(text || 'Working...', 'busy');
-  else updateApplyButtonOnly();
+  else renderBar();
 }
-function updateApplyButtonOnly() { const b = $('btn-apply'); if (S.plan) b.disabled = !pendingWrites() || !!S.results; }
 
 // ------------------------------------------------------------------------------------------------
 // Wiring
 // ------------------------------------------------------------------------------------------------
 document.querySelectorAll('.tabs button').forEach(b => b.addEventListener('click', () => {
-  if (S.mode === b.dataset.mode) return;
+  if (S.view === 'main' && S.mode === b.dataset.mode) return;
+  S.view = 'main'; S.route = null;
   S.mode = b.dataset.mode;
   S.plan = null; S.results = null; S.chooseCollapsed = false;
   renderAll();
   setMsg('');
+  if (MODE_INFO[S.mode].doc && S.init && S.init.document.has_cam && !missingEngine(S.mode).length) runPlan(planRequest());
 }));
-$('btn-plan').addEventListener('click', () => runPlan(planRequest()));
-$('btn-again').addEventListener('click', () => runPlan(planRequest()));
+$('btn-plan').addEventListener('click', () => { if (S.view === 'preset') runPresetPlan(); else runPlan(planRequest()); });
 $('btn-apply').addEventListener('click', runApply);
+$('btn-push-next').addEventListener('click', continueToPush);
 $('btn-toggle-choose').addEventListener('click', () => {
-  S.chooseCollapsed = !S.chooseCollapsed; renderChooseState();
-  $('btn-plan').classList.toggle('hidden', S.chooseCollapsed && !!S.plan);
+  S.chooseCollapsed = !S.chooseCollapsed; renderChooseState(); renderBar();
 });
 $('btn-refresh').addEventListener('click', () => loadInit(false));
 $('btn-libs-refresh').addEventListener('click', () => loadInit(true));
 $('btn-close').addEventListener('click', () => { call('cancel', {}); });
 
-applyTheme(loadTheme());
+S.remembered = loadRemembered();
 (function start(tries) {
   if (window.adsk && window.adsk.fusionSendData) { loadInit(false); return; }
-  if (tries > 20) { setMsg('This page only works inside the Fusion Tool Sync palette.', 'bad'); return; }
+  if (tries > 20) { setMsg('This page works only inside the Tool Sync palette in Fusion.', 'bad'); return; }
   setTimeout(() => start(tries + 1), 250);
 })(0);
 </script>
