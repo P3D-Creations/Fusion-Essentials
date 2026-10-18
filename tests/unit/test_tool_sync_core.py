@@ -247,6 +247,99 @@ class TestMachines:
         assert machines.rpm_cap({key: {'default': 24000}}, 'hub://H/Kern') == 24000.0
         assert machines.rpm_cap({}, 'hub://H/Kern') is None
 
+    def test_settings_rows_are_labelled_by_folder_name_alone(self):
+        # The section heading says "max RPM"; the stored label keeps it, as the tooltip.
+        stored = {machines.rpm_key('hub://H/Kern'): machines.rpm_row('Kern'),
+                  machines.rpm_key('hub://H/KIA%20Lathe'): machines.rpm_row('KIA%20Lathe'),
+                  machines.rpm_key('hub://H/datron'): {'label': 'datron max RPM', 'default': 0},
+                  machines.match_key('hub://H/Kern'): machines.match_row('Kern'),
+                  'match_method': {'default': 'x'}}
+        assert machines.rpm_row('Kern')['label'] == 'Kern max RPM'
+        assert [label for _k, label in machines.section_items(stored, machines.RPM_KEY_PREFIX)] == \
+            ['datron', 'Kern', 'KIA Lathe']
+        assert machines.section_items(stored, machines.MATCH_KEY_PREFIX) == \
+            [(machines.match_key('hub://H/Kern'), 'Kern')]
+
+    def test_match_rows_are_blank_text_and_only_non_blank_ones_override(self):
+        row = machines.match_row('Kern')
+        assert (row['type'], row['default']) == ('text', '')
+        stored = {machines.match_key('hub://H/Kern'): dict(row, default=' Micro HD, Evo '),
+                  machines.match_key('hub://H/Datron'): row,
+                  machines.match_key('hub://H/UMC'): dict(row, default='  '),
+                  machines.rpm_key('hub://H/Kern'): {'default': 'not a match row'}}
+        assert machines.match_overrides(stored) == {'hub://H/Kern': ' Micro HD, Evo '}
+        assert machines.override_terms(' Micro HD, ,Evo ') == [('Micro HD', 'microhd'), ('Evo', 'evo')]
+
+
+SHOP = [('hub://P/Datron', 'Datron'), ('hub://P/Kern', 'Kern'), ('hub://P/UMC500', 'UMC500'),
+        ('hub://P/KIA%20Lathe', 'KIA Lathe'), ('hub://P/All Tools', 'All Tools'),
+        ('hub://P/zDev', 'zDev')]
+
+
+def _best(machine, folders=SHOP, overrides=None):
+    return [m for m, _s, _w in machines.confident(machines.suggest_machines(machine, folders,
+                                                                             overrides))]
+
+
+class TestSuggestMachines:
+    def test_exact_model_name_is_the_top_match(self):
+        ranked = machines.suggest_machines({'vendor': 'Haas', 'model': 'UMC500', 'description': ''},
+                                           SHOP)
+        assert ranked[0][:2] == ('hub://P/UMC500', machines.EQUAL_SCORE)
+        assert 'model' in ranked[0][2]
+
+    def test_case_spaces_and_punctuation_do_not_matter(self):
+        assert _best({'vendor': 'HAAS', 'model': 'umc-500 ', 'description': ''}) == ['hub://P/UMC500']
+        assert _best({'vendor': '', 'model': 'Datron M8-Cube', 'description': ''},
+                     [('a', 'datron m8cube'), ('b', 'Kern')]) == ['a']
+
+    def test_folder_named_in_the_description_matches(self):
+        machine = {'vendor': '', 'model': '', 'description': 'Kern Micro HD 5-axis'}
+        ranked = machines.suggest_machines(machine, SHOP)
+        assert ranked[0][:2] == ('hub://P/Kern', machines.DESCRIPTION_SCORE)
+        assert _best(machine) == ['hub://P/Kern']
+
+    def test_the_user_shop_case_vendor_only_is_confident(self):
+        # setup.machine on a Datron M8Cube reads vendor 'Datron', model 'M8Cube' (to verify live)
+        ranked = machines.suggest_machines({'vendor': 'Datron', 'model': 'M8Cube',
+                                            'description': ''}, SHOP)
+        assert [r[0] for r in ranked] == ['hub://P/Datron']
+        assert machines.VENDOR_SCORE >= machines.CONFIDENT_SCORE
+        assert _best({'vendor': 'KIA', 'model': 'KL-200', 'description': ''}) == ['hub://P/KIA%20Lathe']
+
+    def test_the_model_tells_two_folders_of_one_vendor_apart(self):
+        folders = [('a', 'Datron Neo'), ('b', 'Datron M8')]
+        assert _best({'vendor': 'Datron', 'model': 'M8Cube', 'description': ''}, folders) == ['b']
+
+    def test_no_match_suggests_nothing(self):
+        assert _best({'vendor': 'Generic', 'model': '3-axis mill', 'description': ''}) == []
+        assert machines.suggest_machines(None, SHOP) == []
+        assert machines.suggest_machines({'vendor': ' ', 'model': '', 'description': ''}, SHOP) == []
+
+    def test_a_short_name_is_not_found_inside_a_longer_one(self):
+        # "X5" inside "MAX5" would be a coincidence, not a match.
+        assert _best({'vendor': '', 'model': 'MAX5', 'description': ''}, [('x', 'X5')]) == []
+
+    def test_a_near_miss_spelling_is_fuzzy_but_still_confident(self):
+        ranked = machines.suggest_machines({'vendor': 'Kearn', 'model': '', 'description': ''}, SHOP)
+        assert ranked[0][0] == 'hub://P/Kern'
+        assert machines.CONFIDENT_SCORE <= ranked[0][1] < machines.VENDOR_SCORE
+
+    def test_an_override_wins_and_turns_off_that_folders_automatic_match(self):
+        machine = {'vendor': 'Datron', 'model': 'M8Cube', 'description': ''}
+        overrides = {'hub://P/zDev': 'm8 cube, neo'}
+        ranked = machines.suggest_machines(machine, SHOP, overrides)
+        assert ranked[0] == ('hub://P/zDev', machines.OVERRIDE_SCORE, 'your match term "m8 cube"')
+        assert _best(machine, overrides=overrides) == ['hub://P/zDev']
+        # A term that does not match silences a false automatic match.
+        assert _best(machine, overrides={'hub://P/Datron': 'Neo'}) == []
+
+    def test_ties_keep_every_tied_folder_in_name_order(self):
+        folders = [('hub://B/Kern', 'Kern'), ('hub://A/kern', 'kern'), ('hub://A/Datron', 'Datron')]
+        best = _best({'vendor': 'Kern', 'model': '', 'description': ''}, folders)
+        assert best == ['hub://A/kern', 'hub://B/Kern']
+        assert machines.confident([('a', 0.6, 'guess')]) == []
+
 
 class TestPlanPull:
     def test_single_match_is_chosen_with_changes_by_group(self):

@@ -119,6 +119,70 @@ class TestLibraryTree:
         assert self._find(tree, 'Shop Hub') is not None
 
 
+class TestMachineSuggestions:
+    PAIRS = [('hub://P3D/Datron/Fraisa.hub', 'hub/P3D/Datron/Fraisa.hub'),
+             ('hub://P3D/Datron/Drills.hub', 'hub/P3D/Datron/Drills.hub'),
+             ('hub://P3D/Kern/Mills.hub', 'hub/P3D/Kern/Mills.hub'),
+             ('hub://P3D/KIA%20Lathe/Turning.hub', 'hub/P3D/KIA Lathe/Turning.hub'),
+             ('hub://P3D/Loose.hub', 'hub/P3D/Loose.hub')]
+    KERN_M = {'vendor': 'KERN', 'model': 'Micro HD', 'description': ''}
+
+    def test_folders_are_distinct_machine_folders_with_plain_names(self):
+        assert app_data.machine_folders(self.PAIRS) == [
+            ('hub://P3D/Datron', 'Datron'), ('hub://P3D/Kern', 'Kern'),
+            ('hub://P3D/KIA%20Lathe', 'KIA Lathe')]
+
+    def test_each_machine_gets_its_folder_and_a_line_the_page_shows(self):
+        ops = [_op('1', 'A', tool(), machine=DATRON), _op('2', 'B', tool(), machine=DATRON),
+               _op('3', 'C', tool(), setup='S2', setup_id='s2'),
+               _op('4', 'D', tool(), setup='S3', setup_id='s3', machine=self.KERN_M)]
+        got = app_data.machine_suggestions(ops, self.PAIRS, {})
+        datron = app_data.machine_key(DATRON)[0]
+        assert list(got) == [datron, app_data.machine_key(self.KERN_M)[0]]   # no-machine: no entry
+        assert [f['id'] for f in got[datron]['folders']] == ['hub://P3D/Datron']
+        assert got[datron]['text'] == 'Suggested for Datron M8Cube: Datron (name matches the vendor)'
+        json.dumps(got)
+        # The page finds the folder by the tree's machine badge id: they must be the same id.
+        tree = app_data.library_tree(self.PAIRS, {})
+        badges = {n['machine']['id'] for n in tree[0]['children'][0]['children'] if n['machine']}
+        assert got[datron]['folders'][0]['id'] in badges
+
+    def test_no_confident_folder_says_so_and_suggests_nothing(self):
+        ops = [_op('1', 'A', tool(), machine={'vendor': 'Haas', 'model': 'VF-2', 'description': ''})]
+        entry = next(iter(app_data.machine_suggestions(ops, self.PAIRS, {}).values()))
+        assert entry['folders'] == []
+        assert entry['text'].startswith('No machine folder matches Haas VF-2 confidently')
+
+    def test_the_settings_override_reaches_the_suggestion(self):
+        ops = [_op('1', 'A', tool(), machine={'vendor': 'Haas', 'model': 'VF-2', 'description': ''})]
+        settings = {machines.match_key('hub://P3D/Kern'): machines.match_row('Kern')}
+        settings[machines.match_key('hub://P3D/Kern')]['default'] = 'vf-2'
+        entry = next(iter(app_data.machine_suggestions(ops, self.PAIRS, settings).values()))
+        assert [f['id'] for f in entry['folders']] == ['hub://P3D/Kern']
+        assert 'your match term "vf-2"' in entry['text']
+
+    def test_setups_on_different_machines_are_each_suggested_and_flagged(self):
+        ops = [_op('1', 'A', tool(), machine=DATRON),
+               _op('2', 'B', tool(), setup='S2', setup_id='s2', machine=self.KERN_M)]
+        got = app_data.scope_suggestion(ops, self.PAIRS, {})
+        assert got['mixed'] is True
+        assert got['folders'] == ['hub://P3D/Datron', 'hub://P3D/Kern']
+        assert '2 different machines' in got['lines'][0] and len(got['lines']) == 3
+        single = app_data.scope_suggestion(ops[:1], self.PAIRS, {})
+        assert (single['mixed'], single['folders']) == (False, ['hub://P3D/Datron'])
+        assert app_data.scope_suggestion([_op('9', 'Z', tool())], self.PAIRS, {}) is None
+
+    def test_a_pick_outside_the_suggested_folder_is_noted(self):
+        sug = app_data.scope_suggestion([_op('1', 'A', tool(), machine=DATRON)], self.PAIRS, {})
+        labels = dict(self.PAIRS)
+        inside, outside = self.PAIRS[0][0], self.PAIRS[2][0]
+        assert app_data.suggestion_notes(sug, [inside], labels) == []
+        notes = app_data.suggestion_notes(sug, [inside, outside, self.PAIRS[4][0]], labels)
+        assert len(notes) == 1 and '2 picked' in notes[0] and 'hub/P3D/Kern/Mills.hub' in notes[0]
+        assert 'Fraisa' not in notes[0]
+        assert app_data.suggestion_notes(None, [outside], labels) == []
+
+
 class TestPullPlan:
     def test_rows_carry_cards_flat_changes_and_every_operation_using_the_tool(self):
         scoped = [_op('1', 'Face', tool())]

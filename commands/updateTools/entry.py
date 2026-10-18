@@ -32,9 +32,12 @@ WHERE THE ENTRY POINTS ARE
     API (integration.py, Settings > Operation dialog), two of Fusion's own Sandvik-worded buttons
     inside the operation dialog, which open the page in Pull / Push mode for that operation.
 
-MACHINE RPM CAPS
+MACHINE FOLDERS
     Settings > Tool Sync lists every machine folder found in the hub (hub://<Hub>/<Machine>/...);
-    each has a max RPM (0 = no cap). Caps are read at plan time.
+    each has a max RPM (0 = no cap), read at plan time, and optional match terms. The page
+    suggests (pre-ticks) the folder whose name matches the setups' machine (machines.suggest_machines
+    on library.machine_facts); 'init' carries the per-machine suggestions, 'plan' notes picked
+    libraries that sit outside them.
 """
 
 import json
@@ -83,11 +86,14 @@ DEFAULT_SETTINGS = {
     },
 }
 shared_state.load_settings_init(CMD_ID, CMD_NAME, DEFAULT_SETTINGS, ICON_FOLDER)
-# The machine section stays at index 1: _walk_libraries fills it in place.
+# The machine sections stay at indices 1 and 2: _walk_libraries fills them in place.
+RPM_SECTION = 'Machine RPM caps (0 = no cap)'
+MATCH_SECTION = 'Matches setups whose machine contains (comma-separated; blank = automatic)'
 SETTINGS_SECTIONS = [
     ('Matching', ['match_method']),
-    ('Machine RPM caps (0 = no cap)', []),
-    ('Operation dialog', [('dialog_buttons', 'Add buttons to the operation dialog',
+    (RPM_SECTION, []),
+    (MATCH_SECTION, []),
+    ('Operation dialog',[('dialog_buttons', 'Add buttons to the operation dialog',
                            "Fusion labels them with its own Sandvik wording: the tool-assembly "
                            "button pulls the tool from a library, the cutting-data button pushes "
                            "it. Takes effect the next time an operation dialog opens.")]),
@@ -151,29 +157,30 @@ def stop():
 
 
 def _walk_libraries():
-    """Walk the library locations (budgeted) and add an rpm-cap settings row per machine folder."""
+    """Walk the library locations (budgeted) and add an rpm-cap row and a setup-match row per
+    machine folder; the Settings sections are rebuilt from the stored rows either way, so
+    folders known from an earlier walk still show under their headings if this walk fails."""
     global _library_pairs, _library_notes
+    walked = False
     try:
         _library_pairs, _library_notes = library.list_libraries()
+        walked = True
         for note in _library_notes:
             futil.log(f'{CMD_NAME}: {note}')
     except Exception:
         _library_pairs, _library_notes = [], ['the library walk failed - see the Text Commands log']
         futil.log(f'{CMD_NAME}: library walk failed\n' + traceback.format_exc())
-        return
     try:
         rows = {}
-        for url, _display in _library_pairs:
-            machine = machines.machine_of(url)
-            if machine:
-                rows.setdefault(machines.rpm_key(machine[0]), machines.rpm_row(machine[1]))
+        for machine_id, name in app_data.machine_folders(_library_pairs) if walked else ():
+            rows.setdefault(machines.rpm_key(machine_id), machines.rpm_row(name))
+            rows.setdefault(machines.match_key(machine_id), machines.match_row(name))
         if rows:
             shared_state.load_settings_init(CMD_ID, CMD_NAME, rows, ICON_FOLDER)
         stored = shared_state.load_settings(CMD_ID)
-        keys = sorted((k for k in stored if k.startswith(machines.RPM_KEY_PREFIX)),
-                      key=lambda k: stored[k].get('label', k))
-        SETTINGS_SECTIONS[1] = ('Machine RPM caps (0 = no cap)',
-                                [(k, stored[k].get('label', k)) for k in keys])
+        SETTINGS_SECTIONS[1] = (RPM_SECTION, machines.section_items(stored, machines.RPM_KEY_PREFIX))
+        SETTINGS_SECTIONS[2] = (MATCH_SECTION,
+                                machines.section_items(stored, machines.MATCH_KEY_PREFIX))
     except Exception:
         futil.log(f'{CMD_NAME}: machine list not refreshed\n' + traceback.format_exc())
 
@@ -319,6 +326,7 @@ def _on_init(data):
         'ok': True,
         'document': {'name': library.document_name(), 'has_cam': has_cam},
         'facts': app_data.document_facts(op_rows, selected),
+        'suggestions': app_data.machine_suggestions(op_rows, _library_pairs or [], settings),
         'libraries': {'tree': app_data.library_tree(_library_pairs or [], settings),
                       'count': len(_library_pairs or []), 'notes': list(_library_notes)},
         'settings': {
@@ -384,7 +392,7 @@ def _on_plan(data):
     settings = _settings()
     labels = dict(_library_pairs or [])
     method = data.get('method') or matching.DEFAULT_METHOD
-    notes = []
+    notes, suggestion = [], None
     if mode == 'pull':
         url = data.get('library') or ''
         if not url:
@@ -396,6 +404,8 @@ def _on_plan(data):
             raise app_data.PageError(f'The library {labels.get(url, url)!r} could not be loaded.')
         rows, state = app_data.pull_plan(ops, every, loaded[0]['tools'], method, _svg)
         notes += load_notes
+        suggestion = app_data.scope_suggestion(ops, _library_pairs or [], settings)
+        notes += app_data.suggestion_notes(suggestion, [url], labels)
     elif mode == 'push':
         urls = _known_urls(list(data.get('libraries') or []))
         if not urls:
@@ -414,6 +424,8 @@ def _on_plan(data):
         sources = app_data.push_sources(entries, use_values)
         rows, state = app_data.push_plan(sources, loaded, method, settings, labels, _svg)
         notes += load_notes
+        suggestion = app_data.scope_suggestion(ops, _library_pairs or [], settings)
+        notes += app_data.suggestion_notes(suggestion, urls, labels)
     else:
         urls = _known_urls(list(data.get('libraries') or []))
         if not urls:
@@ -428,7 +440,8 @@ def _on_plan(data):
     _session['plan_id'] += 1
     _session['state'] = state
     _session['document'] = library.document_identity()
-    return {'ok': True, 'plan_id': _session['plan_id'], 'mode': mode, 'rows': rows, 'notes': notes}
+    return {'ok': True, 'plan_id': _session['plan_id'], 'mode': mode, 'rows': rows, 'notes': notes,
+            'suggestion': suggestion}
 
 
 def _on_apply(data):
