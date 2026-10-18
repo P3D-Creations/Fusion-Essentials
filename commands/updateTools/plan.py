@@ -128,12 +128,12 @@ def master_source(lib_json, master_json, cap):
 
 
 def master_option(doc_json, lib_json, masters, cap):
-    """The master-library side of one pull candidate: {'found': False}, or {'found': True, 'url',
-    'index', 'json' (master_source) or None, 'changes', 'refused', 'clamps', 'why'}; 'why' says
-    why the master's presets are not offered (another unit)."""
-    found = matching.master_copy(lib_json, masters)
+    """The master-library side of one pull candidate: {'found': False, 'reason': 'none' |
+    'several'}, or {'found': True, 'url', 'index', 'json' (master_source) or None, 'changes',
+    'refused', 'clamps', 'why'}; 'why' says why the master's presets are not offered."""
+    found, reason = matching.master_copy(lib_json, masters)
     if found is None:
-        return {'found': False}
+        return {'found': False, 'reason': reason}
     out = {'found': True, 'url': found['url'], 'index': found['index'], 'json': None,
            'changes': {}, 'refused': {}, 'clamps': [], 'why': ''}
     if toolrecord.unit_factor(found['json']) != toolrecord.unit_factor(lib_json):

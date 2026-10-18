@@ -90,16 +90,39 @@ def list_libraries(scopes=('hub', 'cloud', 'local')):
     return found, notes
 
 
-def load_library(url_text):
-    """(ToolLibrary, library_json) for a url, or (None, None) when it does not load."""
+#: read_library's why when no library is at the url (as against one that could not be read).
+ABSENT = 'absent'
+
+
+def read_library(url_text):
+    """(ToolLibrary, library_json, why): why is '' when it loaded, ABSENT when no library is at
+    the url (toolLibraryAtURL answers None, or its folder lists no such library), else why not."""
     try:
         lib = tool_libraries().toolLibraryAtURL(_url(url_text))
         if lib is None:
-            return None, None
-        return lib, json.loads(lib.toJson())
+            return None, None, ABSENT
+        return lib, json.loads(lib.toJson()), ''
     except Exception as e:
-        futil.log(f'Tool sync: could not load {url_text} ({e})')
-        return None, None
+        futil.log(f'Tool sync: could not load {url_text} ({type(e).__name__}: {e})')
+        if _not_listed(url_text):
+            return None, None, ABSENT
+        return None, None, f'The library could not be read ({type(e).__name__}: {e}).'
+
+
+def _not_listed(url_text):
+    """True only when the library's folder reads and lists no library at url_text."""
+    folder = str(url_text).rstrip('/').rpartition('/')[0]
+    try:
+        listed = [a.toString() for a in tool_libraries().childAssetURLs(_url(folder))]
+    except Exception:
+        return False
+    return not any(same_url(u, url_text) for u in listed)
+
+
+def load_library(url_text):
+    """(ToolLibrary, library_json) for a url, or (None, None) when it does not load."""
+    lib, data, _why = read_library(url_text)
+    return lib, data
 
 
 def library_tools(library_json):
@@ -180,23 +203,29 @@ def _import_hub(libs, url_text, library_json):
         return False, 'Fusion did not import the library.'
     landed = _safe(lambda: new_url.toString(), str(new_url))
     if not same_url(landed, url_text):
-        return False, (f'Fusion imported the library as {_shown(landed)}, not '
-                       f'{_shown(url_text)}.')
+        wrong = f'Fusion imported the library as {_shown(landed)}, not {_shown(url_text)}.'
+        state, why = _delete_hub(libs, landed)
+        if state == 'gone':
+            return False, f'{wrong} {_shown(landed)} was removed.'
+        return False, f'{wrong} It could not be removed and is still at {_shown(landed)}. {why}'
     return True, ''
 
 
 def _delete_hub(libs, url_text):
-    """(gone, why): deleteAsset, then confirm the library no longer loads."""
+    """(state, why): deleteAsset, then read the url again. state 'gone' (no library there),
+    'there' (it still opens) or 'unknown' (it could not be read - never taken as deleted)."""
     try:
         answered = libs.deleteAsset(_url(url_text))
     except Exception as e:
         answered, error = False, _logged('Fusion did not delete the library.', e)
     else:
         error = '' if answered else 'Fusion did not delete the library.'
-    gone = load_library(url_text)[1] is None
-    if gone:
-        return True, ''
-    return False, error or 'The library still opens after Fusion deleted it.'
+    _lib, data, why = read_library(url_text)
+    if data is not None:
+        return 'there', error or 'The library still opens after Fusion deleted it.'
+    if why == ABSENT:
+        return 'gone', ''
+    return 'unknown', f'Whether the library was deleted could not be read. {why}'
 
 
 def _save_hub_library(url_text, library_json, written_indices):
@@ -207,13 +236,18 @@ def _save_hub_library(url_text, library_json, written_indices):
     library deleted and not restored.
     """
     libs = tool_libraries()
-    _, snapshot = load_library(url_text)
+    _, snapshot, why = read_library(url_text)
     if snapshot is None:
-        return False, ('The hub library could not be read before it was replaced. Nothing was '
-                       'changed.')
-    gone, why = _delete_hub(libs, url_text)
-    if not gone:
+        found = 'No library is at this address.' if why == ABSENT else why
+        return False, ('The hub library could not be read before it was replaced. '
+                       f'{found} Nothing was changed.')
+    state, why = _delete_hub(libs, url_text)
+    if state == 'there':
         return False, f'The hub library could not be replaced. {why} Nothing was changed.'
+    if state == 'unknown':
+        return False, (f'The hub library could not be replaced. {why} It was not imported '
+                       f'again. Select Refresh: if {_shown(url_text)} is no longer listed, update '
+                       'it again from the document.')
     ok, why = False, 'The write stopped before it finished.'
     restored, restore_why = False, 'The restore was not attempted.'
     try:
@@ -240,11 +274,15 @@ def _save_hub_library(url_text, library_json, written_indices):
 
 
 def _restore_hub(libs, url_text, snapshot):
-    """Put the snapshot back at url_text (removing whatever the failed write left). (ok, why)."""
-    if load_library(url_text)[1] is not None:
-        gone, why = _delete_hub(libs, url_text)
-        if not gone:
+    """Put the snapshot back at url_text (removing whatever the failed write left). (ok, why).
+    A url that cannot be read is a stop: the snapshot is imported only where no library is."""
+    _lib, data, why = read_library(url_text)
+    if data is not None:
+        state, why = _delete_hub(libs, url_text)
+        if state != 'gone':
             return False, f'The failed write could not be removed. {why}'
+    elif why != ABSENT:
+        return False, f'The library could not be read before the restore. {why}'
     ok, why = _import_hub(libs, url_text, snapshot)
     if not ok:
         return False, why
@@ -520,14 +558,30 @@ def _guids(lib):
     return [json.loads(lib.item(i).toJson()).get('guid', '') for i in range(lib.count)]
 
 
-def _index_of(lib, guid):
-    """(index, '') of the one document tool with this guid, or (None, why)."""
+def _index_of(lib, guid, op=None):
+    """(index, '') of the document tool with this guid, or (None, why). When several share the
+    guid, the one op uses (any operation, without op) is taken; none or more than one refuses."""
     hits = [i for i, g in enumerate(_guids(lib)) if g == guid]
     if len(hits) == 1:
         return hits[0], ''
     if not hits:
         return None, 'The tool is no longer in the document. Select Preview again.'
-    return None, 'Several document tools have the same ID, so the tool is not changed.'
+    mine = str(_safe(lambda: op.operationId, '')) if op is not None else None
+    used = []
+    for i in hits:
+        try:
+            users = [str(_safe(lambda: u.operationId, '')) for u in
+                     _operations_using(lib, lib.item(i))]
+        except Exception:
+            return None, _SHARED_ID
+        if (mine in users) if mine is not None else users:
+            used.append(i)
+    if len(used) == 1:
+        return used[0], ''
+    return None, _SHARED_ID
+
+
+_SHARED_ID = 'Several document tools have the same ID, so the tool is not changed.'
 
 
 def _surplus(lib, guids_before):
@@ -538,11 +592,16 @@ def _surplus(lib, guids_before):
     return [i for i, g in enumerate(after) if g in extra]
 
 
-def _filed_entry(lib, guids_before, tool_json):
+def _filed_entry(lib, guids_before, tool_json, op=None):
     """(index, '') of the one document tool filed since guids_before that reads as tool_json
-    (guid aside), or (None, why) - found by guid diff and content, never by position."""
+    (guid aside), or (None, why) - found by guid diff and content, never by position. Several
+    such entries resolve to the one op uses, when op is given."""
     hits = [i for i in _surplus(lib, guids_before)
             if same_tool(json.loads(lib.item(i).toJson()), tool_json, ignore_guid=True)]
+    if len(hits) > 1 and op is not None:
+        mine = str(_safe(lambda: op.operationId, ''))
+        hits = [i for i in hits if mine in {str(_safe(lambda: u.operationId, '')) for u in
+                                            _safe(lambda: _operations_using(lib, lib.item(i)), [])}]
     if len(hits) == 1:
         return hits[0], ''
     if not hits:
@@ -918,13 +977,21 @@ def relink_group(cam, ops, tool_json, old_guid):
     The first operation is relinked through createFromJson (relink_preserving); the others are
     linked to the entry that filed (_filed_entry: guid diff and content, never a position), never
     through a second createFromJson. When the first relink fails the others are left unchanged.
-    Afterwards, when every operation moved, the old tool (old_guid) is removed if no operation
-    uses it; every unused brace-guid tool filed on the way is removed (_remove_strays).
+    An operation operationsByTool does not list under the new entry fails (_check_attached).
+    When every operation moved, the old tool is retired BY INDEX (_retire_old: Fusion may file the
+    new entry under the old guid); a retire that cannot be verified fails the group. Every unused
+    brace-guid tool filed on the way is removed (_remove_strays).
     Returns (ok, why, detail); detail: {'path': 'relink', 'attempts', 'operations': [{'operation',
     'ok', 'why', 'restored'}], 'removed_old', 'new_index', 'notes': [sentence], 'strays_removed'}
     """
     lib = cam.documentToolLibrary
     detail = dict(_write_detail(), path='relink')
+    if not ops:
+        return False, 'No operation uses this document tool.', detail
+    old_index, why = _index_of(lib, old_guid, ops[0])
+    if old_index is None:
+        return False, why, detail
+    old_json = json.loads(lib.item(old_index).toJson())
     guids_before = _guids(lib)
     rows, linked, stop = [], None, ''
     for n, op in enumerate(ops):
@@ -942,7 +1009,7 @@ def relink_group(cam, ops, tool_json, old_guid):
         if ok and not _reads_as(op, tool_json):
             ok, why = False, 'The operation reads back a different tool than the one written.'
         if n == 0:
-            linked, find_why = _filed_entry(lib, guids_before, tool_json)
+            linked, find_why = _filed_entry(lib, guids_before, tool_json, op)
             if ok and linked is None:
                 futil.log(f'Tool sync: the new document tool was not found ({find_why})')
                 ok, why = False, 'The new document tool was not found. See the Text Commands window.'
@@ -952,10 +1019,13 @@ def relink_group(cam, ops, tool_json, old_guid):
                                   ignore_guid=True):
             stop = 'Not changed: the new document tool does not read back as written.'
         rows.append({'operation': name, 'ok': ok, 'why': why, 'restored': restored})
+    if linked is not None:
+        _check_attached(lib, linked, ops, rows)
     detail['operations'], detail['new_index'] = rows, linked
     bad = [r for r in rows if not r['ok']]
+    retire_why = ''
     if linked is not None and not bad:
-        _retire_old(cam, old_guid, linked, detail)
+        retire_why = _retire_old(lib, old_guid, old_json, linked, tool_json, detail)
     elif linked is not None:
         detail['notes'].append('The replaced document tool was kept, as the write did not complete.')
     removed, failed = _remove_strays(cam, guids_before)
@@ -968,35 +1038,74 @@ def relink_group(cam, ops, tool_json, old_guid):
                         for w in failed]
     if bad:
         return False, ' '.join(f"{r['operation']}: {r['why']}" for r in bad), detail
+    if retire_why:
+        return False, retire_why, detail
     return True, '', detail
 
 
-def _retire_old(cam, old_guid, new_index, detail):
-    """Remove the replaced document tool when no operation uses it; say why it was kept if not.
-    LIVE CHECK (live check 2): if createFromJson keeps the old guid, the old copy shares it with
-    the new one and is kept here (its removal could not be verified by guid)."""
-    lib = cam.documentToolLibrary
-    hits = [i for i, g in enumerate(_guids(lib)) if old_guid and g == old_guid and i != new_index]
-    if not hits:
-        return
+def _check_attached(lib, linked, ops, rows):
+    """Fail every ok row whose operation operationsByTool does not list under entry `linked`."""
     try:
-        users = _operations_using(lib, lib.item(hits[0]))
-    except Exception:
-        detail['notes'].append('The replaced document tool was kept: which operations use it could '
-                               'not be read.')
-        return
+        users = {str(_safe(lambda: u.operationId, ''))
+                 for u in _operations_using(lib, lib.item(linked))}
+    except Exception as e:
+        users, unread = None, _logged('Which operations use the new document tool could not be '
+                                      'read.', e)
+    for op, row in zip(ops, rows):
+        if not row['ok']:
+            continue
+        if users is None:
+            row.update(ok=False, why=unread)
+        elif str(_safe(lambda: op.operationId, '')) not in users:
+            row.update(ok=False, why='The operation does not use the new document tool after '
+                                     'the change.')
+
+
+_KEPT = 'The operations use the new document tool, but the replaced document tool was kept.'
+
+
+def _retire_old(lib, old_guid, old_json, linked, tool_json, detail):
+    """Remove the replaced document tool BY INDEX once no operation uses it. Returns '' (removed,
+    or kept because other operations use it - a note says so) or why it could not be verified.
+
+    The entry is the one carrying old_guid that is not `linked` and reads exactly as old_json;
+    after lib.remove the guid list must be the old one less that index, and entry `linked` must
+    still read as tool_json.
+    """
+    guids = _guids(lib)
+    hits = [i for i, g in enumerate(guids) if g == old_guid and i != linked]
+    if not hits:
+        return ''
+    same = [i for i in hits if sync.same_value(json.loads(lib.item(i).toJson()), old_json)]
+    if len(same) != 1:
+        return f'{_KEPT} ' + ('It no longer reads as it did before the update.' if not same else
+                              'Several document tools read as it, so which one to remove is not '
+                              'known.')
+    index = same[0]
+    try:
+        users = _operations_using(lib, lib.item(index))
+    except Exception as e:
+        return f"{_KEPT} {_logged('Which operations use it could not be read.', e)}"
     if users:
         n = len(users)
         detail['notes'].append(f"The replaced document tool was kept: {n} other "
                                f"{'operation uses' if n == 1 else 'operations use'} it.")
-        return
-    removed, failed = remove_document_tools(cam, [hits[0]])
-    if removed and not failed:
-        detail['removed_old'] = True
-        detail['notes'].append('The replaced document tool was removed.')
-    else:
-        detail['notes'].append('The replaced document tool could not be removed. '
-                               + ' '.join(f['why'] for f in failed))
+        return ''
+    try:
+        error = '' if lib.remove(index) else 'Fusion did not remove it.'
+    except Exception as e:
+        error = _logged('Fusion did not remove it.', e)
+    after = _guids(lib)
+    if after == guids:
+        return f"{_KEPT} {error or 'It is still in the document after the removal.'}"
+    new_index = linked - 1 if linked > index else linked
+    if after != guids[:index] + guids[index + 1:] or not same_tool(
+            json.loads(lib.item(new_index).toJson()), tool_json, ignore_guid=True):
+        return ('The document tools do not read as expected after the replaced document tool was '
+                'removed. Select Refresh and check the document tools.')
+    detail['removed_old'], detail['new_index'] = True, new_index
+    detail['notes'].append('The replaced document tool was removed.')
+    return ''
 
 
 def tool_changed(ops, plan_json):
@@ -1007,6 +1116,27 @@ def tool_changed(ops, plan_json):
         if not back or not sync.same_value(back, plan_json):
             out.append(_safe(lambda: op.name, ''))
     return out
+
+
+def operation_name(op):
+    return _safe(lambda: op.name, '')
+
+
+def operations_on_tool(cam, ops, tool_json):
+    """[bool] per op: operationsByTool lists it under a document tool that reads as tool_json
+    (guid aside). None when the document tools or their operations cannot be read."""
+    lib = cam.documentToolLibrary
+    on = set()
+    try:
+        for i in range(lib.count):
+            tool = lib.item(i)
+            if same_tool(json.loads(tool.toJson()), tool_json, ignore_guid=True):
+                on |= {str(_safe(lambda: u.operationId, '')) for u in _operations_using(lib, tool)}
+    except Exception as e:
+        futil.log(f'Tool sync: the operations of the new document tool could not be read '
+                  f'({type(e).__name__}: {e})')
+        return None
+    return [str(_safe(lambda: op.operationId, '')) in on for op in ops]
 
 
 def replace_tool(cam, ops, tool_json, plan_json):
@@ -1049,7 +1179,7 @@ def operation_tool_index(cam, op):
     if tool is None:
         return None, f"Operation {_safe(lambda: op.name, '')} has no tool."
     guid = json.loads(tool.toJson()).get('guid', '')
-    return _index_of(cam.documentToolLibrary, guid)
+    return _index_of(cam.documentToolLibrary, guid, op)
 
 
 def write_operation_tool(cam, op, tool_json, preset_name=None):

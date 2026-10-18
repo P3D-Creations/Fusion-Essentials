@@ -667,20 +667,42 @@ def _apply_clean(data, state, results):
     if not targets:
         return
     before = cam.documentToolLibrary.count
+    _begin_write()
     try:
         removed, failed = remove(cam, [t['index'] for t in targets])
     except Exception as e:
         futil.log(f'{CMD_NAME}: remove_document_tools raised\n' + traceback.format_exc())
-        removed, failed = [], [{'index': t['index'], 'guid': t['guid'], 'name': t['name'],
-                                'why': f'The tool could not be removed ({type(e).__name__}: {e}). '
-                                       'See the Text Commands window.'}
-                               for t in targets]
+        removed, failed = _removed_after_raise(cam, targets, e)
     results += app_data.clean_results(targets, removed, failed)
     after = cam.documentToolLibrary.count
     if before - after != len(removed or ()):
         results.append(app_data.result_line('', 'failed', f'The document tool library holds '
                                             f'{after} tools after the removal; '
                                             f'{before - len(removed or ())} were expected.'))
+
+
+def _removed_after_raise(cam, targets, error):
+    """(removed, failed) in remove_document_tools' shape, read back from the document tools
+    after the removal raised: a target whose guid is gone was removed."""
+    stopped = f'the removal stopped ({type(error).__name__}: {error}).'
+    try:
+        now = {t.get('guid', '') for _i, t in _document_tool_list(cam)}
+    except Exception:
+        futil.log(f'{CMD_NAME}: the document tools could not be read after the removal\n'
+                  + traceback.format_exc())
+        now = None
+    removed, failed = [], []
+    for t in targets:
+        line = {'index': t['index'], 'guid': t['guid'], 'name': t['name']}
+        if now is None:
+            failed.append(dict(line, why=f'Not known whether this tool was removed: {stopped} The '
+                                         'document tools could not be read again. Select Preview '
+                                         'again. See the Text Commands window.'))
+        elif t['guid'] not in now:
+            removed.append(line)
+        else:
+            failed.append(dict(line, why=f'Not removed: {stopped} See the Text Commands window.'))
+    return removed, failed
 
 
 def _apply_dedupe(data, state, results):
@@ -695,6 +717,7 @@ def _apply_dedupe(data, state, results):
     if not decisions:
         return
     rows = [state['rows'][row_id]['row'] for row_id in decisions]
+    _begin_write()
     try:
         report = apply_dedupe(cam, rows, decisions)
     except Exception as e:
@@ -723,8 +746,10 @@ def _apply_preset(data, state, results):
         results.append(app_data.result_line('preset', 'failed', app_data.sentence(refusal), None,
                                             target))
         return
+    cam = _cam_or_refuse()
+    _begin_write()
     try:
-        ok, why, detail = library.write_operation_tool(_cam_or_refuse(), op, new_json,
+        ok, why, detail = library.write_operation_tool(cam, op, new_json,
                                                        preset_name=result.get('name', ''))
     except Exception as e:
         futil.log(f'{CMD_NAME}: the preset write raised\n' + traceback.format_exc())
@@ -767,7 +792,6 @@ def _on_apply(data):
         raise app_data.PageError('The active document changed since the preview. Activate it '
                                  'again, or select Preview again.')
     mode = state['mode']
-    _session['state'] = None        # the plan's JSON is stale once anything is written
     results = []                    # each applier appends as it goes, so a raise keeps the record
     try:
         _APPLIERS[mode](data, state, results)
@@ -790,6 +814,12 @@ def _on_apply(data):
     if mode == 'preset' and any(r['status'] == 'done' for r in results):
         reply['next'] = {'mode': 'push', 'operation_ids': [state['op_id']]}
     return reply
+
+
+def _begin_write():
+    """Drop the plan: its JSON is stale once anything is written. Each applier calls this right
+    before its first write, so a refusal before any write keeps the preview applicable."""
+    _session['state'] = None
 
 
 def _on_cancel(_data):
@@ -839,13 +869,15 @@ def _relink(writes, results):
         found = _present(ops_by_id, write, write['ref'], results)
         if not found:
             continue
+        ops = [op for _l, op in found]
+        cam = _cam_or_refuse()
+        _begin_write()
         try:
-            _ok, why, detail = library.replace_tool(_cam_or_refuse(), [op for _l, op in found],
-                                                    write['tool'], write['before'])
+            ok, why, detail = library.replace_tool(cam, ops, write['tool'], write['before'])
         except Exception as e:
             futil.log(f'{CMD_NAME}: replace_tool raised\n' + traceback.format_exc())
-            why, detail = (f'The tool could not be replaced ({type(e).__name__}: {e}). See the '
-                           'Text Commands window.'), {}
+            ok, why = False, ''
+            detail = {'operations': _moved_after_raise(cam, ops, write['tool'], e)}
         per_op = list((detail or {}).get('operations') or ())      # in the order ops were given
         group_notes = {'notes': (detail or {}).get('notes') or ()}
         for n, (line, _op) in enumerate(found):
@@ -860,6 +892,30 @@ def _relink(writes, results):
                 good, text = False, _message('', row['why'], group_notes if n == 0 else None)
             results.append(app_data.result_line(write['row'], 'done' if good else 'failed', text,
                                                 write['ref'], line['name']))
+        if not ok and why and per_op and all(r['ok'] for r in per_op):
+            results.append(app_data.result_line(write['row'], 'failed', app_data.sentence(why),
+                                                write['ref'],
+                                                toolrecord.summarize(write['before'])['name']))
+
+
+def _moved_after_raise(cam, ops, tool_json, error):
+    """Per-operation rows in relink_group's shape, all failed, after a document write raised:
+    an operation operationsByTool lists under a tool that reads as tool_json was moved."""
+    stopped = (f'The update stopped ({type(error).__name__}: {error}). See the Text Commands '
+               'window.')
+    moved = library.operations_on_tool(cam, ops, tool_json)
+    rows = []
+    for n, op in enumerate(ops):
+        if moved is None:
+            why = (f'Not known whether this operation was moved: the operations of the new '
+                   f'document tool could not be read. {stopped}')
+        elif moved[n]:
+            why = f'Moved to the new document tool, but not verified. {stopped}'
+        else:
+            why = f'Not changed. {stopped}'
+        rows.append({'operation': library.operation_name(op), 'ok': False, 'why': why,
+                     'restored': []})
+    return rows
 
 
 def _update_document_tools(documents, results):
@@ -871,14 +927,16 @@ def _update_document_tools(documents, results):
         if not found:
             continue
         target = toolrecord.summarize(doc['before'])['name']
+        ops = [op for _l, op in found]
+        cam = _cam_or_refuse()
+        _begin_write()
         try:
-            ok, why, detail = library.write_planned_tool(_cam_or_refuse(), [op for _l, op in found],
-                                                         doc['tool'], doc['before'])
+            ok, why, detail = library.write_planned_tool(cam, ops, doc['tool'], doc['before'])
         except Exception as e:
             futil.log(f'{CMD_NAME}: write_planned_tool raised\n' + traceback.format_exc())
-            ok, why, detail = False, (f'The document tool could not be updated '
-                                      f'({type(e).__name__}: {e}). See the Text Commands '
-                                      'window.'), {}
+            ok, detail = False, {}
+            why = ' '.join(f"{r['operation']}: {r['why']}"
+                           for r in _moved_after_raise(cam, ops, doc['tool'], e))
         results.append(app_data.result_line(
             doc['row'], 'done' if ok else 'failed',
             _message('Document tool preset updated.' if ok else '', why, detail),
@@ -895,6 +953,7 @@ def _write_library(url, writes):
     merged, indices, results = app_data.merge_library_writes(stored, writes)
     if not indices:
         return results
+    _begin_write()
     try:
         ok, why = library.save_library(url, merged, indices)
     except Exception as e:

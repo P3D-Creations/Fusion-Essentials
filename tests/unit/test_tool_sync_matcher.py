@@ -103,6 +103,11 @@ class TestVendors:
             assert matching.compare_vendors(a, b) == 'equal', (a, b)
         assert score(mk(vendor='Datron'), mk(guid='lib', vendor='DATRON Dynamics'))['tier'] == 'certain'
 
+    def test_a_shared_word_with_other_added_words_is_only_similar(self):
+        for a, b in (('Union Tool', 'Union Butterfield'), ('Precision', 'Precision Twist Drill'),
+                     ('Precision Twist Drill', 'Precision')):
+            assert matching.compare_vendors(a, b) == 'similar', (a, b)
+
     def test_a_typo_still_matches_but_only_as_likely(self):
         assert matching.compare_vendors('Fraisa', 'Friasa') == 'similar'
         r = score(mk(vendor='Fraisa'), mk(guid='lib', vendor='Friasa'))
@@ -197,14 +202,19 @@ def _machine_copy(cap):
 class TestMasterChain:
     def test_the_master_copy_is_found_by_product_id_and_geometry(self):
         masters = [{'url': MASTER, 'tools': [(3, mk(guid='master-1')), (4, mk(guid='m2', dc=8.0))]}]
-        found = matching.master_copy(_machine_copy(18000), masters)
-        assert (found['url'], found['index']) == (MASTER, 3)
+        found, reason = matching.master_copy(_machine_copy(18000), masters)
+        assert (found['url'], found['index'], reason) == (MASTER, 3, '')
 
-    def test_no_master_copy_when_none_or_two_match(self):
+    def test_no_master_copy_when_none_or_two_match_and_the_page_says_which(self):
         other_vendor = [{'url': MASTER, 'tools': [(0, mk(guid='m', vendor='Harvey Tool'))]}]
         twice = [{'url': MASTER, 'tools': [(0, mk(guid='m1')), (1, mk(guid='m2'))]}]
-        assert matching.master_copy(_machine_copy(18000), other_vendor) is None
-        assert matching.master_copy(_machine_copy(18000), twice) is None
+        assert matching.master_copy(_machine_copy(18000), other_vendor) == (None, 'none')
+        assert matching.master_copy(_machine_copy(18000), twice) == (None, 'several')
+        for masters, line in ((other_vendor, 'No master copy found in the master libraries.'),
+                              (twice, 'More than one master copy matches.')):
+            option = plan.master_option(mk(), _machine_copy(18000), masters, None)
+            view = app_data._master_view(option, MASTER, None, False)
+            assert view['lines'][0] == line and view['available'] is False
 
     def test_master_presets_limited_again_keep_the_chip_load(self):
         # The copy was limited to 18000 rpm; the machine now allows 24000: the master's ideal

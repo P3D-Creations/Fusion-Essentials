@@ -794,14 +794,16 @@ class TestPreset:
                                           new_name=new_name)
         return result, app_data.preset_view(result, self.OP, tool_json, _svg, requested)
 
-    def test_fields_read_with_fusion_labels_in_the_tool_unit(self):
+    def test_fields_read_with_fusion_labels_in_the_tool_unit(self, capsys):
         assert app_data.preset_field('v_f', True) == ('Cutting feedrate', 'in/min')
         assert app_data.preset_field('preset Slotting / n', False) == ('Spindle speed', 'rpm')
         assert app_data.preset_field('tool_feedPerTooth', False) == ('Feed per tooth', 'mm')
         assert app_data.preset_field('tool_feedRetract', False) == ('Retract feedrate', 'mm/min')
         assert app_data.preset_field('expressions.tool_feedPlunge', True) == \
             ('Plunge feedrate (expression)', '')
-        assert app_data.preset_field('mystery', True) == ('mystery', '')
+        assert "'expressions.tool_feedPlunge'" not in capsys.readouterr().out
+        assert app_data.preset_field('tool_mystery', True) == ('Cutting value', '')
+        assert "no label for the field 'tool_mystery'" in capsys.readouterr().out
 
     def test_an_update_shows_the_engines_labels_for_changed_keys_only(self):
         _result, view = self._view('update', values={'tool_spindleSpeed': 8000.0})
