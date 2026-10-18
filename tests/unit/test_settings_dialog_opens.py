@@ -21,6 +21,7 @@ import json
 import os
 import sys
 import types
+from unittest.mock import Mock
 
 import pytest
 
@@ -192,6 +193,7 @@ class FakeInputs:
 class FakeArgs:
     def __init__(self, inputs):
         self.command = types.SimpleNamespace(commandInputs=inputs, inputChanged=object(),
+                                             destroy=object(),
                                              setDialogInitialSize=lambda w, h: True,
                                              setDialogMinimumSize=lambda w, h: True)
 
@@ -452,3 +454,74 @@ class TestSettingsReadsAndWrites:
 
         block = _read(addin)['GTF_Fusion-Essentials-P3D_NotThere']
         assert block['settings']['k']['default'] is True
+
+
+class FakeCommandModule:
+    """A command module's start/stop pair, either of which can raise."""
+
+    def __init__(self, name, start_error='', stop_error=''):
+        self.CMD_ID, self.CMD_NAME = f'X_{name}', name
+        self.start_error, self.stop_error = start_error, stop_error
+        self.calls = []
+
+    def start(self):
+        self.calls.append('start')
+        if self.start_error:
+            raise RuntimeError(self.start_error)
+
+    def stop(self):
+        self.calls.append('stop')
+        if self.stop_error:
+            raise RuntimeError(self.stop_error)
+
+
+@pytest.fixture
+def lifecycle(addin, monkeypatch):
+    """settings.entry with its own UI mock and an empty running list, so no call leaks across tests."""
+    monkeypatch.setattr(addin.entry, 'ui', Mock())
+    monkeypatch.setattr(addin.entry, 'running_commands', [])
+    return addin
+
+
+class TestStartAndStopEachCommandOnItsOwn:
+    def test_a_command_that_fails_to_start_does_not_stop_the_rest(self, lifecycle):
+        first, bad, last = (FakeCommandModule('First'), FakeCommandModule('Bad', 'no icon'),
+                            FakeCommandModule('Last'))
+        failed = lifecycle.entry.start_each([first, bad, last])
+        assert failed == [('Bad', 'RuntimeError: no icon')]
+        assert bad.calls == ['start', 'stop'] and last.calls == ['start']
+        assert lifecycle.entry.running_commands == [first, last]
+
+    def test_a_command_that_fails_to_stop_does_not_leave_the_rest_registered(self, lifecycle):
+        bad, last = FakeCommandModule('Bad', stop_error='busy'), FakeCommandModule('Last')
+        assert lifecycle.entry.stop_each([bad, last]) == [('Bad', 'RuntimeError: busy')]
+        assert last.calls == ['stop']
+
+    def test_start_names_the_command_that_did_not_start(self, lifecycle):
+        bad = FakeCommandModule('Bad', 'no icon')
+        lifecycle.shared_state.save_settings('FEATURE_ENABLEMENT', {
+            bad.CMD_ID: {'type': 'checkbox', 'label': 'Enable Bad', 'default': True}})
+        lifecycle.entry.start([bad])
+        message = lifecycle.entry.ui.messageBox.call_args[0][0]
+        assert '- Bad: RuntimeError: no icon' in message and message.endswith('details.')
+
+    def test_start_reuses_a_definition_a_failed_stop_left_behind(self, lifecycle):
+        definitions = lifecycle.entry.ui.commandDefinitions
+        definitions.itemById.return_value = Mock(name='left behind')
+        definitions.addButtonDefinition.side_effect = RuntimeError('already exists')
+        lifecycle.entry.start([])
+        definitions.addButtonDefinition.assert_not_called()
+        assert not lifecycle.entry.ui.messageBox.called
+
+
+class TestDialogHandlers:
+    def test_closing_the_dialog_releases_its_handlers(self, addin, monkeypatch):
+        kept = addin.entry.local_handlers
+        monkeypatch.setattr(addin.entry.futil, 'add_handler',
+                            lambda event, callback, local_handlers=None, **k: local_handlers.append(callback))
+        kept.clear()
+        for _opening in range(3):
+            addin.entry.command_created(FakeArgs(FakeInputs()))
+            assert kept == [addin.entry.input_changed_handler, addin.entry.command_destroy]
+            addin.entry.command_destroy(None)
+            assert kept == []

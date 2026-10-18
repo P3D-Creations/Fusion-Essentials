@@ -5,7 +5,10 @@
 
 The network and file work lives in updater.py (pure, tested). This module is the Fusion wiring:
     - the check, download and unpack run on a WORKER thread, so Fusion never waits on the network;
-    - the result comes back through a custom event, because only the main thread may show UI;
+    - the result comes back through a custom event, because only the main thread may show UI or
+      log: the worker never calls futil.log or app.log, it hands its messages back with the result;
+    - one lock file covers a check and an install, so two checks never stage into one folder;
+    - the last-check time is saved only when a check finished, so a failed one is retried;
     - nothing is ever installed without the user's say-so unless they chose "Install automatically";
     - a startup check is quiet when there is nothing to do; the button always reports its result.
 
@@ -55,6 +58,7 @@ shared_state.load_settings_init(CMD_ID, CMD_NAME, DEFAULT_SETTINGS, ICON_FOLDER)
 #: A startup check runs at most this often; the button ignores it.
 CHECK_EVERY_S = 12 * 3600
 STATE_FILE = os.path.join(shared_state.get_settings_directory(), 'UpdateState.json')
+LOCK_FILE = os.path.join(shared_state.get_settings_directory(), 'UpdateCheck.lock')
 
 #: <addin root> - this file is <root>/commands/autoUpdate/entry.py.
 ADDIN_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -62,6 +66,10 @@ ADDIN_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__f
 _EVENT_ID = f'{CMD_ID}_result'
 _custom_event = None
 local_handlers = []
+#: Handlers of one button click's command; released when that command is destroyed.
+_click_handlers = []
+#: Messages a worker could not hand back with a result; logged on the next main-thread call.
+_pending_logs = []
 
 
 # --------------------------------------------------------------------------------------------- #
@@ -95,19 +103,38 @@ def stop():
     except Exception:
         pass
     local_handlers.clear()
+    _click_handlers.clear()
 
 
 # --------------------------------------------------------------------------------------------- #
-# The check (worker thread)
+# The check (worker thread: no futil.log, app.log or other adsk call here)
 # --------------------------------------------------------------------------------------------- #
 def _check(manual):
+    _flush_pending_logs()
     threading.Thread(target=_worker, args=(manual,), daemon=True, name='FE-UpdateCheck').start()
 
 
 def _worker(manual):
-    result = {'manual': manual}
+    result = {'manual': manual, 'logs': []}
     try:
-        _save_state(last_check=time.time())
+        with updater.exclusive(LOCK_FILE) as held:
+            if held:
+                run_check(result, manual)
+            else:
+                result['kind'] = 'busy'
+    except OSError as e:
+        result.update(kind='error', error=f'the update lock {LOCK_FILE} could not be taken ({e})')
+    try:
+        app.fireCustomEvent(_EVENT_ID, json.dumps(result))
+    except Exception:
+        message = f'{CMD_NAME}: the update check result could not be delivered: {result}'
+        print(message)
+        _pending_logs.append(message)
+
+
+def run_check(result, manual, now=time.time):
+    """Fill 'result' with one check's outcome; last_check is saved only when the check finished."""
+    try:
         local = updater.installed_version(ADDIN_ROOT)
         release = updater.latest_release()
         result['local'] = local
@@ -121,18 +148,24 @@ def _worker(manual):
             blocker = updater.self_update_blocker(ADDIN_ROOT)
             if blocker:
                 result['blocker'] = blocker
-            elif not manual and _load_state().get('skipped') == release['version']:
+            elif not manual and updater.load_state(STATE_FILE).get('skipped') == release['version']:
                 result['kind'] = 'skipped'
             else:
                 updater.stage(updater.http_get(release['zip_url']), ADDIN_ROOT)
                 result['staged'] = True
     except Exception as e:
         result.update(kind='error', error=str(e))
-        futil.log(f'{CMD_NAME}: check failed\n' + traceback.format_exc())
-    try:
-        app.fireCustomEvent(_EVENT_ID, json.dumps(result))
-    except Exception:
-        futil.log(f'{CMD_NAME}: could not report the result: {result}')
+        result['logs'].append(f'{CMD_NAME}: check failed\n' + traceback.format_exc())
+        return result
+    problem = updater.save_state(STATE_FILE, last_check=now())
+    if problem:
+        result['logs'].append(f'{CMD_NAME}: {problem}')
+    return result
+
+
+def _flush_pending_logs():
+    while _pending_logs:
+        futil.log(_pending_logs.pop(0), force_console=True)
 
 
 # --------------------------------------------------------------------------------------------- #
@@ -140,7 +173,10 @@ def _worker(manual):
 # --------------------------------------------------------------------------------------------- #
 def _on_result(args: adsk.core.CustomEventArgs):
     try:
+        _flush_pending_logs()
         result = json.loads(args.additionalInfo or '{}')
+        for line in result.get('logs') or []:
+            futil.log(line)
         manual, kind = result.get('manual', False), result.get('kind')
         title = 'Fusion-Essentials updates'
         local = result.get('local') or 'unknown'
@@ -157,6 +193,8 @@ def _on_result(args: adsk.core.CustomEventArgs):
             message = 'No Fusion-Essentials releases have been published yet.'
         elif kind == 'skipped':
             message = f"Fusion-Essentials {result.get('version')} was skipped earlier."
+        elif kind == 'busy':
+            message = 'An update check or install is already running. Try again in a moment.'
         else:
             message = f"Could not check for updates: {result.get('error', 'unknown error')}"
 
@@ -185,20 +223,42 @@ def _offer_install(result, title):
         return
     if answer == adsk.core.DialogResults.DialogCancel:
         _save_state(skipped=version)
-    _discard_staging()
+    try:
+        with updater.exclusive(LOCK_FILE) as held:
+            if held:                    # a running check is about to replace the staging anyway
+                _discard_staging()
+    except OSError:
+        futil.log(f'{CMD_NAME}: the staged download was kept; the update lock was unavailable.')
 
 
 def _install(version, title, announce):
     try:
-        previous = updater.swap_in(ADDIN_ROOT)
-        message = (f'Fusion-Essentials {version} is installed. Restart Fusion (or click Reload All '
-                   f'Add-ins) to start using it. The previous version was kept at {previous}.')
-    except Exception as e:
-        _discard_staging()
-        message = f'Fusion-Essentials {version} could not be installed ({e}). Nothing was changed.'
+        with updater.exclusive(LOCK_FILE) as held:
+            message = install_message(version, held)
+    except OSError as e:
+        message = (f'Fusion-Essentials {version} was not installed: the update lock {LOCK_FILE} '
+                   f'could not be taken ({e}). Nothing was changed.')
     futil.log(f'{CMD_NAME}: {message}', force_console=True)
     if announce:
         ui.messageBox(message, title)
+
+
+def install_message(version, held):
+    """Swap the staged release in (when the lock is held) and say exactly what happened."""
+    if not held:
+        return (f'Fusion-Essentials {version} was not installed: an update check is running. '
+                'Nothing was changed. Try again in a moment.')
+    try:
+        previous = updater.swap_in(ADDIN_ROOT)
+    except updater.InstallError as e:
+        _discard_staging()
+        return f'Fusion-Essentials {version} was not installed. {e}'
+    except Exception as e:
+        _discard_staging()
+        return (f'Fusion-Essentials {version} was not installed ({type(e).__name__}: {e}). Check '
+                f'the add-in folder {ADDIN_ROOT}.')
+    return (f'Fusion-Essentials {version} is installed. Restart Fusion (or click Reload All '
+            f'Add-ins) to start using it. The replaced version was kept at {previous}.')
 
 
 def _discard_staging():
@@ -212,7 +272,9 @@ def _discard_staging():
 def _button_created(args: adsk.core.CommandCreatedEventArgs):
     # No inputs, so Fusion runs it on the click; the check reports back through the custom event.
     futil.add_handler(args.command.execute, lambda _a: _check(manual=True),
-                      local_handlers=local_handlers)
+                      local_handlers=_click_handlers)
+    futil.add_handler(args.command.destroy, lambda _a: _click_handlers.clear(),
+                      local_handlers=_click_handlers)
 
 
 # --------------------------------------------------------------------------------------------- #
@@ -225,24 +287,12 @@ def _mode():
         return MODE_ASK
 
 
-def _load_state():
-    try:
-        with open(STATE_FILE, encoding='utf-8') as f:
-            state = json.load(f)
-        return state if isinstance(state, dict) else {}
-    except (OSError, ValueError):
-        return {}
-
-
 def _save_state(**changes):
-    state = _load_state()
-    state.update(changes)
-    try:
-        with open(STATE_FILE, 'w', encoding='utf-8') as f:
-            json.dump(state, f, indent=2)
-    except OSError:
-        futil.log(f'{CMD_NAME}: could not write {STATE_FILE}')
+    """Main thread only: write the state file and log a failure."""
+    problem = updater.save_state(STATE_FILE, **changes)
+    if problem:
+        futil.log(f'{CMD_NAME}: {problem}')
 
 
 def _due():
-    return time.time() - float(_load_state().get('last_check') or 0) >= CHECK_EVERY_S
+    return updater.is_due(updater.load_state(STATE_FILE), CHECK_EVERY_S, time.time())

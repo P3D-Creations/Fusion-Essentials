@@ -76,13 +76,20 @@ reload_handlers = []
 _rows = []
 
 
+def _button_definition(cmd_id, name, description, icon_folder):
+    """The command definition 'cmd_id', created only when a stopped run did not leave one behind."""
+    definitions = ui.commandDefinitions
+    return definitions.itemById(cmd_id) or definitions.addButtonDefinition(
+        cmd_id, name, description, icon_folder)
+
+
 def start():
-    cmd_def = ui.commandDefinitions.addButtonDefinition(CMD_ID, CMD_NAME, CMD_Description, ICON_FOLDER)
+    cmd_def = _button_definition(CMD_ID, CMD_NAME, CMD_Description, ICON_FOLDER)
     futil.add_handler(cmd_def.commandCreated, command_created)
     # Add-in Manager is workspace-agnostic: place it in Design AND Manufacture.
     genPanels.add_command_control(cmd_def, is_promoted=IS_PROMOTED, cam=True)
 
-    reload_def = ui.commandDefinitions.addButtonDefinition(
+    reload_def = _button_definition(
         RELOAD_CMD_ID, RELOAD_CMD_NAME, RELOAD_CMD_Description, RELOAD_ICON_FOLDER)
     futil.add_handler(reload_def.commandCreated, reload_all_created)
     genPanels.add_command_control(reload_def, is_promoted=RELOAD_IS_PROMOTED, cam=True,
@@ -91,10 +98,13 @@ def start():
 
 def stop():
     for cmd_id in (RELOAD_CMD_ID, CMD_ID):
-        genPanels.remove_command_control(cmd_id, cam=True)
-        command_definition = ui.commandDefinitions.itemById(cmd_id)
-        if command_definition:
-            command_definition.deleteMe()
+        try:
+            genPanels.remove_command_control(cmd_id, cam=True)
+            command_definition = ui.commandDefinitions.itemById(cmd_id)
+            if command_definition:
+                command_definition.deleteMe()
+        except Exception:
+            futil.handle_error(f'{CMD_NAME}.stop({cmd_id})')
 
 
 # ---------------------------------------------------------------------------
@@ -423,8 +433,8 @@ def command_execute(args: adsk.core.CommandEventArgs):
 
 
 def command_destroy(args: adsk.core.CommandEventArgs):
-    global local_handlers, _rows
-    local_handlers = []
+    global _rows
+    local_handlers.clear()
     _rows = []
 
 
@@ -439,6 +449,9 @@ def _reload_all_now() -> str:
     the returned line is the headline only.
     """
     result = _reload.reload_all(_all_scripts(), _fusion_essentials_folder(), include_self=True)
+    if result.get('busy'):
+        futil.log(f'{CMD_NAME}: {_reload.BUSY_MESSAGE}', force_console=True)
+        return f'Reload all: {_reload.BUSY_MESSAGE}'
 
     parts = []
     if result['reloaded']:
@@ -497,8 +510,7 @@ def reload_all_execute(args: adsk.core.CommandEventArgs):
 
 
 def reload_all_destroy(args: adsk.core.CommandEventArgs):
-    global reload_handlers
-    reload_handlers = []
+    reload_handlers.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -531,7 +543,7 @@ def _live_entries(scan_roots):
             'path': path,
             'is_running': _safe(lambda: script.isRunning, False),
             'run_on_startup': _safe(lambda: script.isRunOnStartup, False),
-            'is_self': _norm_path(path) == _norm_path(_fusion_essentials_folder()),
+            'is_self': _reload.is_self_folder(path, _fusion_essentials_folder()),
             'kind': classification.kind,
             'classification': classification,
         })
@@ -542,10 +554,6 @@ def _script_path(script):
     """A representative path for classification: the folder, else the manifest/entry path."""
     folder = _safe(lambda: script.folder, '')
     return folder or _safe(lambda: script.id, '')
-
-
-def _norm_path(path):
-    return (path or '').replace('\\', '/').rstrip('/').lower()
 
 
 def _fusion_essentials_folder():

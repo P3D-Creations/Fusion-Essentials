@@ -49,8 +49,8 @@ class FakeScript:
     """A Script whose run()/stop() return value and isRunning lag are set per test."""
 
     def __init__(self, running=False, run_returns=True, stop_returns=True, starts=True,
-                 stops=True, lag_reads=0):
-        self.name, self.folder = 'Dev', '/nowhere/Dev'
+                 stops=True, lag_reads=0, name='Dev', folder='/nowhere/Dev', id=None, on_stop=None):
+        self.name, self.folder, self.id, self._on_stop = name, folder, id or folder, on_stop
         self._running, self._run_returns, self._stop_returns = running, run_returns, stop_returns
         self._starts, self._stops, self._lag = starts, stops, lag_reads
         self._pending = None
@@ -73,6 +73,8 @@ class FakeScript:
 
     def stop(self):
         self.calls.append('stop')
+        if self._on_stop:
+            self._on_stop()
         if self._stops:
             self._pending = False
         return self._stop_returns
@@ -123,3 +125,97 @@ def test_purge_matches_a_symlinked_addins_real_path(reload, tmp_path):
     sys.modules['fe_link_probe_mod'] = fake
     assert reload.purge_modules_under(str(link)) == 1
     assert 'fe_link_probe_mod' not in sys.modules
+
+
+def _fake_module(monkeypatch, name, file):
+    module = types.ModuleType(name)
+    module.__file__ = file
+    monkeypatch.setitem(sys.modules, name, module)
+
+
+def test_a_purge_never_removes_this_add_ins_own_modules(reload, tmp_path, monkeypatch):
+    # Purging a folder that holds Fusion-Essentials (or links to it) must keep the running code.
+    monkeypatch.setattr(reload, 'SELF_ROOT', str(tmp_path / 'FE'))
+    _fake_module(monkeypatch, 'fe_probe_self', str(tmp_path / 'FE' / 'commands' / 'x.py'))
+    _fake_module(monkeypatch, 'fe_probe_other', str(tmp_path / 'Other' / 'y.py'))
+    assert reload.purge_modules_under(str(tmp_path)) == 1
+    assert 'fe_probe_self' in sys.modules and 'fe_probe_other' not in sys.modules
+    assert reload.purge_modules_under(str(tmp_path), allow_self=True) == 1
+    assert 'fe_probe_self' not in sys.modules
+
+
+def test_reload_all_defers_self_reached_through_a_link(reload, tmp_path, monkeypatch):
+    real = tmp_path / 'Fusion-Essentials'
+    real.mkdir()
+    link = tmp_path / 'AddIns-link'
+    link.symlink_to(real)
+    deferred = []
+    monkeypatch.setattr(reload, '_schedule_self_reload', lambda folder: deferred.append(folder) or True)
+    self_row = FakeScript(running=True, name='Fusion-Essentials', folder=str(link))
+    other = FakeScript(running=True, name='Other', folder=str(tmp_path / 'Other'))
+
+    result = reload.reload_all([self_row, other], str(real), scan_roots={})
+
+    assert self_row.calls == []                     # never stopped or purged inline
+    assert other.calls == ['stop', 'run']
+    assert result['self_deferred'] is True and deferred == [str(real)]
+
+
+def test_reload_all_skips_shipped_add_ins_without_stopping_them(reload):
+    shipped = FakeScript(running=True, name='parts4cad', folder='',
+                         id='_INTERNAL_ADDINS_PATH_/parts4cad/parts4cad.py')
+    user = FakeScript(running=True, name='Mine', folder='/Users/me/Mine')
+
+    result = reload.reload_all([shipped, user], '/elsewhere/Fusion-Essentials', scan_roots={})
+
+    assert shipped.calls == [] and result['skipped'] == ['parts4cad']
+    assert user.calls == ['stop', 'run'] and result['reloaded'] == ['Mine: reloaded']
+
+
+def test_a_click_that_arrives_mid_reload_is_refused(reload):
+    # wait_running pumps events, so a second action can arrive while the first is running.
+    other = FakeScript(running=True, name='Other')
+    inner = []
+    first = FakeScript(running=True, on_stop=lambda: inner.append(reload.reload_script(other)))
+
+    ok, _message = reload.reload_script(first)
+
+    assert ok is True
+    assert inner == [(False, reload.BUSY_MESSAGE)] and other.calls == []
+    assert reload.reload_all([first], '/x', scan_roots={})['busy'] is False
+
+
+def test_a_self_restart_that_does_not_start_again_is_reported(reload):
+    script = FakeScript(running=True, starts=False, run_returns=False, name='Fusion-Essentials')
+    ok, message = reload.restart_self('/x/FE', find=lambda folder: (script, ''), settle_s=0.1)
+    assert ok is False and 'did not start again' in message
+    assert script.calls == ['stop', 'run']
+
+
+def test_a_self_restart_whose_stop_fails_never_runs_it(reload):
+    script = FakeScript(running=True, stops=False, name='Fusion-Essentials')
+    ok, message = reload.restart_self('/x/FE', find=lambda folder: (script, ''), settle_s=0.1)
+    assert ok is False and 'did not stop' in message
+    assert script.calls == ['stop']
+
+
+def test_a_self_restart_that_comes_back_is_confirmed(reload):
+    script = FakeScript(running=True, name='Fusion-Essentials')
+    assert reload.restart_self('/x/FE', find=lambda folder: (script, ''), settle_s=0.1) == (
+        True, 'Fusion-Essentials restarted.')
+
+
+def test_a_second_restart_request_does_not_schedule_a_second_restart(reload, monkeypatch):
+    timers = []
+
+    class Timer:
+        def __init__(self, delay, fire):
+            timers.append(fire)
+
+        def start(self):
+            pass
+    monkeypatch.setattr(reload.threading, 'Timer', Timer)
+    monkeypatch.setattr(reload, '_self_reload_pending', False)
+    assert reload._schedule_self_reload('/x/FE') is True
+    assert reload._schedule_self_reload('/x/FE') is True
+    assert len(timers) == 1

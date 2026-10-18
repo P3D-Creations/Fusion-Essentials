@@ -21,6 +21,8 @@ import types
 
 import pytest
 
+from test_addin_actions import FakeScript, reload  # noqa: F401  (the real reload module fixture)
+
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 _DIR = os.path.join(REPO_ROOT, 'commands', 'addinManager')
 _PKG = 'feaddinmgr'
@@ -48,20 +50,9 @@ def classify():
 
 
 @pytest.fixture
-def is_reloadable(classify):
-    """reload.is_reloadable, lifted out of a module that imports adsk.
-
-    reload.py needs the live add-in host, so the predicate is exercised through the same pure
-    classify call it delegates to - the composition is one line and pinned by source below.
-    """
-    def predicate(path, location=None, scan_roots=None):
-        return not classify.is_shipped(classify.classify(path, location, scan_roots).kind)
-    return predicate
-
-
-def _reload_source():
-    with open(os.path.join(_DIR, 'reload.py'), 'r', encoding='utf-8') as handle:
-        return handle.read()
+def is_reloadable(reload):
+    """The real reload.is_reloadable, loaded over the mock adsk host (test_addin_actions)."""
+    return reload.is_reloadable
 
 
 class TestShippedAddinsAreNotReloaded:
@@ -93,10 +84,15 @@ class TestShippedAddinsAreNotReloaded:
         path = os.path.join(roots['addins'], 'MoxaSerial')
         assert is_reloadable(path, scan_roots=roots) is True
 
-    def test_reload_all_filters_and_reports_skipped(self):
-        source = _reload_source()
-        assert 'if not is_reloadable(' in source
-        assert "'skipped': skipped" in source
+    def test_reload_all_filters_and_reports_skipped(self, reload, classify):
+        roots = classify.default_scan_roots()
+        sample = FakeScript(running=True, name='SpurGear', folder='',
+                            id='_SAMPLE_PYTHON_ADDINS_PATH_/SpurGear/SpurGear.py')
+        rescanned = FakeScript(running=True, name='MoxaSerial',
+                               folder=os.path.join(roots['addins'], 'MoxaSerial'))
+        result = reload.reload_all([sample, rescanned], '/elsewhere/FE', scan_roots=roots)
+        assert result['skipped'] == ['SpurGear'] and sample.calls == []
+        assert result['reloaded'] == ['MoxaSerial: reloaded']
 
 
 class TestScanRootsOnThisPlatform:

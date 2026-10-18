@@ -32,12 +32,14 @@ LINKS IN THE ADD-INS FOLDER
 
 GUARDRAILS ON THE FOLDER THAT MOVES
     The folder must exist, must sit strictly INSIDE one of Fusion's rescanned roots (never the root
-    itself), and must not be the Fusion-Essentials folder. A path that fails any check is refused
-    and named in the message.
+    itself), and must not be, contain, or link to the Fusion-Essentials folder. Paths are compared
+    as written and with links resolved (realpath), so a dev symlink to this add-in is refused like
+    the folder itself. A path that fails any check is refused and named in the message.
 """
 
 import os
 import platform
+import posixpath
 import shutil
 import time
 from collections import namedtuple
@@ -58,7 +60,28 @@ summary  one plain sentence for the confirmation prompt, or the refusal reason
 
 
 def _norm(path):
-    return (path or '').replace('\\', '/').rstrip('/').lower()
+    """Forward slashes, '.' and '..' collapsed, lowercased, no trailing slash; '' for no path."""
+    text = (path or '').replace('\\', '/')
+    if not text:
+        return ''
+    return posixpath.normpath(text).rstrip('/').lower()
+
+
+def _resolved(path, realpath):
+    """'path' with links resolved and normalised; the plain normalised path if resolving fails."""
+    try:
+        return _norm(realpath(path))
+    except (OSError, ValueError):
+        return _norm(path)
+
+
+def _is_or_holds_self(target, self_folder, realpath):
+    """Whether 'target' is the Fusion-Essentials folder or an ancestor of it, as written or resolved."""
+    if not (target and self_folder):
+        return False
+    pairs = ((_norm(target), _norm(self_folder)),
+             (_resolved(target, realpath), _resolved(self_folder, realpath)))
+    return any(t and s and (t == s or s.startswith(t + '/')) for t, s in pairs)
 
 
 def _strictly_inside(path, root):
@@ -104,10 +127,11 @@ def plan_removal(name, path, kind, scan_roots, self_folder, exists=os.path.isdir
     scan_link  the add-ins-folder symlink pointing at 'path' (find_scan_link), computed by the caller
                only when it is needed; '' when there is none.
     """
-    if self_folder and path and _norm(path) == _norm(self_folder):
+    if self_folder and path and (_norm(path) == _norm(self_folder)
+                                 or _resolved(path, realpath) == _resolved(self_folder, realpath)):
         return RemovalPlan(ACTION_REFUSE, '',
-                           f'{name} is Fusion-Essentials itself, which is running this command - '
-                           'remove it from Fusion\'s own Scripts and Add-Ins dialog instead.')
+                           f'{name} is Fusion-Essentials itself, which is running this command. '
+                           'Remove it from Fusion\'s own Scripts and Add-Ins dialog instead.')
 
     if kind == classify.KIND_USER_ADDED:
         if linked:
@@ -116,13 +140,14 @@ def plan_removal(name, path, kind, scan_roots, self_folder, exists=os.path.isdir
                                'left exactly where they are.')
         # Listed from a link in the add-ins folder, not by "+": remove that link instead.
         if scan_link:
-            return RemovalPlan(ACTION_TRASH, scan_link,
-                               f'{name} is loaded through a link in Fusion\'s add-ins folder. Move '
-                               f'that link to the Trash:\n{scan_link}\nThe files it points to '
-                               f'({path}) are not touched.')
+            summary = (f'{name} is loaded through a link in Fusion\'s add-ins folder. Move that '
+                       f'link to the Trash:\n{scan_link}\nThe files it points to ({path}) are not '
+                       'touched.')
+            roots = [scan_roots.get('addins', ''), scan_roots.get('scripts', '')]
+            return _checked_trash(name, scan_link, roots, self_folder, exists, realpath, summary)
         return RemovalPlan(ACTION_REFUSE, '',
                            f'{name}: Fusion found it from its own add-ins folder, but no link to '
-                           f'{path} was found there to remove - nothing was changed.')
+                           f'{path} was found there to remove. Nothing was changed.')
 
     if kind in (classify.KIND_INTERNAL, classify.KIND_SAMPLE):
         return RemovalPlan(ACTION_REFUSE, '', f'{name} ships with Fusion and cannot be removed.')
@@ -136,6 +161,22 @@ def plan_removal(name, path, kind, scan_roots, self_folder, exists=os.path.isdir
     else:
         return RemovalPlan(ACTION_REFUSE, '', f'{name}: unknown add-in kind {kind!r}.')
 
+    if target and islink(target):
+        summary = (f'{name} is a link in Fusion\'s add-ins folder. Move the link to the Trash:\n'
+                   f'{target}\nThe files it points to ({_resolved(target, realpath)}) are not '
+                   'touched.')
+    else:
+        summary = (f'Move {name}\'s folder to the Trash so Fusion stops loading it:\n{target}\n'
+                   'You can restore it from the Trash.')
+    return _checked_trash(name, target, roots, self_folder, exists, realpath, summary)
+
+
+def _checked_trash(name, target, roots, self_folder, exists, realpath, summary):
+    """ACTION_TRASH for 'target' once every guardrail passes, else ACTION_REFUSE with the reason."""
+    if _is_or_holds_self(target, self_folder, realpath):
+        return RemovalPlan(ACTION_REFUSE, '',
+                           f'{name}: {target} is or contains Fusion-Essentials itself, which is '
+                           'running this command. Nothing was moved.')
     if not target or not exists(target):
         return RemovalPlan(ACTION_REFUSE, '',
                            f'{name}: its folder ({target or "no path"}) was not found on disk, so there '
@@ -144,17 +185,7 @@ def plan_removal(name, path, kind, scan_roots, self_folder, exists=os.path.isdir
         return RemovalPlan(ACTION_REFUSE, '',
                            f'{name}: {target} is not inside Fusion\'s add-ins folder, so it is not '
                            'moved to the Trash.')
-    if self_folder and _strictly_inside(self_folder, target):
-        return RemovalPlan(ACTION_REFUSE, '',
-                           f'{name}: {target} contains Fusion-Essentials itself - not moved.')
-    if islink(target):
-        return RemovalPlan(ACTION_TRASH, target,
-                           f'{name} is a link in Fusion\'s add-ins folder. Move the link to the '
-                           f'Trash:\n{target}\nThe files it points to ({realpath(target)}) are not '
-                           'touched.')
-    return RemovalPlan(ACTION_TRASH, target,
-                       f'Move {name}\'s folder to the Trash so Fusion stops loading it:\n{target}\n'
-                       '(You can restore it from the Trash.)')
+    return RemovalPlan(ACTION_TRASH, target, summary)
 
 
 def move_to_trash(path):
