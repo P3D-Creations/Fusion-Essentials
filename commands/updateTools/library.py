@@ -369,7 +369,12 @@ def _without(tool_json, paths):
     out = copy.deepcopy(tool_json if isinstance(tool_json, dict) else {})
     for path in paths:
         _drop(out, path)
-    if out.get('expressions') == {}:
+    expressions = out.get('expressions')
+    if isinstance(expressions, dict):
+        # op.tool's transient copy carries the active preset's expressions at the top (measured)
+        for key in [k for k in expressions if is_cutting_parameter(str(k))]:
+            expressions.pop(key)
+    if expressions == {}:
         out.pop('expressions')             # Fusion files no key for an empty dict (measured)
     return out
 

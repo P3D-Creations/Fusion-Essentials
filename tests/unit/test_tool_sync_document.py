@@ -1110,6 +1110,7 @@ class TestWriteDocumentTool:
         b = copy.deepcopy(a)
         b['start-values']['presets'][1][key] = 7.0
         del b['expressions']['tool_description']
+        b['expressions']['tool_feedCutting'] = '3740 mmpm'    # the active preset's, on op.tool
         assert library.same_tool(a, b) is same
         del b['expressions']['tool_bodyLength']
         assert library.same_tool(a, b) is False
