@@ -1219,7 +1219,14 @@ class _Libraries:
     the same url. Every delete / import is recorded in calls.
     ASSUMED, not measured (live check 1): a url names one library whether its spaces are spelled
     ' ' or '%20', the name importToolLibrary takes is literal (a '%' in it is a '%' in the name),
-    and the url it returns is %-encoded."""
+    and the url it returns is %-encoded.
+    MEASURED (Insider build): toolLibraryAtURL on a url with no library raises "Invalid library
+    locator" and never answers None, and the error then STICKS: CAMManager.get() - the module's
+    tool_libraries() - raises it again until a call on an already-held ToolLibraries succeeds.
+    childAssetURLs reflects a delete at once; delete_lag models a slower hub (polls it stays
+    listed)."""
+    LOCATOR = '1 : Invalid library locator.'
+
     def __init__(self, store):
         self.store = {unquote(url): copy.deepcopy(data) for url, data in store.items()}
         self.calls = []
@@ -1228,29 +1235,47 @@ class _Libraries:
         self.delete_refuses = False
         self.drop = ()                    # INJECTED: preset keys a cloud / local save loses
         self.fill = False                 # a save fills tip-diameter from DC and a timestamp
-        # Not measured (live check owed): whether toolLibraryAtURL answers None or raises for a
-        # url with no library. raise_on_missing models the second.
-        self.raise_on_missing = False
+        self.raise_on_missing = True           # measured; False is the None-answering variant
+        self.sticky = None                     # the error a fresh tool_libraries() raises
+        self.delete_lag = 0                    # INJECTED: listings that still show a delete
+        self.lagging = {}
         self.unreadable_after_delete = False   # INJECTED: a deleted url then fails to read
         self.listing_raises = False            # INJECTED: childAssetURLs fails
         self.refuse_delete_of = set()          # INJECTED: deleteAsset answers False for these
         self.land_as = None                    # INJECTED: the next import lands under this name
         self.unreadable = set()
 
+    def fresh(self):
+        """What tool_libraries() answers: this object, or the sticky error (measured)."""
+        if self.sticky:
+            raise RuntimeError(self.sticky)
+        return self
+
     def toolLibraryAtURL(self, address):
         url = unquote(address.toString())
         if url in self.unreadable:
-            raise RuntimeError('the library could not be opened')
+            self.sticky = 'the library could not be opened'
+            raise RuntimeError(self.sticky)
         data = self.store.get(url)
         if data is None and self.raise_on_missing:
-            raise RuntimeError('no library at this url')
+            self.sticky = self.LOCATOR
+            raise RuntimeError(self.LOCATOR)
+        self.sticky = None
         return _StoredLibrary(copy.deepcopy(data)) if data is not None else None
 
     def childAssetURLs(self, folder):
         if self.listing_raises:
             raise RuntimeError('the folder could not be listed')
+        self.sticky = None
         parent = unquote(folder.toString()).rstrip('/')
-        return [_Address(url) for url in self.store if url.rpartition('/')[0] == parent]
+        shown = [url for url in self.store if url.rpartition('/')[0] == parent]
+        for url, polls in list(self.lagging.items()):
+            if url.rpartition('/')[0] == parent:
+                shown.append(url)
+                self.lagging[url] = polls - 1
+                if polls <= 1:
+                    del self.lagging[url]
+        return [_Address(url) for url in shown]
 
     def updateToolLibrary(self, address, lib):
         url = address.toString()
@@ -1272,9 +1297,12 @@ class _Libraries:
         self.calls.append(('delete', url))
         if self.delete_refuses or unquote(url) in self.refuse_delete_of:
             return False
+        self.sticky = None
         gone = self.store.pop(unquote(url), None) is not None
         if gone and self.unreadable_after_delete:
             self.unreadable.add(unquote(url))
+        if gone and self.delete_lag:
+            self.lagging[unquote(url)] = self.delete_lag
         return gone
 
     def importToolLibrary(self, lib, folder, name):
@@ -1282,8 +1310,10 @@ class _Libraries:
         if self.import_failures:
             self.import_failures -= 1
             raise RuntimeError('import failed')
+        self.sticky = None
         name, self.land_as = self.land_as or name, None
         url = f"{folder.toString()}/{quote(name, safe='')}.hub"
+        self.unreadable.discard(unquote(url))
         data = json.loads(lib.text)
         if self.import_corrupts:
             self.import_corrupts = False
@@ -1301,7 +1331,11 @@ NEW = {'data': [tool('a'), tool('b', **{'start-values': {'presets': [dict(PRESET
 @pytest.fixture
 def libraries(monkeypatch):
     fake = _Libraries({HUB: OLD, 'cloud://Scratch.tools': OLD})
-    monkeypatch.setattr(library, 'tool_libraries', lambda: fake)
+    monkeypatch.setattr(library, 'tool_libraries', fake.fresh)
+    now = [0.0]
+    monkeypatch.setattr(library, '_clock', lambda: now[0])
+    monkeypatch.setattr(library, '_sleep', lambda s: now.__setitem__(0, now[0] + s))
+    fake.waited = now
     monkeypatch.setattr(library.adsk.core, 'URL', types.SimpleNamespace(create=_Address))
     monkeypatch.setattr(library.adsk.cam, 'ToolLibrary', types.SimpleNamespace(
         createFromJson=lambda text: types.SimpleNamespace(text=text)))
@@ -1399,33 +1433,68 @@ class TestSaveLibrary:
                            f'{app_data.library_label({}, landed)}.') in why
         assert libraries.store[HUB] == OLD and libraries.store[landed] == NEW
 
-    def test_a_url_read_raising_for_a_missing_library_still_counts_as_deleted(self, libraries):
-        libraries.raise_on_missing = True              # the folder listing says it is gone
+    @pytest.mark.parametrize('raises', [True, False])
+    def test_a_missing_library_reads_as_absent_whether_fusion_raises_or_answers_none(
+            self, libraries, raises):
+        libraries.raise_on_missing = raises
+        assert library.read_library('hub://P3D Creations/zDev/Gone.hub')[1:] == (
+            None, library.ABSENT)
+        assert libraries.sticky is None                  # the listing on the held libs cleared it
+
+    def test_the_sticky_locator_error_does_not_stop_a_replace(self, libraries):
+        # Measured: after the read of the deleted url raises, a fresh tool_libraries() raises too;
+        # every call of the replace goes through the one held object.
         assert library.save_library(HUB, NEW, [1]) == (True, '')
         assert libraries.store[HUB] == NEW
+        assert [c[0] for c in libraries.calls] == ['delete', 'import']
 
-    def test_a_deleted_library_that_cannot_be_read_again_stops_the_replace(self, libraries):
+    @pytest.mark.parametrize('lands_elsewhere', [False, True])
+    def test_the_hub_replace_never_obtains_a_second_tool_libraries(self, libraries, monkeypatch,
+                                                                    lands_elsewhere):
+        libraries.land_as = 'FE Test Datron (1)' if lands_elsewhere else None
+        libraries.sticky = libraries.LOCATOR          # left by an earlier failed read
+        monkeypatch.setattr(library, 'tool_libraries',
+                            lambda: pytest.fail('a fresh ToolLibraries was obtained'))
+        ok, why = library._save_hub_library(libraries, HUB, NEW, [1])
+        assert (ok, libraries.store[HUB]) == ((False, OLD) if lands_elsewhere else (True, NEW))
+        assert library.read_library(HUB, libraries)[2] == ''
+
+    def test_a_delete_the_hub_lists_for_a_while_is_waited_for(self, libraries):
+        libraries.delete_lag = 6
+        assert library.save_library(HUB, NEW, [1]) == (True, '')
+        assert libraries.waited[0] == 6 * library.POLL_S and libraries.store[HUB] == NEW
+
+    def test_a_delete_still_listed_after_the_wait_applies_nothing(self, libraries):
+        libraries.delete_lag = 1000
+        ok, why = library.save_library(HUB, NEW, [1])
+        assert not ok and 'still listed 20 s after Fusion deleted it' in why
+        assert 'The write was not applied.' in why
+        assert [c[0] for c in libraries.calls] == ['delete']
+        assert libraries.waited[0] >= library.DELETE_WAIT_S
+
+    def test_a_delete_that_cannot_be_confirmed_puts_the_snapshot_back(self, libraries):
         libraries.unreadable_after_delete = True
         libraries.listing_raises = True
         ok, why = library.save_library(HUB, NEW, [1])
-        assert not ok and 'Whether the library was deleted could not be read.' in why
-        assert 'It was not imported again.' in why
-        assert [c[0] for c in libraries.calls] == ['delete']
+        assert not ok and 'Whether the library was deleted could not be read' in why
+        assert 'The new content was not imported.' in why and 'It was restored' in why
+        assert [c[0] for c in libraries.calls] == ['delete', 'import']
+        assert libraries.store[HUB] == OLD
 
-    def test_a_restore_onto_an_unreadable_url_is_not_attempted(self, libraries, monkeypatch):
+    def test_a_restore_onto_an_unlisted_folder_is_still_imported(self, libraries, monkeypatch):
         libraries.import_failures = 1
         real = libraries.importToolLibrary
 
-        def import_then_lock(*args):
+        def import_then_unlist(*args):
             try:
                 return real(*args)
             finally:
-                libraries.unreadable.add(HUB)
                 libraries.listing_raises = True
-        monkeypatch.setattr(libraries, 'importToolLibrary', import_then_lock)
+        monkeypatch.setattr(libraries, 'importToolLibrary', import_then_unlist)
         ok, why = library.save_library(HUB, NEW, [1])
-        assert not ok and 'The library could not be read before the restore.' in why
-        assert [c[0] for c in libraries.calls] == ['delete', 'import']
+        assert not ok and 'It was restored' in why
+        assert [c[0] for c in libraries.calls] == ['delete', 'import', 'import']
+        assert libraries.store[HUB] == OLD
 
     def test_an_unreadable_hub_library_is_never_deleted(self, libraries):
         ok, why = library.save_library('hub://P3D Creations/zDev/Missing.hub', NEW, [1])
