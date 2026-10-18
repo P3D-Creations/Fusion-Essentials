@@ -258,10 +258,18 @@ const MODE_INFO = {
   push: {ops: true, libs: 'many', match: true},
   audit: {ops: false, libs: 'many', match: false},
   clean: {ops: false, libs: false, match: false, doc: true, title: 'Clean Unused Tools',
-    desc: 'Lists the document tools that no operation uses. Changes are applied when you select Apply.'},
+    desc: 'Lists the document tools that no operation uses. Changes are applied when you select Apply.',
+    needs: ['library.document_tool_usage', 'document_tools.plan_clean', 'library.remove_document_tools']},
   dedupe: {ops: false, libs: false, match: false, doc: true, title: 'Deduplicate Tools',
-    desc: 'Lists identical and similar document tools. Changes are applied when you select Apply.'},
+    desc: 'Lists identical and similar document tools. Changes are applied when you select Apply.',
+    needs: ['library.document_tool_usage', 'document_tools.find_duplicates', 'document_tools.plan_dedupe',
+      'document_tools.apply_dedupe']},
 };
+// The engine names this view needs that this build lacks (init.engine lists the missing ones).
+function missingEngine(mode) {
+  const missing = (S.init && S.init.engine) || [];
+  return (MODE_INFO[mode].needs || []).filter(n => missing.includes(n));
+}
 const S = {
   init: null, mode: 'pull', view: 'main', route: null,
   scope: 'document',
@@ -500,7 +508,10 @@ function renderChooseState() {
   $('grp-libs').classList.toggle('hidden', !info.libs);
   $('grp-doc').classList.toggle('hidden', !info.doc);
   $('doc-title').textContent = info.title || '';
-  $('doc-desc').textContent = info.desc || '';
+  const missing = missingEngine(S.mode);
+  $('doc-desc').textContent = missing.length
+    ? (info.title + ' is not available in this build of Tool Sync (' + missing.join(', ') + ' is missing).')
+    : (info.desc || '');
   $('choose-grid').classList.toggle('hidden', S.chooseCollapsed);
   $('btn-toggle-choose').classList.toggle('hidden', !S.plan);
   $('btn-toggle-choose').textContent = S.chooseCollapsed ? 'Show Options' : 'Hide Options';
@@ -1441,7 +1452,7 @@ document.querySelectorAll('.tabs button').forEach(b => b.addEventListener('click
   S.plan = null; S.results = null; S.chooseCollapsed = false;
   renderAll();
   setMsg('');
-  if (MODE_INFO[S.mode].doc && S.init && S.init.document.has_cam) runPlan(planRequest());
+  if (MODE_INFO[S.mode].doc && S.init && S.init.document.has_cam && !missingEngine(S.mode).length) runPlan(planRequest());
 }));
 $('btn-plan').addEventListener('click', () => { if (S.view === 'preset') runPresetPlan(); else runPlan(planRequest()); });
 $('btn-apply').addEventListener('click', runApply);

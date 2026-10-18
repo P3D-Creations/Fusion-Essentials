@@ -470,6 +470,19 @@ def _plan_audit(data, settings, labels, _method):
     return {'rows': rows, 'notes': notes}, state
 
 
+def _cam_or_refuse():
+    cam = library.get_cam()
+    if cam is None:
+        raise app_data.PageError('The active document has no Manufacture setups.')
+    return cam
+
+
+def _document_tool_list(cam):
+    """[(index, tool_json)] for the document tool library, in its order."""
+    doc_lib = cam.documentToolLibrary
+    return [(i, json.loads(doc_lib.item(i).toJson())) for i in range(doc_lib.count)]
+
+
 def _plan_clean(_data, _settings_, _labels, _method):
     cam = _cam_or_refuse()
     doc_tools = _document_tool_list(cam)
@@ -552,7 +565,12 @@ def _apply_clean(data, state):
     if not targets:
         return results
     before = cam.documentToolLibrary.count
-    removed, failed = remove(cam, [t['index'] for t in targets])
+    try:
+        removed, failed = remove(cam, [t['index'] for t in targets])
+    except Exception as e:
+        futil.log(f'{CMD_NAME}: remove_document_tools raised\n' + traceback.format_exc())
+        removed, failed = [], [(t['index'], f'The removal raised {type(e).__name__}: {e}.')
+                               for t in targets]
     results += app_data.clean_results(targets, removed, failed)
     after = cam.documentToolLibrary.count
     if before - after != len(removed or ()):
@@ -572,7 +590,14 @@ def _apply_dedupe(data, state):
     results += refused
     if decisions:
         rows = [state['rows'][row_id]['row'] for row_id in decisions]
-        results += app_data.engine_results(apply_dedupe(cam, rows, decisions), list(decisions))
+        try:
+            raw = apply_dedupe(cam, rows, decisions)
+        except Exception as e:
+            futil.log(f'{CMD_NAME}: apply_dedupe raised\n' + traceback.format_exc())
+            raw = [{'row': row_id, 'status': 'failed', 'message': f'Deduplicate raised '
+                    f'{type(e).__name__}: {e}. Select Refresh and check the document tools.'}
+                   for row_id in decisions]
+        results += app_data.engine_results(raw, list(decisions))
     return results
 
 
@@ -762,16 +787,3 @@ def _engine_status():
     """[missing 'module.name'] for the page, so a view can say it is unavailable up front."""
     return [f'{label}.{name}' for module, label, names in _ENGINE_NAMES for name in names
             if not callable(getattr(module, name, None) if module is not None else None)]
-
-
-def _cam_or_refuse():
-    cam = library.get_cam()
-    if cam is None:
-        raise app_data.PageError('The active document has no Manufacture setups.')
-    return cam
-
-
-def _document_tool_list(cam):
-    """[(index, tool_json)] for the document tool library, in its order."""
-    doc_lib = cam.documentToolLibrary
-    return [(i, json.loads(doc_lib.item(i).toJson())) for i in range(doc_lib.count)]
