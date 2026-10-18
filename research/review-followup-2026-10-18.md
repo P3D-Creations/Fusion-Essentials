@@ -32,6 +32,28 @@ macOS baseline (9 failed, 24 errors, all in the known mcpServer/export/sketch/tr
 - Fusion relaunch: the Auto Save Recovery dialog blocks add-in loading; `JSLoadedScriptsinfo`
   holds the real run-on-startup flag (set true for Fusion-Essentials).
 
+## Second round (same day): independent review of the merges, and a live regression
+
+- A reviewer (read-only) rejected the first Tool Sync merges on two design holes in the new
+  document-write path: the replaced tool was retired by guid (fails if Fusion keeps the guid on
+  relink, then poisons every later write on that tool) and operation 0's attachment to the new
+  entry was never verified. Fixed in 833bb78: retire by index with a usage and content check,
+  `_check_attached` after the loop, partial results re-read after a raise, plan kept on a pre-write
+  refusal, vendor subset rule limited to descriptor words, master-copy ambiguity reported,
+  Renumber hidden for unused near twins, raw parameter names out of messages.
+- That merge introduced a live regression: the hub replace listed the folder through a fresh
+  `CAMManager.get()` right after a failed read. Measured: Fusion's API error is STICKY - after
+  `toolLibraryAtURL` raises "Invalid library locator" (a deleted address never returns None),
+  `CAMManager.get()` and fresh `.libraryManager.toolLibraries` chains re-raise it until a call on
+  an already-held object succeeds. The engine concluded "unknown", stopped, and left two zDev
+  sandbox libraries deleted (both re-created from the Datron library copies). Also measured:
+  `Python.Run` reports a script failed, output lost, when that flag is set at the end.
+- Fixed in 4de680c: one held `ToolLibraries` object per operation, the raise is ABSENT when the
+  held listing confirms it, the delete is polled on the listing for up to 20 s, and an unconfirmed
+  delete restores the snapshot instead of stopping. Live after the fix: a replace of the 4-tool
+  sandbox library took 18.9 s, verified, flag clear; an injected import failure restored the
+  snapshot in 11.5 s with the message "It was restored from the copy read before the write."
+
 ## Still owed live (need a CAM document; Vacuum Chuck CAM when its location is known)
 
 1. `relink_group` / `replace_tool`: pull with three operations sharing one tool; expect one new
