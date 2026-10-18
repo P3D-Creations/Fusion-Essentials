@@ -54,16 +54,67 @@ macOS baseline (9 failed, 24 errors, all in the known mcpServer/export/sketch/tr
   sandbox library took 18.9 s, verified, flag clear; an injected import failure restored the
   snapshot in 11.5 s with the message "It was restored from the copy read before the write."
 
-## Still owed live (need a CAM document; Vacuum Chuck CAM when its location is known)
+## Third round: document-side checks in Vacuum Chuck CAM (UCF / Order 2562)
 
-1. `relink_group` / `replace_tool`: pull with three operations sharing one tool; expect one new
-   entry, old entry removed when unused, count unchanged, and the new entry's guid recorded.
-2. `write_document_tool` via Save Preset and Push "also save to the document tool": no brace-guid
-   strays, count unchanged, cutting values preserved.
-3. `same_tool` / `REDERIVED_FIELDS` on a document tool write: extend the set if a genuine write is
-   reported as "re-read differently".
-4. `plan._PRESET_VALUE_KEYS`: `tool_feedRetract`, `tool_stepdown`, `tool_stepover` existence and
-   units.
+Run through the real engine functions with `sys_execute_script`, results logged to a file, the
+document closed without saving afterwards.
+
+- `_PRESET_VALUE_KEYS` (owed check 4): `tool_feedRetract` exists (mm/min, expression
+  `tool_feedPlunge`), `tool_stepdown` and `tool_stepover` exist and read in cm (2 mm = 0.2);
+  surface speed reads mm/min. The scaling in `plan.preset_from_operation` is right.
+- `relink_group` on the 8 mm tool shared by 5 operations (owed check 1): `op.tool =
+  Tool.createFromJson(...)` files a NEW entry under a fresh brace guid - the written guid is never
+  kept, so retiring by index was the right call. The first operation moved and kept its cutting
+  values (8 parameters restored and verified), then the verify FAILED: Fusion re-derives preset
+  `v_c`, `f_n`, `f_z` and `v_f_transition` (follows `v_f`), and the transient `op.tool` JSON lacks
+  `expressions.tool_description`. The group stopped with one operation on the new entry and four
+  on the old (owed check 3 answered: REDERIVED_FIELDS had to grow). Fixed in 5522a8b (preset
+  wildcard in REDERIVED_FIELDS; the test fake now files under a brace guid and re-derives like
+  Fusion) and 5d85fa2 (Fusion files an emptied `expressions` dict without the key).
+- `sync.apply` 'name' group left the document tool's `expressions.tool_description` as the old
+  single-quoted literal; Fusion keeps the stale expression. Top-level expressions also carry
+  `tool_productId`, `tool_bodyLength`, `tool_fluteLength`, `tool_shoulderLength`. Fixed in
+  5522a8b: a changed field takes the source's expression or drops the stale one.
+- Live after the fixes (owed checks 1, 2): relink of the 5-operation tool in 3.6 s, count
+  unchanged, old entry removed by index, all five operations on one brace-guid entry, cutting
+  values kept (8 parameters each); Push "also save to the document tool" (write_planned_tool) in
+  3.5 s with the comment read back. The filed entry lands at the END of the document tool list.
+- Renumber to 7 (number, length and diameter offset) in 0.9 s. Deduplicate: an identical clone
+  merged, the unused copy removed; a near group with a different preset list stays disabled.
+  Clean: `DocumentToolLibrary.add` works for making an unused tool; two unused tools removed; a
+  tool with no guid is refused ("its removal cannot be verified"), which is the honest answer.
+- Save Preset FAILED its verify after landing: a new preset gets a guid from Fusion when written
+  without one; `v_f_retract` is not a preset key (dropped); writing `stepover` turns
+  `use-stepover` on. `presets.preset_diff` also listed description / material / use-stepdown /
+  use-stepover rows as "Cutting value". Edge: a JSON identical to the operation's tool files no
+  new entry (count unchanged), so `_filed_entry` found nothing. Fixed in 2ca5590; live after it:
+  Save Preset with a new name, then an update of it after a feed change, both ok (0.3 s / 0.7 s),
+  the supplied uuid4 kept by Fusion, count unchanged, cutting values kept, no `v_f_retract`.
+- Owner rule (2026-10-18) for stepdown / stepover in a saved preset: stepdown is always written
+  (use-stepdown turning on is wanted); stepover is written unless it equals 100% of the tool
+  diameter, which is "no stepover" (no key, use-stepover False, one note). Replaces the "only
+  when the base preset uses it" rule from 2ca5590; in 518de4c. The full-width case is covered by
+  unit tests only: setting an operation's `tool_stepover` expression through the API leaves its
+  value unchanged, so it could not be staged live (feeds do update).
+- One more transient-JSON fact (42cf1f9): after a relink, `op.tool.toJson()` copies the active
+  preset's typed expressions (`tool_feedCutting`, `tool_feedRamp`, `tool_stepdown`) into the
+  tool's top-level `expressions`; the document entry never has them there. The first Save Preset
+  on a tool whose preset carries typed expressions therefore read back as "different" and left
+  the old entry behind. `same_tool` now sets cutting-parameter keys in the top-level expressions
+  aside; the geometry and description expressions stay compared.
+- Live on a clean document after 42cf1f9: Save Preset new on 2D Contour1 (typed preset
+  expressions) 4.7 s ok; the same save again (update, nothing changed) 0.0 s ok through the
+  identical-tool short cut; new preset on the 3 mm tool 4.3 s; new preset on the 8 mm tool shared
+  by 5 operations 7.7 s; count 4 throughout, old entries removed, no strays.
+- Also measured: the transient `op.tool` JSON drops each preset's `expressions` dict too.
+- Owner decision: `.bundle` removal moves to the Trash (confirmed 2026-10-18).
+
+## Still owed live
+
+Checks 1-4 of the earlier list (relink group, document writes, REDERIVED_FIELDS, preset
+parameter keys) were run in Vacuum Chuck CAM; see the third round. Save Preset is re-run once its
+fix lands.
+
 5. Page in Fusion's web view: tabs, change table rows, result lines, picker table, excluded marker,
    sticky bar, dark/light theme against Fusion's theme (screen was locked during this session).
 6. Operation dialog buttons: action strings and palette opening from the modal dialog.
