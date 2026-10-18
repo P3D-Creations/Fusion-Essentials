@@ -265,27 +265,64 @@ def operation_cutting_values(op):
     return values, expressions
 
 
-def relink_operation(op, tool_json, preset_name):
-    """Give an operation a tool built from tool_json (added to the document library) and its
-    preset by name. Returns (ok, why); verified by reading the operation back."""
+def _select_preset(op, preset_name):
+    if not preset_name:
+        return
+    matches = op.tool.presets.itemsByName(preset_name)
+    if not matches:
+        raise ValueError(f"preset '{preset_name}' is not on the new tool")
+    op.toolPreset = matches[0]
+
+
+def _verify_relink(op, tool_json, preset_name):
+    """'' when the operation reads back tool_json's synced fields and the preset, else why not.
+    The guid is not compared: Fusion may give a tool a new id when an operation takes it."""
+    tool = _safe(lambda: op.tool)
+    back = json.loads(tool.toJson()) if tool else {}
+    if not back or not _same_tool(back, tool_json):
+        return 'the operation reads back a different tool than was set'
+    current = _safe(lambda: op.toolPreset.name, '')
+    if preset_name and current != preset_name:
+        return f'the operation reads back preset {current!r}, not {preset_name!r}'
+    return ''
+
+
+def _relink_via_tool_json(op, tool_json, preset_name):
+    """The second path (unsupported Operation.toolJson): the tool is imported into the document
+    tool library, and Fusion no longer selects it, so the newest library entry is selected."""
     cam = get_cam()
+    doc_lib = cam.documentToolLibrary
+    before = doc_lib.count
+    op.toolJson = json.dumps(tool_json)
+    if doc_lib.count > before:
+        op.tool = doc_lib.item(doc_lib.count - 1)
+    _select_preset(op, preset_name)
+
+
+def relink_operation(op, tool_json, preset_name):
+    """Give an operation a tool built from tool_json and its preset by name. Returns (ok, why).
+
+    Tool.createFromJson + op.tool first; when that raises or does not read back, the
+    Operation.toolJson path is tried once. Either way the operation is read back.
+    """
+    first = ''
     try:
-        tool = adsk.cam.Tool.createFromJson(json.dumps(tool_json))
-        op.tool = tool
-        doc_tool = op.tool
-        if preset_name:
-            matches = doc_tool.presets.itemsByName(preset_name)
-            if not matches:
-                return False, f"preset '{preset_name}' is not on the new tool"
-            op.toolPreset = matches[0]
+        op.tool = adsk.cam.Tool.createFromJson(json.dumps(tool_json))
+        _select_preset(op, preset_name)
+        first = _verify_relink(op, tool_json, preset_name)
     except Exception as e:
-        return False, f'relink raised {type(e).__name__}: {e}'
-    back = json.loads(op.tool.toJson()) if op.tool else {}
-    if back.get('guid') != tool_json.get('guid') or back.get('description') != tool_json.get('description'):
-        return False, 'the operation reads back a different tool than was set'
-    if preset_name and (not op.toolPreset or op.toolPreset.name != preset_name):
-        return False, f"the operation reads back preset {op.toolPreset.name if op.toolPreset else None!r}"
-    return True, ''
+        first = f'{type(e).__name__}: {e}'
+    if not first:
+        return True, ''
+    try:
+        _relink_via_tool_json(op, tool_json, preset_name)
+        second = _verify_relink(op, tool_json, preset_name)
+    except Exception as e:
+        second = f'{type(e).__name__}: {e}'
+    if not second:
+        futil.log(f'Tool sync: {op.name} relinked through toolJson (Tool.createFromJson: {first})')
+        return True, ''
+    return False, f'relink failed ({first}); toolJson fallback failed ({second})'
 
 
 def update_document_tool(op, tool_json):

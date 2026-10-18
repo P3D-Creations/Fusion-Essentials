@@ -26,10 +26,11 @@ MESSAGES (page <-> Python; all JSON, every request carries 'rid', every reply ec
     Every adsk call runs inside the incomingFromHTML handler, on Fusion's main thread.
 
 WHERE THE ENTRY POINTS ARE
-    Tool Sync in the Manufacture toolbar (Manage panel and the Fusion-Essentials panel), and an
+    Tool Sync in the Manufacture toolbar (Manage panel and the Fusion-Essentials panel); an
     operation's right-click menu: "Pull tool from library" / "Push tool to library" open the page
-    with those operations preselected. Fusion's own operation dialog cannot be extended by an
-    add-in, so the right-click menu is the per-operation entry point.
+    with those operations preselected; and, when Fusion still offers the hidden SandvikIntegration
+    API (integration.py, Settings > Operation dialog), two of Fusion's own Sandvik-worded buttons
+    inside the operation dialog, which open the page in Pull / Push mode for that operation.
 
 MACHINE RPM CAPS
     Settings > Tool Sync lists every machine folder found in the hub (hub://<Hub>/<Machine>/...);
@@ -46,7 +47,7 @@ import adsk.core
 from ...lib import fusion360utils as futil
 from ... import config
 from ... import shared_state
-from . import app_data, library, machines, matching, sync
+from . import app_data, integration, library, machines, matching, sync
 
 app = adsk.core.Application.get()
 ui = app.userInterface
@@ -77,9 +78,20 @@ DEFAULT_SETTINGS = {
         'options': [matching.METHOD_LABELS[m] for m in matching.METHODS],
         'default': matching.METHOD_LABELS[matching.DEFAULT_METHOD],
     },
+    'dialog_buttons': {
+        'type': 'checkbox', 'label': 'Add buttons to the operation dialog', 'default': True,
+    },
 }
 shared_state.load_settings_init(CMD_ID, CMD_NAME, DEFAULT_SETTINGS, ICON_FOLDER)
-SETTINGS_SECTIONS = [('Matching', ['match_method']), ('Machine RPM caps (0 = no cap)', [])]
+# The machine section stays at index 1: _walk_libraries fills it in place.
+SETTINGS_SECTIONS = [
+    ('Matching', ['match_method']),
+    ('Machine RPM caps (0 = no cap)', []),
+    ('Operation dialog', [('dialog_buttons', 'Add buttons to the operation dialog',
+                           "Fusion labels them with its own Sandvik wording: the tool-assembly "
+                           "button pulls the tool from a library, the cutting-data button pushes "
+                           "it. Takes effect the next time an operation dialog opens.")]),
+]
 
 local_handlers = []
 _palette_handlers = []
@@ -109,10 +121,18 @@ def start():
             ui.commandDefinitions.addButtonDefinition(cmd_id, name, f'{name} (Tool Sync)', ICON_FOLDER)
         futil.add_handler(definition.commandCreated, _context_entry(mode))
     futil.add_handler(ui.markingMenuDisplaying, _marking_menu)
+    integration.start(_open_palette, _dialog_buttons_enabled,
+                      lambda text: futil.log(text, force_console=True))
     _walk_libraries()
 
 
+def _dialog_buttons_enabled():
+    value = (_settings().get('dialog_buttons') or {}).get('default', True)
+    return value is not False
+
+
 def stop():
+    integration.stop()
     workspace = ui.workspaces.itemById(WORKSPACE_ID)
     for panel_id in (PANEL_ID, config.cam_panel_id):
         panel = workspace.toolbarPanels.itemById(panel_id) if workspace else None
