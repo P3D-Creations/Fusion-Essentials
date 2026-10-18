@@ -207,8 +207,9 @@ label.dis { opacity: .5; cursor: not-allowed; }
         <div id="scope-opts"></div>
         <div class="note">To start from one operation, right-click it in the browser and choose
           <b>Pull tool from library</b> or <b>Push tool to library</b>: this page opens with it ticked.
-          Fusion does not let an add-in put a button inside its own operation dialog, so the
-          right-click menu is the per-operation entry point.</div>
+          Inside an operation dialog, Fusion's own tool-assembly and cutting-data buttons (Fusion
+          words them for Sandvik; Settings &gt; Tool Sync &gt; Operation dialog) open this page in
+          Pull or Push mode for that operation.</div>
         <div id="filters"></div>
         <div id="ops-tools" class="row" style="margin:6px 0"></div>
         <div id="ops-list" class="list"></div>
@@ -422,6 +423,7 @@ async function loadInit(refreshLibraries) {
     r.libraries.tree.forEach(n => { S.open.add(n.id); n.children.forEach(c => { if (c.kind === 'folder') S.open.add(c.id); }); });
   }
   if (r.preselect) {
+    S.fromDialog = r.preselect.source === 'operation_dialog';
     if (r.preselect.mode) S.mode = r.preselect.mode;
     S.scope = 'selected';
     S.ticked = new Set((r.preselect.operation_ids || []).map(String));
@@ -449,6 +451,9 @@ function renderAll() {
 
 function renderBanners() {
   const b = clear($('banners'));
+  if (S.fromDialog && S.mode !== 'audit') {
+    b.appendChild(h('div', {class: 'banner warn', text: "Opened from an operation dialog. Tool Sync reads the operation as last saved, and nothing is written until you press Apply - press OK (or Cancel) in that dialog before you Preview and Apply, so Fusion is not editing the operation while Tool Sync reads or writes it."}));
+  }
   if (S.init && !S.init.document.has_cam && S.mode !== 'audit') {
     b.appendChild(h('div', {class: 'banner warn', text: 'The active document has no Manufacture setups, so there are no operations to pull into or push from. Open a CAM document and press Refresh document, or use Audit RPM caps.'}));
   }
