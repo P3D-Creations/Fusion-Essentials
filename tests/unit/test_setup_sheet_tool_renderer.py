@@ -135,10 +135,13 @@ class TestTipShapes:
         assert {round(rr, 6) for _, rr in pts} == {2.25}
         assert overlays == [("circle", (3.0, 0.0, 3.0), "probe")]
 
-    def test_center_drill_countersink_uses_the_half_angle_like_every_taper(self, r, ToolInfo):
-        # A 60 deg countersink: TA 30 from the axis, so r grows tan(30) per mm above the pilot.
+    def test_center_drill_ta_is_the_included_countersink_angle(self, r, ToolInfo):
+        # A stock center drill's TA 60 is the included angle: 30 from the axis, so r grows
+        # tan(30) per mm above the pilot.
+        half = _load("tool_json").taper_half_angle(60.0, "center drill")
+        assert half == 30.0
         t = _mill(ToolInfo, tool_type="center drill", diameter=1.0, tip_diameter=0.3,
-                  tip_length=0.4, tip_angle=118.0, taper_angle=30.0)
+                  tip_length=0.4, tip_angle=118.0, taper_angle=half)
         pts, _ = _outline(r, t)
         assert _r_at(pts, 5.0) == pytest.approx(1.5 + 1.0 * 0.57735, rel=1e-3)
 
