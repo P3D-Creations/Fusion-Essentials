@@ -6,6 +6,7 @@
 The fixtures are synthetic tool JSON in the shape Fusion's Tool.toJson() writes (invented values).
 ToolInfo keeps scalar lengths in cm and segment lists in mm, the same convention cam_data fills."""
 
+import copy
 import importlib
 import importlib.util
 import json
@@ -51,6 +52,19 @@ def _end_mill(**geom):
                   "segments": [{"height": 0.25, "lower-diameter": 0.4, "upper-diameter": 0.5}]},
         "post-process": {"number": 12, "length-offset": 12, "diameter-offset": 40,
                          "comment": ""},
+    }
+
+
+def _inch_tool_in_mm_holder():
+    """A 1/4 in end mill (inch JSON, no LB) in a metric holder: gauge 50 mm, segments in mm."""
+    return {
+        "type": "flat end mill", "unit": "inches", "description": "Example 1/4 flat",
+        "guid": "guid-inch-1",
+        "geometry": {"DC": 0.25, "LCF": 0.75, "OAL": 6.0, "NOF": 3, "SFDM": 0.25,
+                     "assemblyGaugeLength": 4.0},
+        "holder": {"unit": "millimeters", "gaugeLength": 50.0, "description": "Example SK40",
+                   "segments": [{"height": 20.0, "lower-diameter": 25.0, "upper-diameter": 32.0}]},
+        "post-process": {"number": 4},
     }
 
 
@@ -101,9 +115,23 @@ class TestUnitsMatchCamData:
         t = tj.from_tool_json(j)
         assert t.holder_segments[0] == pytest.approx((1.0, 1.0, 1.25))
 
-    def test_length_below_holder_is_assembly_minus_holder_gauge(self, tj):
+    def test_length_below_holder_is_lb_when_the_json_has_one(self, tj):
+        t = tj.from_tool_json(_end_mill(LB=1.25))   # agl - hgl would give 1.5 in
+        assert t.length_below_holder == pytest.approx(1.25 * 2.54)
+
+    def test_without_lb_an_inch_tool_in_a_mm_holder_subtracts_in_each_own_unit(self, tj):
+        t = tj.from_tool_json(_inch_tool_in_mm_holder())
+        assert t.length_below_holder == pytest.approx(4.0 * 2.54 - 5.0)   # 101.6 - 50 mm
+        assert t.holder_segments[0] == pytest.approx((20.0, 25.0, 32.0))
+
+    def test_an_inch_tool_in_a_mm_holder_with_lb_keeps_lb(self, tj):
+        j = _inch_tool_in_mm_holder()
+        j["geometry"]["LB"] = 2.0
+        assert tj.from_tool_json(j).length_below_holder == pytest.approx(2.0 * 2.54)
+
+    def test_stickout_is_capped_at_the_overall_length(self, tj):
         t = tj.from_tool_json(_end_mill(LB=9.0))
-        assert t.length_below_holder == pytest.approx((4.5 - 3.0) * 2.54)
+        assert t.length_below_holder == pytest.approx(3.0 * 2.54)
 
     def test_length_below_holder_falls_back_to_lb_without_a_holder(self, tj):
         j = _end_mill(LB=1.25)
@@ -131,6 +159,17 @@ class TestUnitsMatchCamData:
     def test_rejects_json_that_is_not_an_object(self, tj):
         with pytest.raises(ValueError, match="list"):
             tj.from_tool_json("[1, 2]")
+
+    def test_the_guid_is_the_tools_identity(self, tj):
+        assert tj.from_tool_json(_inch_tool_in_mm_holder()).guid == "guid-inch-1"
+
+    def test_a_decode_that_raises_partway_leaves_the_tool_untouched(self, tj):
+        t = tj.ToolInfo(tool_type="from parameters", description="Kept", diameter=0.6)
+        before = copy.deepcopy(t)
+        bad = _end_mill(profile=[{"end": [0, 0]}, {"end": ["not a number", 1]}])
+        with pytest.raises(ValueError):
+            tj.apply_tool_json(t, bad)   # type, vendor, holder decode before the profile raises
+        assert t == before
 
 
 class TestHolderOnlyAndForm:
@@ -205,3 +244,8 @@ class TestSolidDesignation:
 
     def test_strip_leaves_no_double_spaces(self, tj):
         assert tj.strip_solid_tag("Bar  [ SOLID ]  x") == "Bar x"
+
+    def test_strip_keeps_whitespace_away_from_the_tag(self, tj):
+        assert tj.strip_solid_tag("Bar  12 mm\n2 fl [solid]") == "Bar  12 mm\n2 fl"
+        t = tj.from_tool_json(_turning(description="3/16  Boring bar"))
+        assert t.description == "3/16  Boring bar"

@@ -18,12 +18,11 @@ import re
 from typing import TYPE_CHECKING
 
 from . import formatters as _fmt
+from .sheet_data import drawing_key
 from .tool_renderer import zone_legend_html
 detect_units = _fmt.detect_units
 resolve_units = _fmt.resolve_units
 format_dim = _fmt.format_dim
-format_feedrate = _fmt.format_feedrate
-format_rpm = _fmt.format_rpm
 seconds_to_hms = _fmt.seconds_to_hms
 
 if TYPE_CHECKING:
@@ -67,13 +66,14 @@ def write_obsidian_note(
         img_link = _obsidian_image_link(si.name, image_paths, vault)
         notes = existing_notes.get(si.name, "")
         section = _render_setup_section(si, img_link, tool_units, combine, svg_map,
-                                        existing_notes=notes)
+                                        existing_notes=notes, doc_units=doc_units)
         new_sections[si.name] = section
 
     # Combined tool list section (appended after all setups).
     combined_tools_md = ""
     if combine:
-        combined_tools_md = _render_combined_tool_lists(sheet, tool_units, svg_map)
+        combined_tools_md = _render_combined_tool_lists(sheet, tool_units, svg_map,
+                                                        doc_units=doc_units)
 
     if os.path.isfile(note_path):
         existing = _read_file(note_path)
@@ -163,6 +163,7 @@ def _render_setup_section(
     combine: bool,
     svg_map: dict[str, str] | None = None,
     existing_notes: str = "",
+    doc_units: str = "mm",
 ) -> str:
     """Render markdown for a single setup."""
     parts: list[str] = []
@@ -205,7 +206,8 @@ def _render_setup_section(
 
     # Per-setup tool list (only if NOT combining).
     if not combine and si.tools:
-        parts.append(_render_tool_cards(si.tools, si.machine_name, units, svg_map))
+        parts.append(_render_tool_cards(si.tools, si.machine_name, units, svg_map,
+                                        doc_units=doc_units))
         parts.append("")
 
     return "\n".join(parts)
@@ -221,6 +223,7 @@ def _render_tool_cards(
     machine: str,
     units: str,
     svg_map: dict[str, str] | None = None,
+    doc_units: str = "mm",
 ) -> str:
     """Render each tool as a compact markdown block.
 
@@ -232,7 +235,7 @@ def _render_tool_cards(
     parts: list[str] = [header_label, ""]
 
     for t in tools:
-        parts.append(_single_tool_block(t, units, svg_map))
+        parts.append(_single_tool_block(t, units, svg_map, doc_units))
         parts.append("")
 
     return "\n".join(parts)
@@ -242,6 +245,7 @@ def _single_tool_block(
     t: "ToolInfo",
     units: str,
     svg_map: dict[str, str],
+    doc_units: str = "mm",
 ) -> str:
     """Build one tool block using a callout + compact table with SVG on right.
 
@@ -277,8 +281,7 @@ def _single_tool_block(
     # turning tool's three-image package (insert / holder + insert /
     # holder + insert + block) is too wide for that and goes underneath.
     is_turning = getattr(t, "is_turning_tool", False)
-    uid = t.uid or f"T{t.tool_number}"
-    svg_path = svg_map.get(uid)
+    svg_path = svg_map.get(drawing_key(t))
     svg_inline = _read_svg_inline(svg_path) if svg_path else ""
     if svg_inline and not is_turning:
         lines.append(
@@ -302,35 +305,9 @@ def _single_tool_block(
         ("**Part #**", t.part_number or "—"),
     ])
 
-    # Speed/feed — turning CSS mode shows surface speed & feed/rev;
-    # milling/RPM mode shows max RPM & max feedrate.
-    if getattr(t, "is_css", False) and getattr(t, "surface_speed", 0) > 0:
-        # Convert surface speed from mm/min to m/min (or in/min to ft/min).
-        ss = t.surface_speed
-        if units == "mm":
-            ss_display = f"{ss / 1000:.0f} m/min"
-        else:
-            ss_display = f"{ss / 12:.1f} ft/min"
-        props.append(("**Sfc Spd**", ss_display))
-        fpr = getattr(t, "feed_per_rev", 0)
-        if fpr > 0:
-            fpr_unit = "mm/rev" if units == "mm" else "in/rev"
-            props.append(("**Feed/Rev**", f"{fpr:.3f} {fpr_unit}"))
-        mss = getattr(t, "max_spindle_speed", 0)
-        if mss > 0:
-            props.append(("**Max RPM**", format_rpm(mss)))
-    elif getattr(t, "is_turning_tool", False):
-        # Turning but not CSS — show RPM + feed/rev if available.
-        props.append(("**Max RPM**", format_rpm(t.max_rpm)))
-        fpr = getattr(t, "feed_per_rev", 0)
-        if fpr > 0:
-            fpr_unit = "mm/rev" if units == "mm" else "in/rev"
-            props.append(("**Feed/Rev**", f"{fpr:.3f} {fpr_unit}"))
-        else:
-            props.append(("**Max Feed**", format_feedrate(t.max_feedrate, units)))
-    else:
-        props.append(("**Max RPM**", format_rpm(t.max_rpm)))
-        props.append(("**Max Feed**", format_feedrate(t.max_feedrate, units)))
+    # Speed/feed: CSS turning shows surface speed and feed/rev, milling max RPM and feed.
+    props.extend((f"**{label}**", value)
+                 for label, value in _fmt.speed_feed_rows(t, units, doc_units))
 
     props.append(("**Time**", seconds_to_hms(t.cycle_time_seconds)))
 
@@ -460,6 +437,7 @@ def _render_combined_tool_lists(
     sheet: "SheetData",
     units: str,
     svg_map: dict[str, str] | None = None,
+    doc_units: str = "mm",
 ) -> str:
     """Build one merged tool card grid per machine across all setups."""
     machine_tools: dict[str, dict[str, "ToolInfo"]] = {}
@@ -488,7 +466,8 @@ def _render_combined_tool_lists(
     for machine, tmap in machine_tools.items():
         sorted_tools = sorted(tmap.values(),
                               key=lambda t: (t.tool_number, t.uid))
-        parts.append(_render_tool_cards(sorted_tools, machine, units, svg_map))
+        parts.append(_render_tool_cards(sorted_tools, machine, units, svg_map,
+                                        doc_units=doc_units))
         parts.append("")
 
     return "\n".join(parts)

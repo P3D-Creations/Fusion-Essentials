@@ -135,6 +135,13 @@ class TestTipShapes:
         assert {round(rr, 6) for _, rr in pts} == {2.25}
         assert overlays == [("circle", (3.0, 0.0, 3.0), "probe")]
 
+    def test_center_drill_countersink_uses_the_half_angle_like_every_taper(self, r, ToolInfo):
+        # A 60 deg countersink: TA 30 from the axis, so r grows tan(30) per mm above the pilot.
+        t = _mill(ToolInfo, tool_type="center drill", diameter=1.0, tip_diameter=0.3,
+                  tip_length=0.4, tip_angle=118.0, taper_angle=30.0)
+        pts, _ = _outline(r, t)
+        assert _r_at(pts, 5.0) == pytest.approx(1.5 + 1.0 * 0.57735, rel=1e-3)
+
     def test_thread_mill_teeth_alternate_between_major_and_minor(self, r, ToolInfo):
         t = _mill(ToolInfo, tool_type="thread mill", diameter=1.0, flute_length=0.45,
                   thread_pitch=0.15, thread_profile_angle=60.0, shoulder_diameter=0.8)
@@ -151,6 +158,22 @@ class TestClipZ:
 
     def test_crossings_are_interpolated(self, r):
         assert r._clip_z([(0.0, 0.0), (10.0, 10.0)], 2.0, 4.0) == [(2.0, 2.0), (4.0, 4.0)]
+
+
+def _zones(r, svg):
+    """{zone: (y_top, y_bottom, width)} of each zone polygon in px, plus the gauge line's y."""
+    out = {}
+    root = ET.fromstring(svg)
+    for zone in ("flute", "shoulder", "shaft", "holder"):
+        polys = [e for e in root.iter() if e.tag.endswith("polygon")
+                 and e.get("fill") == r.STYLE[zone][0]]
+        if polys:
+            pts = [tuple(map(float, p.split(","))) for p in polys[0].get("points").split()]
+            ys, xs = [y for _, y in pts], [x for x, _ in pts]
+            out[zone] = (min(ys), max(ys), max(xs) - min(xs))
+    gauge = [e for e in root.iter() if e.tag.endswith("line")]
+    out["gauge"] = float(gauge[0].get("y1"))
+    return out
 
 
 class TestMillingSvg:
@@ -172,6 +195,27 @@ class TestMillingSvg:
                   if e.get("fill") == r.STYLE["holder"][0]][0]
         ys = [float(p.split(",")[1]) for p in holder.get("points").split()]
         assert len(set(round(y, 1) for y in ys if y < min(ys) + 3)) >= 2, "zig-zag top edge"
+
+    @pytest.mark.parametrize("tool_type", ["flat end mill", "ball end mill", "drill",
+                                           "chamfer mill", "reamer", "spot drill"])
+    def test_zones_span_flute_shoulder_and_shaft_lengths(self, r, ToolInfo, tool_type):
+        # _mill: flutes 0-20 mm, shoulder 20-30 mm, shaft 30-40 mm up to the gauge line.
+        t = _mill(ToolInfo, tool_type=tool_type, tip_angle=118.0, taper_angle=30.0,
+                  tip_diameter=0.3, shoulder_diameter=0.8)
+        z = _zones(r, r.render_tool_svg(t))
+        y_tip = z["flute"][1]
+        s = (y_tip - z["gauge"]) / 40.0
+        assert s > 0
+        assert z["flute"][0] == pytest.approx(y_tip - 20 * s, abs=0.02)
+        assert z["shoulder"][:2] == pytest.approx((y_tip - 30 * s, y_tip - 20 * s), abs=0.02)
+        assert z["shaft"][:2] == pytest.approx((z["gauge"], y_tip - 30 * s), abs=0.02)
+        assert z["shoulder"][2] == pytest.approx(8 * s, abs=0.02)   # shoulder diameter 8 mm
+        assert z["holder"][1] == pytest.approx(z["gauge"], abs=0.02)
+
+    def test_flute_width_is_the_diameter_at_the_stickouts_scale(self, r, ToolInfo):
+        z = _zones(r, r.render_tool_svg(_mill(ToolInfo, shoulder_diameter=0.8)))
+        s = (z["flute"][1] - z["gauge"]) / 40.0
+        assert z["flute"][2] == pytest.approx(10 * s, abs=0.02)
 
     def test_a_wide_tool_is_fitted_to_the_width_cap(self, r, ToolInfo):
         t = _mill(ToolInfo, tool_type="slot mill", diameter=50.0, flute_length=0.3,
@@ -253,6 +297,37 @@ class TestTurning:
                                       is_turning_tool=False))
         fills = {e.get("fill") for e in ET.fromstring(svg).iter() if e.tag.endswith("polygon")}
         assert r.STYLE["insert"][0] in fills and r.STYLE["flute"][0] not in fills
+
+
+class TestSavingDrawings:
+    def test_one_failing_tool_costs_only_its_own_drawing(self, r, ToolInfo, tmp_path,
+                                                          monkeypatch):
+        real = r.tool_svg_markup
+
+        def markup(tool, *a, **kw):
+            if tool.tool_number == 7:
+                raise RuntimeError("boom")
+            return real(tool, *a, **kw)
+        monkeypatch.setattr(r, "tool_svg_markup", markup)
+        tools = [_mill(ToolInfo, tool_number=n, description=f"Mill {n}") for n in (1, 7, 9)]
+        paths, failures = r.save_all_tool_svgs(tools, str(tmp_path), "Doc")
+        assert sorted(paths) == sorted(r.drawing_key(t) for t in (tools[0], tools[2]))
+        assert failures == ["T7 Mill 7: RuntimeError: boom"]
+
+    def test_the_same_number_on_two_machines_gets_each_tools_own_drawing(self, r, ToolInfo,
+                                                                          tmp_path):
+        md = _load("markdown_writer")
+        a = _mill(ToolInfo, tool_number=5, uid="T5", guid="A", description="T5")
+        b = _mill(ToolInfo, tool_number=5, uid="T5", guid="B", description="T5", diameter=0.3)
+        paths, failures = r.save_all_tool_svgs([a, b], str(tmp_path), "Doc")
+        assert failures == [] and len(paths) == 2
+        block_b = md._single_tool_block(b, "mm", paths)
+        assert md._read_svg_inline(paths[r.drawing_key(b)]) in block_b
+        assert md._read_svg_inline(paths[r.drawing_key(a)]) not in block_b
+
+    def test_a_holder_with_zero_diameters_still_renders(self, r, ToolInfo):
+        t = ToolInfo(tool_type="holder", holder_segments=[(30.0, 0.0, 0.0)])
+        assert ET.fromstring(r.render_tool_svg(t)).get("width")
 
 
 @pytest.mark.parametrize("tool_type", [

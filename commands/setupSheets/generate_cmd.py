@@ -130,23 +130,17 @@ def _run_pipeline() -> None:
         svg_dir = os.path.join(tempfile.gettempdir(), "SetupSheets")
     os.makedirs(svg_dir, exist_ok=True)
 
+    # Every tool of every setup; save_all_tool_svgs draws each drawing key once, so
+    # the same T-number holding different tools on two machines gets two drawings.
     all_tools = []
     for si in sheet_data.setups:
         all_tools.extend(si.tools)
-    # Deduplicate by uid to avoid rendering the same tool variant twice.
-    seen_uids: set[str] = set()
-    unique_tools = []
-    for t in all_tools:
-        uid = t.uid or f"T{t.tool_number}"
-        if uid not in seen_uids:
-            seen_uids.add(uid)
-            unique_tools.append(t)
 
     from .formatters import detect_units, resolve_units
     tool_units = resolve_units(settings.get("tool_units", "document"),
                                detect_units(cam_product))
-    tool_svg_paths = tool_renderer.save_all_tool_svgs(
-        unique_tools, svg_dir, doc_name, units=tool_units,
+    tool_svg_paths, drawing_failures = tool_renderer.save_all_tool_svgs(
+        all_tools, svg_dir, doc_name, units=tool_units,
     )
 
     # 3. Clipboard -------------------------------------------------------
@@ -187,12 +181,18 @@ def _run_pipeline() -> None:
                     f"{t.conflict_reason}"
                 )
 
-    msg = "Setup sheet generated successfully."
+    msg = ("Setup sheet generated, but some tool drawings failed." if drawing_failures
+           else "Setup sheet generated successfully.")
     if conflicts:
         msg += (
             "\n\n\u26A0 TOOL NUMBER CONFLICTS DETECTED:\n"
             + "\n".join(conflicts)
             + "\n\nConflicting tools are highlighted in the setup sheet."
+        )
+    if drawing_failures:
+        msg += (
+            "\n\nThese tools have no drawing on the sheet:\n  "
+            + "\n  ".join(drawing_failures)
         )
 
     if settings.get("debug_logging", False):

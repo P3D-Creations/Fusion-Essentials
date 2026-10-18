@@ -9,18 +9,19 @@ for the part an operation's ``toolJson`` supplies.
 Units
 -----
 Every number in a tool JSON is in that tool's ``unit`` ("inches" or
-"millimeters"); a milling holder carries its own ``unit``.  ``ToolInfo``
-keeps Fusion's internal convention, matching what ``cam_data`` stores:
+"millimeters"); a milling holder carries its own ``unit``, so an inch tool
+can sit in a mm holder.  ``ToolInfo`` keeps Fusion's internal convention,
+matching what ``cam_data`` stores:
 
 - scalar lengths (diameter, flute_length, ...) in **cm**;
 - ``holder_segments`` / ``shaft_sections`` / ``form_profile`` in **mm**;
-- ``tip_angle`` as the FULL point angle in degrees (JSON ``SIG`` is already
-  the full angle: 118 for a jobber drill, 90 for a spot drill);
-- ``taper_angle`` as the half angle from the axis in degrees (JSON ``TA``).
+- ``tip_angle`` and ``taper_angle`` as :func:`tip_full_angle` and
+  :func:`taper_half_angle` define them, for every tool type.
 
-Length below holder is ``assemblyGaugeLength - holder.gaugeLength`` when a
-holder is present (it equals ``LB`` in every library tool measured), else
-``LB``.
+Length below holder is ``LB``.  Only without one is it
+``assemblyGaugeLength`` (tool unit) minus ``holder.gaugeLength`` (holder
+unit), each converted to cm by its own unit.  Either way it never exceeds
+the overall length (:func:`clamp_length_below_holder`).
 
 Solid (insert-less) turning tools
 ---------------------------------
@@ -35,9 +36,11 @@ solid body.  See :data:`SOLID_TAG_HELP`.
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import re
+from dataclasses import fields
 from typing import Any
 
 from .sheet_data import ToolInfo
@@ -67,9 +70,45 @@ def has_solid_tag(*texts: str) -> bool:
     return any(_SOLID_TAG_RE.search(t or "") for t in texts)
 
 
+_SOLID_TAG_SPAN_RE = re.compile(r"[ \t]*" + _SOLID_TAG_RE.pattern + r"[ \t]*",
+                                re.IGNORECASE)
+
+
 def strip_solid_tag(text: str) -> str:
-    """Return *text* without the ``[solid]`` tag (and the spaces it leaves)."""
-    return " ".join(_SOLID_TAG_RE.sub(" ", text or "").split())
+    """Return *text* without the ``[solid]`` tag; whitespace away from the tag is kept."""
+    def _gap(m):
+        inner = m.start() > 0 and m.end() < len(m.string)
+        return " " if inner else ""
+    return _SOLID_TAG_SPAN_RE.sub(_gap, text or "")
+
+
+# ---------------------------------------------------------------------------
+# Angle conventions: the one place.  ToolInfo.tip_angle is the FULL point angle
+# (118 for a jobber drill, 90 for a spot drill) and ToolInfo.taper_angle the
+# HALF angle from the tool axis (45 for a 90 deg chamfer mill, 30 for a 60 deg
+# center-drill countersink), for every tool type.  Both decoders (this module
+# and cam_data's parameter reads) go through these two helpers.
+# ---------------------------------------------------------------------------
+
+def tip_full_angle(sig: float) -> float:
+    """A point angle in degrees (JSON ``SIG``, ``tool_tipAngle``) as the full angle."""
+    # LIVE CHECK: read geometry.SIG of a stock 118 deg jobber drill: 118 proves the full
+    # angle (keep), 59 means the half angle (return sig * 2).
+    return sig
+
+
+def taper_half_angle(ta: float, tool_type: str = "") -> float:
+    """A taper angle in degrees (JSON ``TA``, ``tool_taperedAngle``) as the half angle."""
+    # LIVE CHECK: read geometry.TA of a stock 90 deg chamfer mill (45 = half) and of a
+    # 60 deg center drill: 30 proves the half angle (keep); 60 means a center drill's TA is
+    # included (return ta / 2 when "center drill" is in tool_type).
+    return ta
+
+
+def clamp_length_below_holder(t: ToolInfo) -> None:
+    """Cap the stickout at the overall length; runs after every overlay."""
+    if t.overall_length > 0 and t.length_below_holder > t.overall_length:
+        t.length_below_holder = t.overall_length
 
 
 def unit_scales(unit: str | None) -> tuple[float, float]:
@@ -202,24 +241,29 @@ def from_tool_json(tool_json: Any) -> ToolInfo:
     t.diameter = _num(geom, "DC") * to_cm
     t.flute_length = _num(geom, "LCF") * to_cm
     t.overall_length = _num(geom, "OAL") * to_cm
-    t.body_length = _num(geom, "LB") * to_cm
-    t.length_below_holder = t.body_length
     t.number_of_flutes = int(_num(geom, "NOF"))
 
     apply_tool_json(t, tj)
     if t.is_turning_tool:
         t.compensation_offset = int(_num(post, "compensation-offset"))
+    clamp_length_below_holder(t)
     return t
 
 
 def apply_tool_json(t: ToolInfo, tj: dict) -> None:
-    """Overlay what a tool JSON defines onto *t* (shared with ``cam_data``).
+    """Overlay what a tool JSON defines onto *t* (shared with ``cam_data``), all or nothing.
 
-    ``cam_data`` first fills *t* from the operation's parameters and then
-    calls this with ``op.toolJson``; the JSON wins wherever it carries a
-    value, except ``tip_angle``, which it only fills when still 0 (the
-    ``tool_tipAngle`` parameter is read after this and stays authoritative).
+    The JSON wins wherever it carries a value, except ``tip_angle``, filled only while
+    still 0.  A decode that raises leaves *t* exactly as it was.
     """
+    staged = copy.deepcopy(t)
+    _overlay(staged, tj)
+    for f in fields(t):
+        setattr(t, f.name, getattr(staged, f.name))
+
+
+def _overlay(t: ToolInfo, tj: dict) -> None:
+    """Write the JSON's values into *t* (a staged copy: this may raise partway)."""
     to_mm, to_cm = unit_scales(tj.get("unit"))
     geom = tj.get("geometry") or {}
     post = tj.get("post-process") or {}
@@ -228,6 +272,8 @@ def apply_tool_json(t: ToolInfo, tj: dict) -> None:
     tj_type = tj.get("type", "") or ""
     if tj_type:
         t.tool_type = tj_type
+    if tj.get("guid"):
+        t.guid = str(tj["guid"])
     if tj.get("vendor"):
         t.vendor = tj["vendor"]
     t.comment = post.get("comment", "") or t.comment
@@ -236,7 +282,7 @@ def apply_tool_json(t: ToolInfo, tj: dict) -> None:
     t.description = strip_solid_tag(t.description)
 
     # Holder segments use the holder's own unit when it states one.
-    h_to_mm, _ = unit_scales(holder.get("unit") or tj.get("unit"))
+    h_to_mm, h_to_cm = unit_scales(holder.get("unit") or tj.get("unit"))
     if holder.get("segments"):
         t.holder_segments = _segments(holder.get("segments"), h_to_mm)
     elif tj_type.lower() == "holder" and tj.get("segments"):
@@ -251,11 +297,11 @@ def apply_tool_json(t: ToolInfo, tj: dict) -> None:
         t.corner_radius = _num(geom, "RE") * to_cm
 
     if t.tip_angle == 0:
-        t.tip_angle = (_num(geom, "SIG") or _num(geom, "tip-angle")
-                       or _num(geom, "CSA"))
+        t.tip_angle = tip_full_angle(_num(geom, "SIG") or _num(geom, "tip-angle")
+                                     or _num(geom, "CSA"))
     ta = _num(geom, "TA") or _num(geom, "taper-angle")
     if ta > 0:
-        t.taper_angle = ta
+        t.taper_angle = taper_half_angle(ta, t.tool_type)
 
     tip_d = _num(geom, "tip-diameter")
     if tip_d > 0:
@@ -279,10 +325,15 @@ def apply_tool_json(t: ToolInfo, tj: dict) -> None:
     if isinstance(geom.get("profile"), list):
         t.form_profile = tessellate_profile(geom["profile"], to_mm)
 
-    agl = _num(geom, "assemblyGaugeLength")
-    hgl = _num(holder, "gaugeLength")
-    if agl > 0 and hgl > 0 and agl - hgl > 0:
-        t.length_below_holder = (agl - hgl) * to_cm
+    lb = _num(geom, "LB") * to_cm
+    agl = _num(geom, "assemblyGaugeLength") * to_cm
+    hgl = _num(holder, "gaugeLength") * h_to_cm
+    if lb > 0:
+        t.body_length = t.length_below_holder = lb
+    elif agl > 0 and hgl > 0 and agl > hgl:
+        # LIVE CHECK: an inch tool in a mm holder: assemblyGaugeLength * 25.4 minus
+        # holder.gaugeLength (mm) should equal LB * 25.4, proving agl is in the tool's unit.
+        t.length_below_holder = agl - hgl
 
     if tj_type.lower().startswith("turning"):
         t.is_turning_tool = True
