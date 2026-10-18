@@ -16,7 +16,8 @@
         clean / dedupe:      {}            (the document tool library)
         preset:              {operation_ids: [id], preset_action: 'update'|'new', new_name}
     adsk.fusionSendData('apply',     {rid, plan_id, ...})
-        pull: {replace_in, rows: [{id, chosen, groups}]}   push: {rows: [{id, update_document, candidates}]}
+        pull: {replace_in, rows: [{id, chosen, groups, presets_from: 'copy'|'master'}]}
+        push: {rows: [{id, update_document, candidates}]}
         audit / clean: {rows: [{id, enabled}]}
         dedupe: {rows: [{id, action: 'merge'|'renumber'|'skip', keep: guid, renumber: {guid: number}}]}
         preset: {action: 'update'|'new', name}
@@ -140,6 +141,23 @@ button.caret { border: none; background: none; padding: 0; min-height: 0; border
 .outcome { margin-top: 6px; }
 .outcome div { padding: 1px 0; }
 label.dis { opacity: .5; cursor: default; }
+/* candidate picker: the Tool Library's dense tool table */
+.picker-wrap { padding: 8px; min-width: 0; }
+.picker-scroll { overflow-x: auto; border: 1px solid var(--line2); background: var(--panel); }
+table.picker { font-size: 11px; white-space: nowrap; }
+table.picker th { background: var(--head); border-bottom: 1px solid var(--line); padding: 2px 6px; }
+table.picker td { padding: 1px 6px; border-bottom: none; vertical-align: middle; }
+table.picker tr.pick { cursor: pointer; }
+table.picker tr.pick td { border-top: 1px solid var(--line2); }
+table.picker tr.pick:hover, table.picker tr.pick:hover + tr.signals { background: var(--head); }
+table.picker tr.on, table.picker tr.on + tr.signals { background: var(--sel); }
+table.picker tr.signals td { white-space: normal; padding: 0 6px 3px; color: var(--muted); }
+table.picker td.desc { white-space: normal; min-width: 140px; }
+table.picker .thumb.small { height: 28px; width: 44px; }
+table.picker .thumb.small svg { max-height: 26px; }
+.rank { font-weight: 600; }
+.rank.possible, .rank.low { font-weight: normal; color: var(--muted); }
+.detail { margin-top: 8px; }
 .doc-group { background: var(--panel); border: 1px solid var(--line); margin-bottom: 10px; }
 .doc-group .group-body > div { margin: 3px 0; }
 .choices .opt { padding: 2px 0; align-items: center; }
@@ -724,7 +742,11 @@ function suggestedFolders(ids) {
   S.init.libraries.tree.forEach(r => walk(r, []));
   return out;
 }
-function suggestedLibs(s) { return suggestedFolders(s.folders).flatMap(f => libsOf(f.node)); }
+function suggestedLibs(s) { return suggestedFolders(s.folders).flatMap(f => usableLibs(f.node)); }
+// The libraries below a node that matching may use (Settings > Tool Sync excludes the rest).
+function usableLibs(node) { return libsOf(node).filter(l => !l.excluded); }
+const EXCLUDED_TIP = 'Excluded from matching in Settings > Tool Sync. Preview skips it.';
+const MASTER_TIP = 'A master library in Settings > Tool Sync: its presets hold the ideal cutting values.';
 
 function picksMatch(s) {
   const libs = suggestedLibs(s);
@@ -735,7 +757,7 @@ function picksMatch(s) {
 
 function applySuggestion(s) {
   const found = suggestedFolders(s.folders);
-  const libs = found.flatMap(f => libsOf(f.node));
+  const libs = found.flatMap(f => usableLibs(f.node));
   if (!libs.length) return;
   if (S.mode === 'push') S.pushLibraries = new Set(libs.map(l => l.url));
   else if (S.mode === 'pull') S.pullLibrary = libs[0].url;
@@ -799,13 +821,17 @@ function touchLibs() { if (S.mode in S.libsTouched) S.libsTouched[S.mode] = true
 function renderNode(node, q, root, suggested) {
   if (!matches(node, q)) return null;
   if (node.kind === 'library') {
+    // Limit Spindle Speed does not match tools, so an excluded library stays selectable there.
+    const off = !!node.excluded && S.mode !== 'audit';
     const input = S.mode !== 'pull'
-      ? h('input', {type: 'checkbox', checked: pickedSet().has(node.url), onchange: e => {
+      ? h('input', {type: 'checkbox', checked: pickedSet().has(node.url), disabled: off, onchange: e => {
           touchLibs(); if (e.target.checked) pickedSet().add(node.url); else pickedSet().delete(node.url); renderLibs(); renderChooseState(); }})
-      : h('input', {type: 'radio', name: 'pull-lib', checked: S.pullLibrary === node.url, onchange: () => { touchLibs(); S.pullLibrary = node.url; renderLibs(); renderChooseState(); }});
+      : h('input', {type: 'radio', name: 'pull-lib', checked: S.pullLibrary === node.url, disabled: off, onchange: () => { touchLibs(); S.pullLibrary = node.url; renderLibs(); renderChooseState(); }});
     const on = S.mode === 'pull' ? S.pullLibrary === node.url : pickedSet().has(node.url);
-    return h('div', {class: 'tnode'}, h('label', {class: 'trow' + (on ? ' on' : ''), title: node.path},
-      h('span', {class: 'caret'}), input, h('span', {text: node.name})));
+    return h('div', {class: 'tnode'}, h('label', {class: 'trow' + (on ? ' on' : '') + (off ? ' dis' : ''), title: node.path},
+      h('span', {class: 'caret'}), input, h('span', {text: node.name}),
+      node.excluded ? h('span', {class: 'marker', title: EXCLUDED_TIP, text: 'Excluded'}) : null,
+      node.master ? h('span', {class: 'marker', title: MASTER_TIP, text: 'Master'}) : null));
   }
   const open = q ? true : S.open.has(node.id);
   const libs = libsOf(node);
@@ -813,16 +839,18 @@ function renderNode(node, q, root, suggested) {
   const row = h('div', {class: 'trow'},
     h('button', {type: 'button', class: 'caret', text: open ? '\u25BE' : '\u25B8', 'aria-label': open ? 'Collapse' : 'Expand',
       'aria-expanded': open ? 'true' : 'false', onclick: () => toggleOpen(node.id)}));
-  if (S.mode !== 'pull' && libs.length) {
+  const usable = S.mode === 'audit' ? libs : usableLibs(node);
+  if (S.mode !== 'pull' && usable.length) {
     const set = pickedSet();
-    const n = libs.filter(l => set.has(l.url)).length;
-    const box = h('input', {type: 'checkbox', checked: n === libs.length, title: 'Select every library in this folder.', onchange: e => {
-      touchLibs(); libs.forEach(l => e.target.checked ? set.add(l.url) : set.delete(l.url)); renderLibs(); renderChooseState(); }});
-    box.indeterminate = n > 0 && n < libs.length;
+    const n = usable.filter(l => set.has(l.url)).length;
+    const box = h('input', {type: 'checkbox', checked: n === usable.length, title: 'Select every library in this folder.', onchange: e => {
+      touchLibs(); usable.forEach(l => e.target.checked ? set.add(l.url) : set.delete(l.url)); renderLibs(); renderChooseState(); }});
+    box.indeterminate = n > 0 && n < usable.length;
     row.appendChild(box);
   }
   row.appendChild(h('span', {class: 'fname', text: node.name, onclick: () => toggleOpen(node.id)}));
   row.appendChild(h('span', {class: 'marker', text: '(' + libs.length + ')'}));
+  if (node.excluded) row.appendChild(h('span', {class: 'marker', title: EXCLUDED_TIP, text: 'Excluded'}));
   if (node.machine && node.machine.cap) row.appendChild(h('span', {class: 'marker', title: MACHINE_TIP, text: capText(node.machine.cap)}));
   if (isSuggested) row.appendChild(h('span', {class: 'marker', title: 'Matches the machine of the setups.', text: 'Suggested'}));
   const el = h('div', {class: 'tnode' + (root ? ' root' : '')}, row);
@@ -835,6 +863,7 @@ function toggleOpen(id) { if (S.open.has(id)) S.open.delete(id); else S.open.add
 // Matching group
 // ------------------------------------------------------------------------------------------------
 const METHOD_NOTES = {
+  auto: 'Product ID, vendor, geometry, description and holder together. Each match shows its rank and the evidence.',
   product_id: "The vendor's product ID. Reliable when tools carry one.",
   description: "The tool's description. When two tools have the same description, both are listed.",
   geometry: 'Type and cutting geometry (diameter, flutes, corner radius, lengths). Length below holder is ignored.',
@@ -919,7 +948,7 @@ function initDecisions() {
   const p = S.plan;
   p.rows.forEach(row => {
     if (p.mode === 'pull') {
-      S.dec[row.id] = {chosen: row.chosen, groups: new Set(S.groupDefaults.pull)};
+      S.dec[row.id] = {chosen: row.chosen, groups: new Set(S.groupDefaults.pull), presetsFrom: 'copy'};
     } else if (p.mode === 'push') {
       const cands = {};
       row.candidates.forEach(c => {
@@ -950,10 +979,15 @@ function reviewHeadline() {
 // ------------------------------------------------------------------------------------------------
 // Review rendering
 // ------------------------------------------------------------------------------------------------
+// A pull candidate's changes and refusals for the row's preset source (machine copy or master).
+function fromMaster(c, d) { return d.presetsFrom === 'master' && !!c.master && !!c.master.available; }
+function candChanges(c, d) { return fromMaster(c, d) ? c.master.changes : c.changes; }
+function candRefused(c, d) { return fromMaster(c, d) ? c.master.refused : c.refused; }
+
 function effectivePullGroups(row) {
   const d = S.dec[row.id];
   const cand = row.candidates.find(c => c.ref === d.chosen);
-  const refused = cand ? cand.refused : {};
+  const refused = cand ? candRefused(cand, d) : {};
   return new Set([...d.groups].filter(g => !(g in refused)));
 }
 
@@ -981,7 +1015,7 @@ function pendingWrites() {
       if (!d.chosen) return;
       const cand = row.candidates.find(c => c.ref === d.chosen);
       const g = effectivePullGroups(row);
-      if (cand && cand.changes.some(c => g.has(c.group))) n += 1;
+      if (cand && candChanges(cand, d).some(c => g.has(c.group))) n += 1;
     } else if (p.mode === 'push') {
       row.candidates.forEach(c => {
         const cd = d.cands[c.ref];
@@ -1016,6 +1050,8 @@ function renderReview() {
   let text = MODE_SUMMARY[p.mode] + ': ' + p.rows.length;
   if (p.mode === 'pull' || p.mode === 'push') {
     if (counts.ambiguous) text += ', ' + counts.ambiguous + ' with multiple matches';
+    if (counts.review) text += ', ' + counts.review + ' with one possible match';
+    if (counts.conflict) text += ', ' + counts.conflict + ' sharing a library tool';
     if (counts.none) text += ', ' + counts.none + ' without a match';
   }
   if (p.mode === 'dedupe') text += ' groups (' + (counts.identical || 0) + ' identical, ' + (counts.near || 0) + ' similar)';
@@ -1055,8 +1091,22 @@ function renderReviewControls() {
 
 const STATUS = {
   match: ['Matched.', ''], ambiguous: ['Multiple matches. Select one.', 'warn'],
+  review: ['One match, not selected automatically. Select it to use it.', 'warn'],
+  conflict: ['Matches the same library tool as another document tool. Select one.', 'warn'],
   none: ['No match in this library.', 'bad'], no_tool: ['The operation has no tool.', 'bad'],
 };
+
+// The rank of a candidate, as the Tool Library would show a column value: plain text.
+function rankText(c) {
+  return c.rank ? h('span', {class: 'rank ' + c.rank.tier, title: c.rank.tip, text: c.rank.label}) : null;
+}
+function signalLine(c) {
+  return c.rank && c.rank.signals.length ? h('div', {class: 'muted small', text: c.rank.signals.join(' ')}) : null;
+}
+function noMatchText(where) {
+  const m = S.lastRequest.method;
+  return 'No tool in ' + where + ' matches' + (m === 'auto' ? '.' : ' by ' + methodLabel(m) + '.');
+}
 
 function groupBoxes(groups, refused, onChange) {
   const box = h('div', {class: 'checks'});
@@ -1120,29 +1170,66 @@ function pullStrip(row) {
   if (row.candidates.length) {
     const picked = row.candidates.find(c => c.ref === d.chosen);
     left.appendChild(h('div', {class: 'line', style: 'font-weight:600', text: 'Copy'}));
-    left.appendChild(groupBoxes(d.groups, picked ? picked.refused : {}, () => renderReview()));
+    left.appendChild(groupBoxes(d.groups, picked ? candRefused(picked, d) : {}, () => renderReview()));
   }
-  const cands = h('div', {class: 'cands'});
-  row.candidates.forEach(c => {
-    const isPicked = d.chosen === c.ref;
-    cands.appendChild(h('div', {class: 'cand' + (isPicked ? ' picked' : (d.chosen ? ' dim' : ''))},
-      h('label', {class: 'ctl'}, h('input', {type: 'radio', name: 'pick-' + row.id, checked: isPicked, disabled: !!S.results,
-        onchange: () => { d.chosen = c.ref; renderReview(); }}), h('span', {text: 'Use this tool'})),
-      h('div', {class: 'title', text: c.title}), thumb(c.svg), factLine(c.facts),
-      refusedList(c.refused), (c.notes || []).map(n => h('div', {class: 'muted', text: n})),
-      changeTable(c.changes, eff), outcomeFor(row.id, c.ref)));
-  });
+  (row.notes || []).forEach(n => left.appendChild(h('div', {class: 'warn line', text: n})));
+  const wrap = h('div', {class: 'picker-wrap'});
   if (!row.candidates.length) {
-    cands.appendChild(h('div', {class: 'muted', text: row.status === 'no_tool' ? 'The operation has no tool.' :
-      'No tool in this library matches by ' + methodLabel(S.lastRequest.method) + '.'}));
+    wrap.appendChild(h('div', {class: 'muted', text: row.status === 'no_tool' ? 'The operation has no tool.' : noMatchText('this library')}));
   } else {
-    cands.appendChild(h('div', {class: 'cand' + (d.chosen ? ' dim' : ' picked')},
-      h('label', {class: 'ctl'}, h('input', {type: 'radio', name: 'pick-' + row.id, checked: !d.chosen, disabled: !!S.results,
-        onchange: () => { d.chosen = null; renderReview(); }}), h('span', {text: 'None'})),
-      h('div', {class: 'muted', text: 'Leave this tool unchanged.'}),
-      d.chosen ? null : outcomeFor(row.id)));
+    wrap.appendChild(h('div', {class: 'picker-scroll'}, pickerTable(row)));
+    wrap.appendChild(pickedDetail(row, eff));
   }
-  return h('div', {class: 'strip'}, left, cands);
+  return h('div', {class: 'strip'}, left, wrap);
+}
+
+// The candidates as the Tool Library lists tools: one dense row each, the evidence below it.
+function pickerTable(row) {
+  const d = S.dec[row.id];
+  const cols = S.init.settings.columns;
+  const choose = ref => () => { if (S.results || d.chosen === ref) return; d.chosen = ref; renderReview(); };
+  const radio = (ref, label) => h('input', {type: 'radio', name: 'pick-' + row.id, checked: d.chosen === ref,
+    disabled: !!S.results, 'aria-label': label, onchange: choose(ref)});
+  const body = [];
+  row.candidates.forEach(c => {
+    const on = d.chosen === c.ref;
+    body.push(h('tr', {class: 'pick' + (on ? ' on' : ''), onclick: choose(c.ref)},
+      h('td', {}, radio(c.ref, 'Select ' + c.title)), h('td', {}, rankText(c)), h('td', {}, thumb(c.svg, true)),
+      cols.map(col => h('td', {class: col.key === 'description' ? 'desc' : null, text: (c.cols || {})[col.key] || ''}))));
+    body.push(h('tr', {class: 'signals'}, h('td', {}), h('td', {colspan: String(cols.length + 2)}, signalLine(c))));
+  });
+  body.push(h('tr', {class: 'pick' + (d.chosen ? '' : ' on'), onclick: choose(null)},
+    h('td', {}, radio(null, 'None')), h('td', {colspan: String(cols.length + 2), text: 'None'})));
+  return h('table', {class: 'picker'},
+    h('thead', {}, h('tr', {}, h('th', {}), h('th', {text: 'Rank'}), h('th', {}), cols.map(col => h('th', {text: col.label})))),
+    h('tbody', {}, body));
+}
+
+// The selected candidate: its drawing, the master chain, the preset source and the changes.
+function pickedDetail(row, eff) {
+  const d = S.dec[row.id];
+  const c = row.candidates.find(x => x.ref === d.chosen);
+  if (!c) return h('div', {class: 'detail'}, h('div', {class: 'muted', text: 'None is selected: this tool is left unchanged.'}), outcomeFor(row.id));
+  const box = h('div', {class: 'detail'}, h('div', {class: 'title', text: c.title}), thumb(c.svg), factLine(c.facts));
+  if (c.master) {
+    c.master.lines.forEach(t => box.appendChild(h('div', {class: 'muted', text: t})));
+    if (c.master.available) {
+      const limit = c.master.cap ? ', limited to ' + Math.round(c.master.cap) + ' rpm' : '';
+      const opt = (v, text, tip) => h('label', {class: 'opt', title: tip}, h('input', {type: 'radio', name: 'source-' + row.id, value: v,
+        checked: (d.presetsFrom || 'copy') === v, disabled: !!S.results, onchange: () => { d.presetsFrom = v; renderReview(); }}), h('span', {text: text}));
+      box.appendChild(h('fieldset', {}, h('legend', {text: 'Preset values from'}),
+        opt('copy', 'Machine copy', "The library tool's presets as they are."),
+        opt('master', 'Master copy' + limit, "The master copy's presets, with the spindle speed limited to the machine's maximum and the feed per tooth kept.")));
+    }
+  }
+  const refused = refusedList(candRefused(c, d));
+  if (refused) box.appendChild(refused);
+  (c.notes || []).forEach(n => box.appendChild(h('div', {class: 'muted', text: n})));
+  box.appendChild(changeTable(candChanges(c, d), eff));
+  if (fromMaster(c, d)) { const cl = clampList(c.master.clamps, c.master.cap); if (cl) box.appendChild(cl); }
+  const out = outcomeFor(row.id, c.ref);
+  if (out) box.appendChild(out);
+  return box;
 }
 
 function pushStrip(row) {
@@ -1167,6 +1254,7 @@ function pushStrip(row) {
       h('label', {class: 'ctl'}, h('input', {type: 'checkbox', checked: cd.enabled, disabled: !!S.results,
         onchange: e => { cd.enabled = e.target.checked; renderReview(); }}), h('span', {text: 'Update this library tool'})),
       h('div', {class: 'title', text: c.title}),
+      h('div', {}, rankText(c)), signalLine(c),
       h('div', {class: 'muted', text: c.library}), machineText(c.machine, c.cap),
       (c.notes || []).map(n => h('div', {class: 'warn', text: n})),
       thumb(c.svg), factLine(c.facts),
@@ -1174,7 +1262,7 @@ function pushStrip(row) {
       groupBoxes(cd.groups, c.refused, () => renderReview()),
       refusedList(c.refused), changeTable(c.changes, cd.groups), clampList(clampsFor(c, cd), c.cap), outcomeFor(row.id, c.ref)));
   });
-  if (!row.candidates.length) cands.appendChild(h('div', {class: 'muted', text: 'No tool in the selected libraries matches by ' + methodLabel(S.lastRequest.method) + '.'}));
+  if (!row.candidates.length) cands.appendChild(h('div', {class: 'muted', text: noMatchText('the selected libraries')}));
   return h('div', {class: 'strip'}, left, cands);
 }
 
@@ -1454,7 +1542,11 @@ function applyPayload() {
   const out = {plan_id: p.plan_id, rows: []};
   p.rows.forEach(row => {
     const d = S.dec[row.id];
-    if (p.mode === 'pull') out.rows.push({id: row.id, chosen: d.chosen || 'none', groups: [...effectivePullGroups(row)]});
+    if (p.mode === 'pull') {
+      const cand = row.candidates.find(c => c.ref === d.chosen);
+      out.rows.push({id: row.id, chosen: d.chosen || 'none', groups: [...effectivePullGroups(row)],
+        presets_from: cand && fromMaster(cand, d) ? 'master' : 'copy'});
+    }
     else if (p.mode === 'push') out.rows.push({id: row.id, update_document: d.update_document,
       candidates: row.candidates.map(c => ({ref: c.ref, enabled: d.cands[c.ref].enabled,
         groups: [...d.cands[c.ref].groups].filter(g => !(g in c.refused))}))});

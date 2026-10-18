@@ -46,6 +46,11 @@ MACHINE FOLDERS
     suggests (pre-selects) the folder whose name matches the setups' machine (machines.suggest_machines
     on library.machine_facts); 'init' carries the per-machine suggestions, 'plan' notes picked
     libraries that sit outside them.
+
+MATCHING
+    matching.rank scores every library tool; Settings > Tool Sync > Matching holds whether the
+    best match is selected automatically and at which rank, the libraries matching skips, and the
+    master libraries whose presets Update from Library can offer, limited to the machine.
 """
 
 import json
@@ -100,6 +105,31 @@ DEFAULT_SETTINGS = {
         'options': [matching.METHOD_LABELS[m] for m in matching.METHODS],
         'default': matching.METHOD_LABELS[matching.DEFAULT_METHOD],
     },
+    app_data.AUTO_SELECT_KEY: {
+        'type': 'checkbox', 'default': True,
+        'label': 'Selects a library tool in the preview when it is the one clear match at the '
+                 'minimum rank. Clear it to select every match yourself.',
+    },
+    app_data.THRESHOLD_KEY: {
+        'type': 'dropdown',
+        'label': 'The lowest rank a match needs to be selected automatically. Best: Product ID '
+                 'and geometry agree. Likely: Product ID, or geometry and description, agree.',
+        'options': [app_data.TIER_LABELS['certain'], app_data.TIER_LABELS['likely']],
+        'default': app_data.TIER_LABELS['certain'],
+    },
+    app_data.EXCLUDED_KEY: {
+        'type': 'text', 'default': '',
+        'label': 'Libraries and folders that matching skips, as paths separated by commas, for '
+                 'example Shop Hub/Archive. A name alone matches that folder or library anywhere. '
+                 'They stay in the library list, marked Excluded.',
+    },
+    app_data.MASTER_KEY: {
+        'type': 'text', 'default': '',
+        'label': 'Libraries or folders that hold each tool at its ideal cutting values, as paths '
+                 'separated by commas, for example Shop Hub/All Tools. Update from Library can '
+                 "take a machine copy's presets from its master copy, limited to the machine's "
+                 'maximum spindle speed.',
+    },
     'dialog_buttons': {
         'type': 'checkbox', 'label': 'Add buttons to the operation dialog', 'default': True,
     },
@@ -109,7 +139,11 @@ shared_state.load_settings_init(CMD_ID, CMD_NAME, DEFAULT_SETTINGS, ICON_FOLDER)
 RPM_SECTION = 'Maximum spindle speed (rpm, 0 = no limit)'
 MATCH_SECTION = 'Machine folder match terms'
 SETTINGS_SECTIONS = [
-    ('Matching', [('match_method', 'Method')]),
+    ('Matching', [('match_method', 'Method'),
+                  (app_data.AUTO_SELECT_KEY, 'Select the best match automatically'),
+                  (app_data.THRESHOLD_KEY, 'Minimum rank'),
+                  (app_data.EXCLUDED_KEY, 'Excluded from matching'),
+                  (app_data.MASTER_KEY, 'Master libraries')]),
     (RPM_SECTION, []),
     (MATCH_SECTION, []),
     ('Operation dialog', [('dialog_buttons', 'Add buttons to the operation dialog',
@@ -218,13 +252,17 @@ def _refresh_machine_sections(pairs=()):
 def _current_wording(stored):
     """Give stored Settings rows the code's wording: a stored row keeps the label and options it
     was created with. The match method's options become the current labels and its value the
-    same method's current label. Returns True when anything changed."""
+    same method's current label, except that a row stored before Automatic existed moves from
+    Product ID (the earlier default) to Automatic once. Returns True when anything changed."""
     changed = machines.relabel(stored)
     row = stored.get('match_method') if isinstance(stored, dict) else None
     if isinstance(row, dict):
         labels = [matching.METHOD_LABELS[m] for m in matching.METHODS]
         value = matching.METHOD_LABELS[matching.method_from_label(row.get('default'),
                                                                   row.get('options'))]
+        if len(row.get('options') or ()) == len(matching.LEGACY_METHODS) and \
+                value == matching.METHOD_LABELS['product_id']:
+            value = matching.METHOD_LABELS['auto']
         if row.get('options') != labels or row.get('default') != value:
             row['options'], row['default'] = labels, value
             changed = True
@@ -387,6 +425,7 @@ def _on_init(data):
             'methods': [{'key': k, 'label': matching.METHOD_LABELS[k]} for k in matching.METHODS],
             'groups': [{'key': g, 'label': sync.GROUP_LABELS[g]} for g in sync.GROUPS],
             'default_groups': sync.DEFAULT_GROUPS,
+            'columns': [{'key': k, 'label': label} for k, label in app_data.CANDIDATE_COLUMNS],
         },
         'dialog_buttons': [list(pair) for pair in app_data.DIALOG_BUTTONS],
         'engine': _engine_status(),
@@ -461,14 +500,24 @@ def _plan_pull(data, settings, labels, method, thumbs):
     if not url:
         raise app_data.PageError('Select the library to update from.')
     _known_urls([url])
+    if app_data.split_excluded([url], labels, settings)[1]:
+        raise app_data.PageError(f'Library {app_data.library_label(labels, url)} is excluded from '
+                                 'matching in Settings > Tool Sync. Select another library.')
     ops, every, notes = _scoped_ops(data)
     loaded, load_notes = _load_libraries([url], labels)
     if not loaded:
         raise app_data.PageError(f'Library {app_data.library_label(labels, url)} could not be '
                                  'read. Select Refresh and try again.')
-    rows, state = app_data.pull_plan(ops, every, loaded[0]['tools'], method, thumbs)
     suggestion = app_data.scope_suggestion(ops, _library_pairs or [], settings)
-    notes += load_notes + app_data.suggestion_notes(suggestion, [url], labels)
+    machine = machines.machine_of(url)
+    cap = machines.rpm_cap(settings, machine[0]) if machine else None
+    # The master chain applies to a machine-folder library that is not itself a master.
+    master_list = app_data.master_urls(_library_pairs or [], settings) if machine else []
+    master_list = [] if url in master_list else master_list
+    masters, master_notes = _load_libraries(master_list, labels) if master_list else ([], [])
+    options = app_data.pull_options(settings, url, suggestion, cap, masters)
+    rows, state = app_data.pull_plan(ops, every, loaded[0]['tools'], method, thumbs, options)
+    notes += load_notes + master_notes + app_data.suggestion_notes(suggestion, [url], labels)
     return {'rows': rows, 'notes': notes, 'suggestion': suggestion}, state
 
 
@@ -476,7 +525,12 @@ def _plan_push(data, settings, labels, method, thumbs):
     urls = _known_urls(list(data.get('libraries') or []))
     if not urls:
         raise app_data.PageError('Select at least one library to update.')
+    urls, excluded = app_data.split_excluded(urls, labels, settings)
+    if not urls:
+        raise app_data.PageError('Every selected library is excluded from matching in Settings > '
+                                 'Tool Sync. Select another library.')
     ops, _every, notes = _scoped_ops(data)
+    notes += app_data.excluded_note(excluded, labels)
     use_values = data.get('push_values', 'operation') == 'operation'
     entries = []
     for row in ops:
@@ -490,7 +544,8 @@ def _plan_push(data, settings, labels, method, thumbs):
                                  'and try again.')
     sources = app_data.push_sources(entries, use_values)
     rows, state = app_data.push_plan(sources, loaded, method, settings, labels, thumbs,
-                                     library.write_note)
+                                     library.write_note,
+                                     {'prefs': app_data.match_prefs(settings), 'ctx': {}})
     suggestion = app_data.scope_suggestion(ops, _library_pairs or [], settings)
     notes += load_notes + app_data.suggestion_notes(suggestion, urls, labels)
     return {'rows': rows, 'notes': notes, 'suggestion': suggestion}, state

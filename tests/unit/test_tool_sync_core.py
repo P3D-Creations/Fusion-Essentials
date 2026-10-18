@@ -64,6 +64,13 @@ def _lib_tool(**changes):
     return t
 
 
+def _metric_twin(**changes):
+    """The library tool as a mm tool: the same cutter, so the matcher still pairs it."""
+    geometry = {k: v * 25.4 if k in toolrecord.LENGTH_KEYS else v
+                for k, v in TOOL['geometry'].items()}
+    return _lib_tool(unit='millimeters', geometry=geometry, **changes)
+
+
 class TestMatching:
     def test_every_candidate_is_returned_never_the_last_one_only(self):
         lib = [('a', tool()), ('b', tool(guid='g-2')), ('c', tool(**{'product-id': 'x'}))]
@@ -96,7 +103,7 @@ class TestMatching:
         document_copy = tool(guid='doc-guid')
         assert matching.find(document_copy, [(0, library_original)], 'guid') == []
         assert matching.find(document_copy, [(0, library_original)], 'product_id') == [0]
-        assert matching.DEFAULT_METHOD == 'product_id'
+        assert matching.DEFAULT_METHOD == 'auto'
 
     def test_a_settings_value_with_an_earlier_label_still_names_its_method(self):
         stored = ['Product ID', 'Description (name)', 'Geometry', 'Tool number',
@@ -104,8 +111,8 @@ class TestMatching:
         assert matching.method_from_label('Description', stored) == 'description'
         assert matching.method_from_label('Description (name)', stored) == 'description'
         assert matching.method_from_label('Same library copy (guid)', stored) == 'guid'
-        assert matching.method_from_label('Description (name)', stored[:4]) == 'product_id'
-        assert matching.method_from_label('nonsense', stored) == 'product_id'
+        assert matching.method_from_label('Description (name)', stored[:4]) == matching.DEFAULT_METHOD
+        assert matching.method_from_label('nonsense', stored) == matching.DEFAULT_METHOD
 
     def test_unknown_method_is_refused(self):
         with pytest.raises(ValueError):
@@ -410,7 +417,7 @@ class TestPlanPull:
         assert after is None and why.endswith('Select Preview again.')
 
     def test_resolving_with_a_refused_group_ticked_is_refused(self):
-        metric = _lib_tool(unit='millimeters')
+        metric = _metric_twin()
         rows = plan.plan_pull([{'ref': 'o', 'name': 'x', 'tool': tool(), 'preset': ''}],
                               [(0, metric)], 'product_id')
         after, why = plan.resolve_pull(rows[0], 0, ['lbh', 'presets'])
@@ -443,7 +450,9 @@ class TestPlanPush:
         rows = plan.plan_push(doc, [kern, loose], 'product_id', settings)
         assert [(r['url'], r['index']) for r in rows] == [(kern['url'], 0), (kern['url'], 1),
                                                           (loose['url'], 0)]
-        assert all(r['enabled'] for r in rows)
+        # Two equal candidates in Kern: neither is checked; Loose holds one clear match.
+        assert [r['enabled'] for r in rows] == [False, False, True]
+        assert {r['tier'] for r in rows} == {'certain'}
         assert [c['after'] for c in rows[0]['changes']['name']] == ['Renamed']
         assert rows[0]['rpm_cap'] == 6000
         assert [c['name'] for c in rows[0]['rpm_changes']['with_presets']] == ['Slotting']
@@ -465,7 +474,7 @@ class TestPlanPush:
         assert pushed['start-values']['presets'][0]['n'] == 5000
 
     def test_a_refused_group_is_marked_and_resolving_it_is_refused(self):
-        metric = _lib_tool(unit='millimeters')
+        metric = _metric_twin()
         row = plan.plan_push(tool(), [{'url': 'hub://H/K/L.hub', 'tools': [(0, metric)]}],
                              'description', {})[0]
         assert 'Clear Presets.' in row['refused']['presets']

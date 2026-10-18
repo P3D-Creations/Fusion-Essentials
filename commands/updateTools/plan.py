@@ -8,16 +8,19 @@ changes GROUP BY GROUP (sync.preview) and the groups that cannot be copied with 
 page can show exactly the checked groups' changes. The write is recomputed from the final choices by
 resolve_pull / resolve_push with the same sync.apply, so the preview and the write cannot disagree.
 
-PULL - every operation's document tool is matched against the chosen library. Exactly one match is
-pre-chosen; several are an AMBIGUITY the user resolves on the page (no choice is made); none is a
-miss. A preset an operation uses that the library tool lacks is noted - the document's own preset
-of that name is kept by the by-name merge, so nothing is silently dropped.
+PULL - every operation's document tool is ranked against the chosen library (matching.rank). A
+candidate is pre-chosen only by matching.choose (auto-select on, one clear winner at the threshold
+tier); two document tools whose picks are the same library tool are both left unchosen
+('conflict'). A preset an operation uses that the library tool lacks is noted - the document's own
+preset of that name is kept by the by-name merge, so nothing is silently dropped. With master
+libraries, a candidate in a machine library also offers its master copy's presets limited to the
+machine's rpm cap (master_option).
 
-PUSH - one document tool is matched against every library the user picked; EVERY match becomes a
-candidate, enabled by default (the user clears any). Each copies the checked groups onto the library
-tool, then clamps its presets to the machine's rpm cap when the library sits in a machine folder
-with one. Clamping touches presets only, so a candidate carries two clamp lists - with and without
-the Presets group - and the page shows the one matching the Presets check box.
+PUSH - one document tool is ranked against every library the user picked; every candidate is
+listed and only matching.choose's pick in each library is enabled. Each copies the checked groups
+onto the library tool, then clamps its presets to the machine's rpm cap when the library sits in a
+machine folder with one. Clamping touches presets only, so a candidate carries two clamp lists -
+with and without the Presets group - and the page shows the one matching the Presets check box.
 """
 
 import copy
@@ -37,36 +40,65 @@ def _rows_by_guid(tools):
     return [(guid, groups[guid]) for guid in order]
 
 
-def plan_pull(operations, library_tools, method):
+def plan_pull(operations, library_tools, method, options=None):
     """Rows for pulling library tools into the document.
 
     operations:    [{'ref': op_ref, 'name': str, 'tool': tool_json, 'preset': preset_name or ''}]
     library_tools: [(lib_ref, tool_json)] - the chosen library's tools
+    options:       {'prefs': matching.choose prefs, 'ctx': matching.score_pair ctx, 'masters':
+                    [{'url', 'tools'}] master libraries, 'rpm_cap': the chosen library's cap}
 
     Returns rows: {'tool': doc_json, 'summary', 'operations': [op dicts], 'status':
-                   'match'|'ambiguous'|'none'|'no_tool', 'chosen': lib_ref or None,
-                   'candidates': [candidate(...)]}
+                   'match'|'ambiguous'|'review'|'conflict'|'none'|'no_tool', 'chosen': lib_ref or
+                   None, 'best_tier', 'conflict_with': [tool names], 'candidates': [candidate(...)]}
     """
+    opts = options or {}
     rows = []
     # An operation with no tool cannot be matched; it gets its own row so it is reported, never
     # silently dropped, and the next operation is still planned.
     for op in operations:
         if not op.get('tool'):
             rows.append({'tool': None, 'summary': {'name': f"{op['name']} (no tool)", 'presets': []},
-                         'operations': [op], 'candidates': [], 'chosen': None, 'status': 'no_tool'})
+                         'operations': [op], 'candidates': [], 'chosen': None, 'status': 'no_tool',
+                         'best_tier': 'no', 'conflict_with': []})
     per_tool = _rows_by_guid((op['ref'], op['tool']) for op in operations if op.get('tool'))
     ops_by_ref = {op['ref']: op for op in operations}
     lib_by_ref = dict(library_tools)
+    index = matching.Index(library_tools)
+    masters = [{'url': m['url'], 'tools': matching.Index(m['tools'])}
+               for m in opts.get('masters') or ()]
+    planned = []
     for _guid, members in per_tool:
         doc_json = members[0][1]
         ops = [ops_by_ref[ref] for ref, _ in members]
-        refs = matching.find(doc_json, library_tools, method)
-        candidates = [candidate(doc_json, ops, ref, lib_by_ref[ref]) for ref in refs]
-        status = 'match' if len(refs) == 1 else ('ambiguous' if refs else 'none')
-        rows.append({'tool': doc_json, 'summary': toolrecord.summarize(doc_json), 'operations': ops,
-                     'candidates': candidates, 'chosen': refs[0] if len(refs) == 1 else None,
-                     'status': status})
-    return rows
+        ranked = matching.rank(doc_json, index, method, opts.get('ctx'))
+        candidates = [dict(candidate(doc_json, ops, c['ref'], lib_by_ref[c['ref']]),
+                           score=c['score'], tier=c['tier'], reasons=c['reasons'],
+                           vendor=c['vendor'],
+                           master=master_option(doc_json, lib_by_ref[c['ref']], masters,
+                                                opts.get('rpm_cap')) if masters else None)
+                      for c in ranked]
+        planned.append({'tool': doc_json, 'summary': toolrecord.summarize(doc_json),
+                        'operations': ops, 'candidates': candidates,
+                        'chosen': matching.choose(ranked, opts.get('prefs')),
+                        'best_tier': ranked[0]['tier'] if ranked else 'no', 'conflict_with': []})
+    clashes = matching.shared([(n, row['chosen']) for n, row in enumerate(planned)])
+    for n, row in enumerate(planned):
+        owners = clashes.get(row['chosen'])
+        if owners:
+            row['conflict_with'] = [planned[o]['summary']['name'] for o in owners if o != n]
+            row['chosen'] = None
+        row['status'] = _pull_status(row, bool(owners))
+    return rows + planned
+
+
+def _pull_status(row, clash):
+    if clash:
+        return 'conflict'
+    if row['chosen'] is not None:
+        return 'match'
+    count = len(row['candidates'])
+    return 'none' if not count else ('ambiguous' if count > 1 else 'review')
 
 
 def candidate(doc_json, ops, ref, lib_json):
@@ -84,44 +116,86 @@ def candidate(doc_json, ops, ref, lib_json):
     return out
 
 
+def master_source(lib_json, master_json, cap):
+    """(the machine-library tool carrying its master copy's presets, limited to cap with feed per
+    tooth held, and the clamp changes). The master holds the ideal speeds; cap None keeps them."""
+    limited, clamps = rpm.clamp_tool(master_json, cap) if cap else (master_json, [])
+    out = copy.deepcopy(lib_json)
+    # LIVE CHECK: a preset taken from another library tool's JSON (its own preset guids) pulls into
+    # a document tool like the machine copy's preset does; sync.merge_presets keeps the target ids.
+    out.setdefault('start-values', {})['presets'] = copy.deepcopy(toolrecord.presets(limited))
+    return out, clamps
+
+
+def master_option(doc_json, lib_json, masters, cap):
+    """The master-library side of one pull candidate: {'found': False}, or {'found': True, 'url',
+    'index', 'json' (master_source) or None, 'changes', 'refused', 'clamps', 'why'}; 'why' says
+    why the master's presets are not offered (another unit)."""
+    found = matching.master_copy(lib_json, masters)
+    if found is None:
+        return {'found': False}
+    out = {'found': True, 'url': found['url'], 'index': found['index'], 'json': None,
+           'changes': {}, 'refused': {}, 'clamps': [], 'why': ''}
+    if toolrecord.unit_factor(found['json']) != toolrecord.unit_factor(lib_json):
+        out['why'] = 'The master tool uses another unit, so its presets are not offered.'
+        return out
+    source, out['clamps'] = master_source(lib_json, found['json'], cap)
+    out['json'] = source
+    out['changes'], out['refused'] = sync.preview(doc_json, source)
+    return out
+
+
 def _refusal(refused, groups):
     return next((refused[g] for g in groups if g in refused), '')
 
 
-def resolve_pull(row, ref, groups):
-    """(document tool JSON for the chosen candidate with the final groups, '') or (None, why)."""
+def resolve_pull(row, ref, groups, presets_from='copy'):
+    """(document tool JSON for the chosen candidate with the final groups, '') or (None, why).
+    presets_from 'master' takes the candidate's master_option source instead of the tool."""
     cand = next((c for c in row['candidates'] if str(c['ref']) == str(ref)), None)
     if cand is None:
         return None, 'The selected library tool is not a match for this tool. Select Preview again.'
-    why = _refusal(cand.get('refused') or {}, groups)
+    source, refused = cand['json'], cand.get('refused') or {}
+    if presets_from == 'master':
+        master = cand.get('master') or {}
+        if not master.get('json'):
+            return None, ('The library tool has no master copy to take presets from. Select '
+                          'Preview again.')
+        source, refused = master['json'], master.get('refused') or {}
+    why = _refusal(refused, groups)
     if why:
         return None, why
     try:
-        after, _changes = sync.apply(row['tool'], cand['json'], groups)
+        after, _changes = sync.apply(row['tool'], source, groups)
     except sync.SyncRefused as refusal:
         return None, str(refusal)
     return after, ''
 
 
-def plan_push(doc_json, libraries, method, rpm_settings, presets_refused=''):
+def plan_push(doc_json, libraries, method, rpm_settings, presets_refused='', options=None):
     """Candidates for pushing one document tool into the matching library tools.
 
     libraries:       [{'url': str, 'tools': [(index, tool_json), ...]}]
     rpm_settings:    the Tool Sync settings dict (machines.rpm_cap reads the per-machine caps)
     presets_refused: a reason the Presets group cannot travel for this tool ('' when it can)
+    options:         {'prefs', 'ctx'} as plan_pull
 
-    Returns rows: {'url', 'index', 'before', 'summary', 'machine', 'rpm_cap', 'changes':
-                   {group: [change]}, 'refused': {group: why}, 'rpm_changes': {'with_presets':
-                   [clamp], 'without_presets': [clamp]}, 'enabled'}
+    Returns rows, ranked within each library: {'url', 'index', 'before', 'summary', 'machine',
+                   'rpm_cap', 'changes': {group: [change]}, 'refused': {group: why},
+                   'rpm_changes': {'with_presets': [clamp], 'without_presets': [clamp]},
+                   'enabled', 'score', 'tier', 'reasons', 'vendor'}
     """
+    opts = options or {}
     rows = []
     for library in libraries:
         url = library['url']
         machine = machines.machine_of(url)
         cap = machines.rpm_cap(rpm_settings, machine[0]) if machine else None
-        candidates = [(index, tool_json) for index, tool_json in library['tools']]
-        by_index = dict(candidates)
-        for index in matching.find(doc_json, candidates, method):
+        by_index = dict(library['tools'])
+        ranked = matching.rank(doc_json, library['tools'], method, opts.get('ctx'))
+        pick = matching.choose(ranked, opts.get('prefs'))
+        for ranked_one in ranked:
+            index = ranked_one['ref']
             before = by_index[index]
             changes, refused = sync.preview(before, doc_json)
             if presets_refused:
@@ -137,7 +211,9 @@ def plan_push(doc_json, libraries, method, rpm_settings, presets_refused=''):
                          'summary': toolrecord.summarize(before),
                          'machine': machine[1] if machine else '', 'rpm_cap': cap,
                          'changes': changes, 'refused': refused, 'rpm_changes': clamps,
-                         'enabled': True})
+                         'enabled': pick is not None and index == pick,
+                         'score': ranked_one['score'], 'tier': ranked_one['tier'],
+                         'reasons': ranked_one['reasons'], 'vendor': ranked_one['vendor']})
     return rows
 
 
