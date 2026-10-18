@@ -28,6 +28,7 @@ import adsk.core
 import adsk.fusion
 
 from ...lib import fusion360utils as futil
+from .. import dialog_size
 from ... import config
 from ... import shared_state
 from ..genPanels import entry as genPanels
@@ -137,7 +138,7 @@ DEFAULT_SETTINGS = {
     },
 }
 
-shared_state.load_settings_init(SETTINGS_ID, CMD_NAME, DEFAULT_SETTINGS, None)
+shared_state.load_settings_init(SETTINGS_ID, CMD_NAME, DEFAULT_SETTINGS, ICON_FOLDER)
 
 local_handlers = []
 
@@ -269,6 +270,7 @@ _INPUT_STATUS = 'status_text'
 def command_created(args: adsk.core.CommandCreatedEventArgs):
     try:
         cmd = args.command
+        dialog_size.apply(cmd, 560, 560)
         # This dialog only triggers side-effecting buttons; there is nothing to "OK-apply", so the
         # OK button is hidden and each button acts immediately via inputChanged.
         cmd.isOKButtonVisible = False

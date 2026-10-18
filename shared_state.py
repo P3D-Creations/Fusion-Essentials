@@ -72,8 +72,12 @@ def load_settings_init(module_id, module_name, default_settings, img_path):
         # move or re-clone the add-in and every stored path dangles. Refresh it whenever the stored
         # folder is not there, so the file self-heals at the next start instead of feeding the
         # Settings dialog resource folders that do not exist.
+        # The icon is the code's, not the user's: a module that names a folder that exists always
+        # wins, so a new icon reaches users whose file still names the old one.
         stored_img = all_settings[module_id].get("img_path")
-        if not isinstance(stored_img, str) or not os.path.isdir(stored_img):
+        if img_path and os.path.isdir(img_path):
+            all_settings[module_id]["img_path"] = img_path
+        elif not isinstance(stored_img, str) or not os.path.isdir(stored_img):
             all_settings[module_id]["img_path"] = img_path if img_path else DEFAULT_ICON
         merge_settings(default_settings, all_settings[module_id]["settings"])
 

@@ -1,3 +1,4 @@
+import os
 import adsk.core, adsk.fusion
 from ...lib import fusion360utils as futil
 from ... import config
@@ -24,7 +25,8 @@ DEFAULT_SETTINGS = {
 }
 
 # Initialize the settings on first use
-shared_state.load_settings_init(CMD_ID, CMD_NAME, DEFAULT_SETTINGS, None)
+ICON_FOLDER = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'resources', '')
+shared_state.load_settings_init(CMD_ID, CMD_NAME, DEFAULT_SETTINGS, ICON_FOLDER)
 
 # Executed when add-in is run.
 def start():

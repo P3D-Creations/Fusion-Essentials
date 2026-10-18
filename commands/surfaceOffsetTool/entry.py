@@ -83,6 +83,8 @@ import json
 import traceback
 
 from ...lib import fusion360utils as futil
+from .. import dialog_size
+from .. import fusion_icons
 from ... import config
 from ... import shared_state
 
@@ -120,7 +122,10 @@ WORKSPACE_ID = 'FusionSolidEnvironment'
 PANEL_ID = config.tools_panel_id
 COMMAND_BESIDE_ID = ''
 
-ICON_FOLDER = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'resources', '')
+# The toolbar button wears Fusion's own Surface > Offset icon, found in the running install (never
+# copied into this repo); the bundled icon is the fallback and the Settings tab icon.
+BUNDLED_ICON_FOLDER = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'resources', '')
+ICON_FOLDER = BUNDLED_ICON_FOLDER
 
 CONFIG_FILE = os.path.join(shared_state.get_settings_directory(),
                            'SurfaceOffsetToolSettings.json')
@@ -255,8 +260,9 @@ shared_state.load_settings_init(CMD_ID, CMD_NAME, DEFAULT_SETTINGS, ICON_FOLDER)
 def start():
     if not os.path.exists(CONFIG_FILE):
         save_config(load_config())
+    icon = fusion_icons.native_icon_folder('surface/offset', BUNDLED_ICON_FOLDER)
     cmd_def = ui.commandDefinitions.addButtonDefinition(
-        CMD_ID, CMD_TITLE, CMD_Description, ICON_FOLDER)
+        CMD_ID, CMD_TITLE, CMD_Description, icon)
     futil.add_handler(cmd_def.commandCreated, command_created)
     workspace = ui.workspaces.itemById(WORKSPACE_ID)
     panel = workspace.toolbarPanels.itemById(PANEL_ID)
@@ -636,6 +642,8 @@ def command_created(args: adsk.core.CommandCreatedEventArgs):
                 "fraction": cfg.get("custom_fraction", 0.5),
             },
         }
+
+        dialog_size.apply(args.command, 480, 760)
 
         futil.add_handler(args.command.execute, command_execute, local_handlers=local_handlers)
         futil.add_handler(args.command.inputChanged, command_input_changed, local_handlers=local_handlers)

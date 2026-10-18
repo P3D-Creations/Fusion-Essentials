@@ -20,6 +20,7 @@ token on every request. See README.md, "Headless / network binding".
 """
 
 import importlib
+import os
 import pkgutil
 
 import adsk.core
@@ -157,7 +158,9 @@ DEFAULT_SETTINGS = {
 }
 
 # Register this module's settings group so it appears as a Settings tab.
-shared_state.load_settings_init(SETTINGS_ID, 'MCP Server', DEFAULT_SETTINGS, None)
+# The Settings tab's icon folder (the same name upstream uses, to keep the merge clean).
+ICON_FOLDER = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'resources', '')
+shared_state.load_settings_init(SETTINGS_ID, 'MCP Server', DEFAULT_SETTINGS, ICON_FOLDER)
 
 
 def _execute_api_script_allowed() -> bool:
