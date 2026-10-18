@@ -152,3 +152,89 @@ Helper: `mk(type, dc, nof=2, re=0, lcf=None, unit='millimeters', **top)`.
 ## 10. Open knobs (put in one `MATCH_CONFIG` dict, tested)
 
 Weights, tier thresholds (70/55/35), MARGIN 8, tolerances, junk product-id list, vendor aliases. Defaults above are a starting point; calibrate by running the matcher over the user's real libraries and reviewing the tier distribution (target: no false `certain` over the full corpus; false `likely` acceptable because the user reviews them).
+
+## 11. Decisions and additions from review (2026-10-18)
+
+Decisions taken by the owner on the open thresholds:
+- Geometry-only pairs rank `possible` (shown dimmed, never auto-selected). The `possible` threshold
+  drops to 30 so that case 19 lands there instead of being hidden.
+- A different vendor name is suspicious even when everything else agrees: such a pair ranks LOW
+  (`possible` at best) and is never selected by default. Vendor comparison must be tolerant first:
+  normalise case, punctuation and spacing; strip corporate suffixes ("tool", "tools", "inc", "llc",
+  "co"); split compound vendors on "/" and ","; a difflib ratio >= 0.85 on the normalised strings
+  counts as equal. So "Harvey" = "Harvey Tool", "Kyocera" = "Kyocera/SGS", "Maritool" = "MariTool",
+  and minor typos ("Fraisa" vs "Friasa") still match with at least medium confidence (`likely`
+  when id + geometry agree). Only a genuinely different vendor after all that is a contradiction.
+- Preferences (Settings > Tool Sync): `Auto-select matches` (on/off; default on) and `Auto-select
+  threshold` (tier: certain | likely; default certain). With auto-select off, nothing is ever
+  pre-chosen; the ranking and reasons still show.
+
+### 11.1 Holder as a signal, and spindle taper recognition
+The holder helps in two ways and is scored accordingly:
+- Provenance: an unchanged holder description/guid equal on both sides is +5 (as before) and is
+  listed as a reason ("holder equal: HSK-E25 TRIBOS 8mm").
+- Spindle taper: a holder name usually carries the machine interface - HSK40E, HSK-E40, HSK 40 E,
+  HSK63A, HSK25E, CAT40, CT40, CAT-40, BT30, BT-30, VDI40, VDI 40, Capto C4, C4, SK40, ER11 /
+  ER16 / ER20 (collet, not a taper, but still a holder family). `taper_of(text)` normalises these to
+  one token (family + size + form: `hsk-a63`, `hsk-e40`, `cat40`, `bt30`, `vdi40`, `capto-c4`,
+  `sk40`) using tolerant patterns (optional hyphens/spaces, letter before or after the size, CT ==
+  CAT). The taper is then:
+  - a machine hint: each machine folder learns its taper(s) from the holders of the tools in its
+    libraries (majority vote, cached per walk) and from an optional per-folder setting ("Spindle
+    taper(s)"). `suggest_machines` adds +0.1 when the document tool's taper agrees with the folder
+    and lists a mismatch as a reason; a library whose tools all carry a different taper is listed
+    after the matching ones (never hidden).
+  - a tie-break between library copies of one cutter: same taper +3, different taper -3, and the
+    reason names both tapers. It never vetoes: pushing presets usually goes to every copy anyway.
+
+### 11.2 Excluding folders and libraries
+Settings > Tool Sync gains `Excluded from matching`: a list of library or folder urls (picked in
+the page's tree with an "Exclude" action, stored as url prefixes). Excluded libraries are not
+loaded for matching or suggestion, are greyed in the picker with "excluded", and can be included
+again from the same place. Push never writes to an excluded library. Typical use: archived or
+scratch libraries, vendor sample libraries, "_Claude Tools".
+
+### 11.3 Master library and the RPM chain (proposal)
+Problem: a preset is clamped to a machine's rpm cap when the tool is copied into that machine's
+library or selected on that machine. Pushing the preset back must not propagate the clamped speed
+to a faster machine's copy, but it also must not exceed the original ideal speed.
+
+Proposal - one MASTER library per shop (a folder or library the user designates in Settings, e.g.
+`hub://P3D Creations/All Tools`), holding every tool at its IDEAL (unclamped) presets, no machine
+specific holder or number. Machine libraries hold DISTRIBUTED copies: the same cutter with the
+machine's holder, a tool number and presets clamped to that machine's cap.
+
+Linkage that survives Fusion's copying (document copies get new guids): each preset records its
+provenance in the preset's `description` field, which Fusion stores in the JSON but does not use:
+`fe:master=<master tool guid>/<master preset guid>;n_ideal=<rpm>;clamp=<cap or 0>`. The tool's
+product id + vendor + geometry remain the human-readable fallback when the marker is absent
+(untagged tools from before this scheme).
+
+Workflows:
+- `Distribute to machine libraries` (from a master tool, or many): for each chosen machine folder,
+  copy the tool, apply the folder's default holder (per-folder setting, or keep the master's),
+  assign the next free tool number in that folder's libraries (optional), clamp presets to the cap
+  with the usual chip-load-preserving scale, write the provenance marker, and save into the folder's
+  chosen target library (per-folder setting, e.g. `_Standards`). Existing copies (matched by marker,
+  else by the matcher at `certain`) are updated, not duplicated.
+- `Push` from a document: the document tool's preset is pushed to the matched copies as now, with a
+  new step first: if the pushed rpm equals the machine's cap and the marker holds a higher
+  `n_ideal`, the master receives the preset UN-clamped: rpm = min(n_ideal, the master's current
+  ideal), feeds scaled back by the same ratio (chip load unchanged). Then the master's new values
+  are redistributed to every machine copy with each machine's clamp. If the user raised the rpm
+  above the recorded ideal (a deliberate new ideal), the push asks: "Raise the ideal speed to N?"
+  (default no), because exceeding the original theoretical speed is the mistake to avoid.
+- `Audit` grows a second check: a machine copy whose presets differ from master-clamped values is
+  listed ("drifted from master"), with the option to re-distribute.
+- Every step shows the review page first and writes only on Apply, as elsewhere.
+
+What the user does once: pick the master library/folder in Settings, set each machine folder's cap,
+taper and default holder (optional), and tag existing tools by running Distribute (the matcher
+pairs master and copies; `certain` pairs are tagged automatically, others reviewed).
+
+### 11.4 Library picker styling
+Wherever a tool or library is chosen, the page mimics Fusion's own Tool Library dialog: the same
+tree model (hub / cloud / local roots, folders, libraries with counts), its icons' look, its row
+density, selection highlight and search box placement, and its tool row layout (type icon, number,
+description, diameter, vendor, product id). The look is documented in
+`research/fusion-tool-library-webapp.md`; it is reproduced in our own markup, never copied.
