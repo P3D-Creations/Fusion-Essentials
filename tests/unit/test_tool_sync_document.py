@@ -325,6 +325,12 @@ class TestPresetSave:
         assert rows['f_z']['after_text'] == '0.005 in' and rows['v_f']['unit'] == 'in/min'
         assert rows['v_c']['before_text'].endswith(' fpm')
 
+    def test_ramp_angle_is_degrees_as_the_operation_reads_it(self):
+        # Live: tool_rampAngle reads expression '2.', value 2.0 - degrees, no conversion.
+        p = presets.plan_preset_save(tool(), 'Slotting', {'tool_rampAngle': 2.0}, {})
+        row = _by_key(p)['ramp-angle']
+        assert (row['after'], row['after_text'], row['unit']) == (2.0, '2 deg', 'deg')
+
     def test_a_new_name_adds_a_preset_without_the_base_preset_id(self):
         p = presets.plan_preset_save(tool(), 'Slotting', {'tool_feedCutting': 900.0}, {},
                                      new_name='  Finishing ')
@@ -458,16 +464,49 @@ class _CopyingJob(_Job):
         _Job.tool.fset(self, value)
 
 
+class _OpVector:
+    """What live operationsByTool answers: an OperationVector - len() / [i] / iteration, and NO
+    .count or .item() (measured on the Vacuum Chuck document)."""
+    def __init__(self, ops):
+        self._ops = list(ops)
+
+    def __len__(self):
+        return len(self._ops)
+
+    def __getitem__(self, i):
+        return self._ops[i]
+
+
+class _OpCollection:
+    """The collection shape (.count / .item(i)) - accepted too."""
+    def __init__(self, ops):
+        self._ops = list(ops)
+
+    @property
+    def count(self):
+        return len(self._ops)
+
+    def item(self, i):
+        return self._ops[i]
+
+
 class _ToolShelf:
-    """The document tool library: count/item/remove/operationsByTool/updateTool."""
-    def __init__(self, tools):
+    """The document tool library: count/item/remove/operationsByTool/update/updateTool.
+
+    update(tool, keep_feeds=False) with update_resets=True stands for Fusion overriding the
+    operations' feeds and speeds anyway - what relink_preserving's restore must undo."""
+    def __init__(self, tools, shape=_OpVector):
         self.tools = [_Cutter(t) for t in tools]
         self.ops = []
         self.removed = []
         self.remove_noop = False
         self.remove_also = None
         self.unreadable = set()
+        self.shape = shape
+        self.update_calls = []
         self.update_raises = False
+        self.update_resets = False
+        self.update_tool_raises = False
 
     @property
     def count(self):
@@ -491,16 +530,31 @@ class _ToolShelf:
             raise RuntimeError('the tool is not in the document')
         if tool_.data['guid'] in self.unreadable:
             raise RuntimeError('operationsByTool failed')
-        return [op for op in self.ops if op.tool is tool_]
+        return self.shape([op for op in self.ops if op.tool is tool_])
 
-    def updateTool(self, tool_):
-        if self.update_raises:
-            raise RuntimeError('updateTool needs a library URL')
+    def _replace(self, tool_):
         for held in self.tools:
             if held.data['guid'] == tool_.data['guid']:
                 held.data = tool_.data
-                return True
-        return False
+                return held
+        return None
+
+    def update(self, tool_, update_feed_and_speed):
+        self.update_calls.append(update_feed_and_speed)
+        if self.update_raises:
+            raise RuntimeError('update failed')
+        held = self._replace(tool_)
+        if held is not None and self.update_resets:
+            for op in self.ops:
+                if op.tool is held:
+                    for name, expression in _RESETS.items():
+                        op.parameters.itemByName(name).reset(expression)
+        return held is not None
+
+    def updateTool(self, tool_):
+        if self.update_tool_raises:
+            raise RuntimeError('updateTool needs a library URL')
+        return self._replace(tool_) is not None
 
 
 def _cutting_knobs(spindle='12000', feed='1500', coolant="'flood'", **flags):
@@ -670,21 +724,76 @@ class TestApplyDedupe:
         assert len(shelf.tools) == 2
 
 
-class TestRenumber:
-    def test_update_tool_path_renumbers_in_place(self, from_json):
+class TestResultShapes:
+    """operationsByTool answers a SWIG vector live (no .count / .item); collections stay accepted."""
+    @pytest.mark.parametrize('shape', [_OpVector, _OpCollection])
+    def test_usage_reads_both_shapes(self, shape):
+        cam, shelf = _world([tool('a'), tool('b')], [('Face', 0), ('Pocket', 0)])
+        shelf.shape = shape
+        assert library.document_tool_usage(cam) == {0: ['Face', 'Pocket'], 1: []}
+
+    @pytest.mark.parametrize('shape', [_OpVector, _OpCollection])
+    def test_removal_refuses_a_used_tool_in_both_shapes(self, shape):
+        cam, shelf = _world([tool('a'), tool('b')], [('Face', 0)])
+        shelf.shape = shape
+        removed, failed = library.remove_document_tools(cam, [0, 1])
+        assert [r['guid'] for r in removed] == ['b']
+        assert failed[0]['why'] == 'used by 1 operation(s): Face'
+
+    def test_as_list(self):
+        ops = ['x', 'y']
+        assert library.as_list(_OpVector(ops)) == ops
+        assert library.as_list(_OpCollection(ops)) == ops
+        assert library.as_list(iter(ops)) == ops
+        assert library.as_list(None) == []
+
+
+class TestWriteDocumentTool:
+    def test_update_keeping_feeds_is_the_first_path(self, from_json):
         cam, shelf = _world([tool('a', number=5)], [('Face', 0)])
         ok, why, detail = library.renumber_document_tool(cam, 0, 12)
         assert ok, why
-        assert detail['path'] == 'updateTool'
+        assert detail['path'] == 'update' and shelf.update_calls == [False]
         assert shelf.tools[0].data['post-process']['number'] == 12
         assert shelf.tools[0].data['post-process']['length-offset'] == 12
+        assert shelf.ops[0].tool is shelf.tools[0]
 
-    def test_relink_path_when_update_tool_is_refused(self, from_json):
-        cam, shelf = _world([tool('a', number=5)], [('Face', 0), ('Pocket', 0)])
+    def test_feeds_an_update_overrides_anyway_are_restored(self, from_json):
+        cam, shelf = _world([tool('a', number=5)], [('Face', 0)])
+        shelf.update_resets = True
+        ok, why, detail = library.renumber_document_tool(cam, 0, 12)
+        assert ok, why
+        assert detail['path'] == 'update'
+        assert {r['param'] for r in detail['operations'][0]['restored']} == {
+            'tool_spindleSpeed', 'tool_feedCutting', 'tool_coolant'}
+        assert library.operation_cutting_values(shelf.ops[0])[0]['tool_feedCutting'] == 1500.0
+
+    def test_feeds_that_cannot_be_restored_fail_the_update_path_by_name(self, from_json):
+        shelf = _ToolShelf([tool('a')])
+        op = _Job('Face', 1, _cutting_knobs(**{'tool_feedCutting': {'stuck': True}}), shelf,
+                  tool_=shelf.tools[0])
+        shelf.ops.append(op)
+        shelf.update_resets = True
+        shelf.update_tool_raises = True
+        ok, why, detail = library.renumber_document_tool(
+            types.SimpleNamespace(documentToolLibrary=shelf), 0, 12)
+        assert not ok
+        assert 'tool_feedCutting was 1500.0, now 900.0' in detail['operations'][0]['why']
+        assert 'not every operation followed' in detail['attempts'][0]
+
+    def test_update_tool_is_the_second_path(self, from_json):
+        cam, shelf = _world([tool('a', number=5)], [('Face', 0)])
         shelf.update_raises = True
         ok, why, detail = library.renumber_document_tool(cam, 0, 12)
         assert ok, why
-        assert detail['path'] == 'relink' and 'updateTool raised' in detail['attempts'][0]
+        assert detail['path'] == 'updateTool' and 'update raised' in detail['attempts'][0]
+
+    def test_relink_path_when_both_updates_are_refused(self, from_json):
+        cam, shelf = _world([tool('a', number=5)], [('Face', 0), ('Pocket', 0)])
+        shelf.update_raises = shelf.update_tool_raises = True
+        ok, why, detail = library.renumber_document_tool(cam, 0, 12)
+        assert ok, why
+        assert detail['path'] == 'relink' and 'updateTool raised' in detail['attempts'][1]
         assert detail['removed_old'] is True and len(shelf.tools) == 1   # one copy, not one per op
         assert all(op.tool is shelf.tools[0] for op in shelf.ops)
         assert shelf.tools[0].data['post-process']['number'] == 12
@@ -692,7 +801,27 @@ class TestRenumber:
 
     def test_an_unused_tool_with_no_update_path_fails_honestly(self, from_json):
         cam, shelf = _world([tool('a', number=5)], [])
-        shelf.update_raises = True
+        shelf.update_raises = shelf.update_tool_raises = True
         ok, why, _detail = library.renumber_document_tool(cam, 0, 12)
-        assert not ok and 'updateTool raised' in why
+        assert not ok and 'update raised' in why and 'updateTool raised' in why
         assert shelf.tools[0].data['post-process']['number'] == 5
+
+    def test_a_saved_preset_is_written_into_the_operations_document_tool(self, from_json):
+        cam, shelf = _world([tool('x'), tool('a')], [('Face', 1)])
+        op = shelf.ops[0]
+        values, expressions = library.operation_cutting_values(op)
+        plan_ = presets.plan_preset_save(json.loads(op.tool.toJson()), op.toolPreset.name,
+                                         values, expressions)
+        new_json = presets.apply_preset_save(json.loads(op.tool.toJson()), plan_)
+        ok, why, detail = library.write_operation_tool(cam, op, new_json)
+        assert ok, why
+        assert detail['path'] == 'update' and shelf.update_calls == [False]
+        (written,) = toolrecord.presets(shelf.tools[1].data)
+        assert written['n'] == 12000.0 and written['v_f'] == 1500.0 and written['guid'] == 'p-1'
+        assert shelf.tools[0].data == tool('x')
+
+    def test_an_operation_without_a_tool_is_refused(self):
+        cam, shelf = _world([tool('a')], [])
+        bare = _Job('Probe', 9, _cutting_knobs(), shelf)
+        ok, why, _ = library.write_operation_tool(cam, bare, tool('a'))
+        assert not ok and "'Probe' has no tool" in why
