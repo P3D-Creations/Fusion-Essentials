@@ -369,6 +369,8 @@ def _without(tool_json, paths):
     out = copy.deepcopy(tool_json if isinstance(tool_json, dict) else {})
     for path in paths:
         _drop(out, path)
+    if out.get('expressions') == {}:
+        out.pop('expressions')             # Fusion files no key for an empty dict (measured)
     return out
 
 

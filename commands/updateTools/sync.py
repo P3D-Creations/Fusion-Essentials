@@ -131,6 +131,8 @@ def _carry_expression(out, source, field, factor):
         out['expressions'][param] = src[param]
     elif held is not None:
         held.pop(param, None)
+        if not held:
+            out.pop('expressions', None)   # Fusion files no key for an empty dict (measured)
 
 
 def apply(target, source, groups):

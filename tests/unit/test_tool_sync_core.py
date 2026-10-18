@@ -180,7 +180,7 @@ class TestSync:
 
     @pytest.mark.parametrize('source_expressions, written', [
         ({'tool_description': "'Datron 8mm'"}, {'tool_description': "'Datron 8mm'"}),
-        (None, {}),
+        (None, None),
     ])
     def test_a_changed_name_takes_the_sources_expression_or_drops_the_stale_one(
             self, source_expressions, written):
@@ -188,7 +188,7 @@ class TestSync:
                       expressions={'tool_description': "'Datron 8mm 17mm LOC'"})
         out, changes = sync.apply(target, tool(description='Datron 8mm',
                                                expressions=source_expressions), ['name'])
-        assert out['expressions'] == written
+        assert out.get('expressions') == written      # an emptied dict leaves no key (Fusion files none)
         assert [c['field'] for c in changes] == ['description']
 
     def test_only_the_expressions_of_changed_fields_move(self):
@@ -204,7 +204,7 @@ class TestSync:
         source['geometry']['LB'] = 50.0
         out, _changes = sync.apply(tool(expressions={'tool_bodyLength': '1.5 in'}), source,
                                    ['lbh'])
-        assert out['expressions'] == {} and out['geometry']['LB'] == pytest.approx(50.0 / 25.4)
+        assert 'expressions' not in out and out['geometry']['LB'] == pytest.approx(50.0 / 25.4)
 
     def test_a_rederived_preset_value_alone_is_no_change_and_keeps_the_target_value(self):
         source = dict(PRESET, v_c=612.0, f_n=0.0031, v_f_transition=90.0)
