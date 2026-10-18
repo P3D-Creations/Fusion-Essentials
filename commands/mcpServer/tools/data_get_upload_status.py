@@ -3,7 +3,7 @@
 
 """Poll a data_upload_file upload for its real uploading/processing/complete/failed state, so the
 caller never has to re-list files and guess when cloud translation finished. Reads the live
-DataFileFuture kept referenced in data_ops._UPLOADS. NON-BLOCKING: reports the CURRENT observed
+DataFileFuture kept referenced in _data_common._UPLOADS. NON-BLOCKING: reports the CURRENT observed
 state and returns immediately - never sleeps or hot-loops.
 """
 
@@ -13,19 +13,19 @@ from ..mcp_primitives.tool import Tool
 from ..mcp_primitives.item import Item
 from ..mcp_primitives.registry import register
 from ._common import ok, error, safe
-from . import data_ops
+from . import _data_common
 
 
 def _find_by_name(file_name, folder):
-    """Search data_ops._UPLOADS (most-recent-first) for an entry matching source_file (+ folder if
+    """Search _data_common._UPLOADS (most-recent-first) for an entry matching source_file (+ folder if
     given). Returns (handle, entry) or (None, None)."""
     want_name = (file_name or "").strip().lower()
     want_folder = (folder or "").strip().lower()
     if not want_name:
         return None, None
-    for h in reversed(list(data_ops._UPLOADS.keys())):
-        entry = data_ops._UPLOADS[h]
-        if (entry.get("source_file") or "").lower() != want_name:
+    for h in reversed(list(_data_common._UPLOADS.keys())):
+        entry = _data_common._UPLOADS[h]
+        if (entry.get("source_file") or entry.get("requested_name") or "").lower() != want_name:
             continue
         if want_folder and (entry.get("destination_folder") or "").lower() != want_folder:
             continue
@@ -35,40 +35,41 @@ def _find_by_name(file_name, folder):
 
 def handler(handle: str = "", file_name: str = "", folder: str = "") -> dict:
     """Report an upload's current state; see TOOL_DESCRIPTION."""
-    if not data_ops._UPLOADS:
-        return error("No uploads have been launched in this session. Call data_upload_file first.")
+    if not _data_common._UPLOADS:
+        return error("No uploads are tracked in this add-in session. An add-in reload clears poll "
+                     "handles but does not undo an earlier upload or component copy; inspect the "
+                     "destination with data_get before starting another copy.")
 
     key = (handle or "").strip()
     entry = None
 
     if key and key.lower() != "latest":
-        entry = data_ops._UPLOADS.get(key)
+        entry = _data_common._UPLOADS.get(key)
         if not entry:
             return error(f"No upload with handle '{handle}'. Active handles: "
-                         f"{', '.join(data_ops._UPLOADS.keys()) or '(none)'}.")
+                         f"{', '.join(_data_common._UPLOADS.keys()) or '(none)'}.")
     elif key.lower() == "latest" or (not key and not file_name):
-        key = f"up{data_ops._UPLOAD_HANDLE_SEQ[0]}"
-        entry = data_ops._UPLOADS.get(key)
-        if not entry:
-            return error(f"No upload with handle '{key}'. Active handles: "
-                         f"{', '.join(data_ops._UPLOADS.keys()) or '(none)'}.")
+        # 'latest' = the newest STILL-TRACKED upload, read from the live dict in insertion order:
+        # the mint counter climbs past entries popped at their terminal state, so a handle derived
+        # from it names an upload already gone while an older one is still running.
+        key = list(_data_common._UPLOADS)[-1]
+        entry = _data_common._UPLOADS[key]
 
     if entry is None and file_name:
         key, entry = _find_by_name(file_name, folder)
         if not entry:
             where = f" folder='{folder}'" if folder else ""
             return error(f"No tracked upload matches file_name='{file_name}'{where}. Active "
-                         f"handles: {', '.join(data_ops._UPLOADS.keys()) or '(none)'}.")
+                         f"handles: {', '.join(_data_common._UPLOADS.keys()) or '(none)'}.")
 
     if entry is None:
         return error("Provide 'handle' (from data_upload_file's upload_handle, or 'latest') or "
                      "'file_name' to look up an upload.")
 
     future = entry["future"]
-    # DataFileFuture.uploadState: 0=UploadProcessing (still transferring bytes), 1=UploadFinished
-    # (transfer done - .dataFile becomes non-null), 2=UploadFailed. .dataFile.isComplete then
-    # separately reports whether CLOUD processing (e.g. STEP -> Fusion design translation) has
-    # finished - transfer finishing and cloud processing finishing are two different signals.
+    # DataFileFuture.uploadState: 0=UploadProcessing (transferring), 1=UploadFinished (.dataFile
+    # becomes non-null), 2=UploadFailed. .dataFile.isComplete separately reports whether CLOUD
+    # processing finished - transfer and cloud processing are two different signals.
     upload_state = safe(lambda: future.uploadState, None)
     df = safe(lambda: future.dataFile, None)
 
@@ -81,7 +82,9 @@ def handler(handle: str = "", file_name: str = "", folder: str = "") -> dict:
 
     payload = {
         "handle": key,
+        "operation": entry.get("kind") or "file_upload",
         "source_file": entry.get("source_file"),
+        "requested_name": entry.get("requested_name"),
         "destination_project": entry.get("destination_project"),
         "destination_folder": entry.get("destination_folder"),
         "state": state,
@@ -89,44 +92,66 @@ def handler(handle: str = "", file_name: str = "", folder: str = "") -> dict:
     }
 
     if state == "complete":
-        payload["file_id"] = safe(lambda: df.id)
+        landed_id = safe(lambda: df.id)
+        if entry.get("kind") == "component_copy":
+            landed_name = safe(lambda: df.name)
+            landed_folder = safe(lambda: df.parentFolder.id)
+            expected_name = entry.get("requested_name")
+            expected_folder = entry.get("destination_folder_id")
+            if (not landed_id or landed_name != expected_name
+                    or not landed_folder or landed_folder != expected_folder):
+                problem = (f"Component copy publication completed but its file identity did not "
+                           f"match: name={landed_name!r} (expected {expected_name!r}), "
+                           f"folder_id={landed_folder!r} (expected {expected_folder!r}), "
+                           f"file_id={landed_id!r}. Handle {key} remains tracked and reserves this "
+                           "folder/name for this add-in session. Inspect the destination with "
+                           "data_get; use a different name or folder for a new copy.")
+                entry["identity_error"] = problem
+                return error(problem)
+            payload["file_name"] = landed_name
+            payload["source_component"] = entry.get("source_component")
+            payload["source_occurrence"] = entry.get("source_occurrence")
+        payload["file_id"] = landed_id
         payload["version_id"] = safe(lambda: df.versionId)
         payload["version_number"] = safe(lambda: df.versionNumber)
         payload["fusion_web_url"] = safe(lambda: df.fusionWebURL)
-        payload["note"] = ("Upload complete - the cloud confirms the file has fully landed and "
-                            "processed. Use file_id with doc_open or data_get.")
-        data_ops._UPLOADS.pop(key, None)
+        payload["note"] = (("Component copy publication complete" if entry.get("kind") == "component_copy"
+                            else "Upload complete")
+                           + " - the cloud file has landed and processed. Use file_id with doc_open "
+                             "or data_get.")
+        _data_common._UPLOADS.pop(key, None)
     elif state == "failed":
-        payload["note"] = ("Upload failed. Check the source file's format/permissions and retry "
-                            "data_upload_file.")
-        data_ops._UPLOADS.pop(key, None)
+        payload["note"] = (("Component copy publication failed. Inspect the destination with "
+                            "data_get before retrying doc_copy."
+                            if entry.get("kind") == "component_copy" else
+                            "Upload failed. Check the source file's format/permissions and retry "
+                            "data_upload_file."))
+        _data_common._UPLOADS.pop(key, None)
     elif state == "uploading":
-        payload["note"] = "Still transferring the file to the cloud - poll again."
+        payload["note"] = ("Component copy still publishing - poll again." if entry.get("kind") ==
+                           "component_copy" else "Still transferring the file to the cloud - poll again.")
     else:  # processing
-        payload["note"] = ("File transfer finished; the cloud is still processing it (e.g. "
-                            "translating a neutral format into a Fusion design) - poll again.")
+        payload["note"] = (("Component copy cloud processing is unfinished - poll again."
+                            if entry.get("kind") == "component_copy" else
+                            "File transfer finished; the cloud is still processing it (e.g. "
+                            "translating a neutral format into a Fusion design) - poll again."))
 
     return ok(payload)
 
 
 TOOL_DESCRIPTION = (
-    "Poll a data_upload_file upload for its ACTUAL state - never guess from re-listing data_get. "
-    "'handle' = the upload_handle from data_upload_file (or 'latest'); alternatively pass 'file_name' "
-    "(+ optional 'folder') to look up the most recent matching upload. Reports 'state': "
-    "'uploading' (bytes still transferring), 'processing' (transfer done, cloud is still translating/"
-    "finishing the file), 'complete' (the cloud confirms the file has fully landed - file_id/"
-    "version_id/fusion_web_url are included), or 'failed'. Bounded and NON-BLOCKING: reports the "
-    "current state and returns immediately, it never sleeps or waits for completion. Read-only."
+    "Poll data_upload_file or async doc_copy: 'state' is uploading, processing, complete "
+    "(file_id included) or failed."
 )
 
 tool = (
     Tool.create_simple(name="data_get_upload_status", description=TOOL_DESCRIPTION)
     .add_input_property("handle", {"type": "string",
-            "description": "upload_handle from data_upload_file, or 'latest' for the most recent upload."})
+            "description": "An upload_handle or 'latest'."})
     .add_input_property("file_name", {"type": "string",
-            "description": "Alternative to 'handle': the uploaded file's name, to look up its most recent tracked upload."})
+            "description": "Alt to handle: uploaded or copied file name."})
     .add_input_property("folder", {"type": "string",
-            "description": "With 'file_name': the destination folder path used at upload time, to disambiguate."})
+            "description": "With 'file_name': its destination folder."})
     .strict_schema()
 )
 item = Item.create_tool_item(tool=tool, write="read", handler=handler, run_on_main_thread=True)

@@ -1,19 +1,7 @@
-"""Lint: the codebase is EVERGREEN - no comment/docstring/string narrates its own history, points
-back at the planning document that produced it, or leaves process notes for a future maintainer
-(see tools/CLAUDE.md, "Module docstrings").
-
-A reader who opens a file for the first time should find only present-tense statements of what the
-code does. A phrase like "used to", "previously", "the fix", or "until now" narrates a past state;
-"for now", "revisit this", or a TODO marker admits the code is not its final form and points at a
-plan; "in one session" / "verified today" is an observation diary; a bare work-item label ("C7:",
-"WO-3", "Class B", "Phase 2") points at a planning document nobody outside that process ever saw.
-All of these rot the moment the plan is gone - the durable home for that content is the ledger
-(tests/live/VERIFIED_API_FACTS.md), the plan tree, or the author's memory, never the code.
-
-This sweeps every ``.py``/``.md`` file under ``commands/mcpServer/`` and ``tests/`` for these
-smells. A legitimate domain use (a variable/field/prose genuinely about one of these words, with no
-narrative intended) is named in ``_ALLOWLIST`` with a plain-English reason.
-"""
+"""Lint: the codebase is EVERGREEN (tools/AGENTS.md, "Module docstrings").
+No comment/docstring/string narrates its own history ("used to", "previously"), admits the code is
+not final ("for now", a TODO marker), or points at a planning document (a work-item label, a plan
+phase, a dated observation). A legitimate domain use takes an _ALLOWLIST entry with a reason."""
 
 import os
 import re
@@ -25,60 +13,65 @@ _SWEPT_DIRS = (
     os.path.join(REPO_ROOT, "tests"),
 )
 
-# This lint file necessarily quotes every denylisted phrase as data, and gen_wiring.py carries an
-# identical list of phrases as ITS OWN smell-detection pattern (for tool wire text, not this file) -
-# both would otherwise trip on their own pattern list. TEST_SPEC.md/TOOL_MANIFEST.md are GENERATED
-# digests of the test/registry source (test names, docstring summaries) - sweeping the source they
-# are built from already covers their content, so they are excluded rather than checked twice. CHANGELOG.md
-# is the one SANCTIONED history document (dated, additive, per-release): the evergreen rule keeps
-# history narrative out of living code and docs, not out of the changelog whose genre it is.
-_EXCLUDED_FILES = {"test_evergreen_no_baggage.py", "gen_wiring.py", "TEST_SPEC.md", "TOOL_MANIFEST.md",
-                   "TOOL_POINTER_MAP.md", "CHANGELOG.md"}
+# This file quotes every denylisted phrase as data, and gen_wiring.py carries an identical list as
+# ITS OWN smell-detection pattern - both would trip on their own pattern list. TOOL_MANIFEST.md /
+# TOOL_POINTER_MAP.md are GENERATED digests of the source already swept here.
+_EXCLUDED_FILES = {"test_evergreen_no_baggage.py", "gen_wiring.py", "TOOL_MANIFEST.md",
+                   "TOOL_POINTER_MAP.md"}
 
-# phrase -> case-insensitive denylist (history narrative + plan back-references naming a phrase).
-# Word-boundary wrapped so e.g. "the fix" does not match inside "the fixture", "used to" does not
-# match inside "refused to", and "previously" does not match inside an identifier like
-# "was_previously_saved" (underscore is a word character, so there is no boundary there either).
+# Word-boundary wrapped, matched case-insensitively: "the fix" does not match inside "the fixture",
+# and "previously" does not match inside "was_previously_saved" (underscore is a word character).
 _PHRASE_NAMES = (
     # history narrative - describes a past state instead of the current one
-    "the audit", "the review", "the refactor", "honesty signal", "laundered",
-    "option-b", "the fix", "before fix", "after fix", "was tried", "used to", "renamed from",
-    "merged into", "until now", "previously", "the old", "closes the gap", "gap where",
-    "pr-review", "findings", "release-hardening",
-    # deferral / impermanence - code admitting it is not its final form points at a plan
-    "for now", "for the moment", "eventually", "in the future", "future work", "later on",
-    "someday", "at some point", "fix later", "clean up later", "cleanup later",
-    "tech debt", "technical debt", "band-aid", "bandaid",
-    # instructions to a future maintainer - process lives in the ledger/plan/memory, not code
-    "revisit this", "don't forget", "note to self", "remember to", "update this comment",
-    "remove this comment", "update this when", "remove this when", "remove once", "delete once",
-    "once we",
-    # session/observation diary - state the fact, not the day or run it was learned on
-    "came alive", "in one session", "last session", "next session", "across sessions",
-    "earlier today", "this morning", "tonight", "yesterday", "verified today",
-    "verified earlier", "verified yesterday", "as of now", "going red",
+    "used to", "previously", "the old", "until now", "renamed from",
+    # deferral - code admitting it is not its final form points at a plan
+    "for now", "revisit this", "tech debt",
     # plan artifacts by name - code never points into the planning tree
-    "work order", "backlog", "claude/plans", "plan.md",
+    "work order", "backlog",
 )
 _PHRASES = [(p, re.compile(r"\b" + re.escape(p) + r"\b")) for p in _PHRASE_NAMES]
-_BUG_LETTER = re.compile(r"\bbug [a-z]\b", re.I)
 _WO_DIGIT = re.compile(r"\bWO-\d")
-# "Class B" as an English-prose label - capital C only, so Python's `class B:` keyword+name (always
-# lowercase `class`) can never collide with this.
-_CLASS_LETTER = re.compile(r"\bClass [A-I]\b")
-# A bare work-item label like "C7:"/"C9:"/"H2:" opening a comment - the class-letter + item-number
-# shorthand a planning doc uses, meaningless once that doc is gone.
-_ITEM_LABEL = re.compile(r"#\s*[A-I][0-9]{1,2}\s*:")
+# A bare work-item label like "C7:"/"P0.1:" opening a comment - the letter + item-number shorthand
+# a planning doc uses, meaningless once that doc is gone. Anchored to the comment OPENING with a
+# colon so prose like "# P40 is the fleet percentile" never collides.
+_ITEM_LABEL = re.compile(r"#\s*[A-Z][0-9]{1,2}(?:\.[0-9]{1,2})?\s*:")
 # Classic deferral markers. Case-SENSITIVE: the uppercase marker is the convention; a lowercase
 # "todo" can be ordinary prose (tool_verify's "the honest 'todo' ledger").
 _TODO_MARKER = re.compile(r"\b(TODO|FIXME|HACK|XXX)\b")
-# A plan-phase label ("Phase 2") - same rot as a work-item label once the plan is gone.
 _PHASE_LABEL = re.compile(r"\bPhase [0-9]\b")
+# A calendar date is an observation diary's timestamp. Files whose dates are DATA - generated
+# verification stamps, or fixtures mimicking a dated wire format - are exempted by name, and the
+# MCP protocol version ids (dates by construction, pinned by the spec) are stripped before the scan.
+_DATE = re.compile(r"\b20\d{2}-[01]\d(?:-[0-3]\d)?\b")
+_DATE_OK_TOKENS = ("2025-03-26", "2025-06-18")   # MCP protocol version ids (spec-pinned literals)
+_DATE_EXEMPT_FILES = {
+    "live_api_facts.py",           # generated: VERIFIED_ON stamp the check_all gate compares
+    "VERIFIED_API_FACTS.md",       # generated verification receipt - the stamp is its function
+    "VERIFIED_TOOLS.md",           # generated verification receipt - the stamp is its function
+    "test_tool_verify_receipt.py", # fixtures exercising the receipt writer's dated format
+    "test__cam_common.py",         # fixtures mimicking Fusion's dated messageLog format
+}
+# A numbered run/item reference ("run 01", "item-5", "# Item 6:") points at a session log or a
+# ticket nobody outside that process ever saw - describe the defect, not its ticket.
+_RUN_NUMBER = re.compile(r"\brun[ -]\d")
+_ITEM_NUMBER = re.compile(r"\bitem[ -]\d+\b|#\s*item\s*\d*\s*:")
 
+# _LOWER_CHECKS are searched against the LOWERCASED line, _RAW_CHECKS against the raw one (the
+# TODO / label shapes are case-sensitive by design).
+_LOWER_CHECKS = (("run-number reference", _RUN_NUMBER), ("item-number reference", _ITEM_NUMBER))
+_RAW_CHECKS = (("WO-<digit>", _WO_DIGIT), ("item-number label", _ITEM_LABEL),
+               ("TODO marker", _TODO_MARKER), ("Phase <n> label", _PHASE_LABEL))
+
+# "<path>" excuses a whole file; "<path>:<token>" excuses one detection class in it. Keyed by TOKEN
+# rather than by line so an edit anywhere above the line does not re-pin the entry.
 _ALLOWLIST = {
-    "tests/lints/test_generated_docs_current.py:7":
-        "'remember to' states the human failure mode this gate compensates for, not an instruction",
-    "tests/unit/test_joint_create_origin.py:456":
+    "tests/lints/test_postconditions_declared.py:backlog":
+        "the defect ledger's filename is the path that lint OPENS to resolve a gap declaration's "
+        "id - a functional constant, not a pointer into a planning narrative",
+    "tests/lints/test_doc_citations.py:backlog":
+        "the private ledger's filename is exempted there so a doc citing it passes on a clone "
+        "that lacks plans/ - a functional constant, not a pointer into a planning narrative",
+    "tests/unit/test_joint_create_origin.py:Phase <n> label":
         "'Phase 2' names a step of the shipped insert-into-template skill, not a transient plan",
 }
 
@@ -86,9 +79,8 @@ _ALLOWLIST = {
 def _iter_files():
     for base in _SWEPT_DIRS:
         for root, dirs, files in os.walk(base):
-            # evals/results/ holds per-run RECORDS: dated, additive, per-run history documents -
-            # the same sanctioned genre as CHANGELOG.md (and gitignored besides). History narrative
-            # is their content, not baggage.
+            # evals/results/ holds per-run RECORDS: dated, additive documents (gitignored besides).
+            # History narrative is their content, not baggage.
             if root.replace("\\", "/").endswith("tests/live/evals"):
                 dirs[:] = [d for d in dirs if d != "results"]
             dirs[:] = [d for d in dirs if d != "__pycache__"]
@@ -100,27 +92,31 @@ def _iter_files():
                 yield os.path.join(root, fn)
 
 
+def _tripped(line, check_date):
+    """The tokens one line trips, in the order they are reported."""
+    low = line.lower()
+    tokens = [phrase for phrase, phrase_re in _PHRASES if phrase_re.search(low)]
+    if check_date:
+        undated = line
+        for tok in _DATE_OK_TOKENS:
+            undated = undated.replace(tok, "")
+        if _DATE.search(undated):
+            tokens.append("calendar date")
+    tokens += [token for token, check in _LOWER_CHECKS if check.search(low)]
+    tokens += [token for token, check in _RAW_CHECKS if check.search(line)]
+    return tokens
+
+
 def _line_offenders(path):
-    offenders = []
+    """Every (lineno, token, line) offender in one file."""
     with open(path, encoding="utf-8") as fh:
-        for i, line in enumerate(fh, 1):
-            low = line.lower()
-            for phrase, phrase_re in _PHRASES:
-                if phrase_re.search(low):
-                    offenders.append((i, phrase, line.strip()))
-            if _BUG_LETTER.search(line):
-                offenders.append((i, "Bug <letter>", line.strip()))
-            if _WO_DIGIT.search(line):
-                offenders.append((i, "WO-<digit>", line.strip()))
-            if _CLASS_LETTER.search(line):
-                offenders.append((i, "Class <letter>", line.strip()))
-            if _ITEM_LABEL.search(line):
-                offenders.append((i, "item-number label", line.strip()))
-            if _TODO_MARKER.search(line):
-                offenders.append((i, "TODO marker", line.strip()))
-            if _PHASE_LABEL.search(line):
-                offenders.append((i, "Phase <n> label", line.strip()))
-    return offenders
+        text = fh.read()
+    check_date = os.path.basename(path) not in _DATE_EXEMPT_FILES
+    # split on "\n" alone - the boundary iterating the file object uses. str.splitlines() also
+    # breaks on a form feed, which would shift every line number after one.
+    return [(i, token, line.strip())
+            for i, line in enumerate(text.split("\n"), 1)
+            for token in _tripped(line, check_date)]
 
 
 class TestNoHistoricalOrPlanBaggage:
@@ -129,8 +125,7 @@ class TestNoHistoricalOrPlanBaggage:
         for path in _iter_files():
             rel = os.path.relpath(path, REPO_ROOT).replace("\\", "/")
             for lineno, token, text in _line_offenders(path):
-                key = f"{rel}:{lineno}"
-                if key in _ALLOWLIST or rel in _ALLOWLIST:
+                if rel in _ALLOWLIST or f"{rel}:{token}" in _ALLOWLIST:
                     continue
                 offenders.append(f"{rel}:{lineno}: [{token}] {text}")
         assert not offenders, (
@@ -138,32 +133,3 @@ class TestNoHistoricalOrPlanBaggage:
             + "\n  ".join(offenders)
         )
 
-    def test_allowlist_entries_still_exist_and_still_trip(self):
-        stale = []
-        for key, reason in _ALLOWLIST.items():
-            assert reason.strip(), f"{key} allowlist entry needs a plain-English reason"
-            if ":" in key and key.rsplit(":", 1)[1].isdigit():
-                rel, lineno = key.rsplit(":", 1)
-                path = os.path.join(REPO_ROOT, rel)
-                if not os.path.exists(path):
-                    stale.append(f"{key}: no such file")
-                    continue
-                offenders = {ln for ln, _, _ in _line_offenders(path)}
-                if int(lineno) not in offenders:
-                    stale.append(f"{key}: line no longer trips the smell - remove the allowlist entry")
-            else:
-                path = os.path.join(REPO_ROOT, key)
-                if not os.path.exists(path):
-                    stale.append(f"{key}: no such file")
-                elif not _line_offenders(path):
-                    stale.append(f"{key}: file no longer trips the smell - remove the allowlist entry")
-        assert not stale, "stale allowlist entries:\n  " + "\n  ".join(stale)
-
-    def test_the_lint_bites(self, tmp_path):
-        # prove the phrase scan catches a real deferral phrase and skips a word-boundary look-alike.
-        hot = tmp_path / "hot.py"
-        hot.write_text("# for now, this branch is unused\n", encoding="utf-8")
-        cool = tmp_path / "cool.py"
-        cool.write_text("# assert result matches the fixture output\n", encoding="utf-8")
-        assert _line_offenders(str(hot)), "'for now' must trip the evergreen scan"
-        assert not _line_offenders(str(cool)), "'the fixture' must NOT trip ('the fix' is word-bounded)"

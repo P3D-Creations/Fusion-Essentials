@@ -1,106 +1,641 @@
 # Copyright (c) Fusion-Essentials contributors
 # Dual-licensed under the MIT and Apache-2.0 licenses; see LICENSE-MIT and LICENSE-APACHE.
 
-"""Edit a CAM operation's parameters (feeds/speeds/stepdown/tool/...) by name. Every named parameter
-is validated to exist before any is applied, so a typo can't leave a half-edited operation."""
+"""Edit a CAM operation by name: its parameters, the cutting TOOL it runs, that tool's PRESET, its
+NAME, and its suppression."""
 
 import adsk.core
-import adsk.cam
 
 from ..mcp_primitives.tool import Tool
-from ..mcp_primitives.item import Item
+from ..mcp_primitives.item import Item, Verification
 from ..mcp_primitives.registry import register
-from ._common import ok, error, safe
-from ._cam_common import get_cam, expression_error
+from ._common import (CM_TO_UNIT, apply_rename, named_with_remainder, ok, error, safe, read_flag,
+                      short_ref)
+from ._cam_common import (NONFINITE_POST, PARAM_READ, get_cam, enumeration_remedy,
+                          expression_error, matched_quoting, op_primary_state, op_settled,
+                          op_state_facts, operation_name_clash, owning_setup, parse_parameters,
+                          resolve_cam_node, tool_dimensions, tree_nodes, unquote_expression,
+                          tool_selector_error, validity_basis)
+from ._cam_presets import resolve_operation_preset
+from . import _cam_additive
+from . import _inputs
+from .cam_create_operation import (_NO_INDEX, _doc_tool_at, _names_the_same_tool, _tool_at,
+                                   _tool_facts, index_request_error, tool_index_of)
+# The selection spellings themselves, from the one table cam_select_geometry routes them by.
+from .cam_select_geometry import _DIRECT_PARAM, _HOLES
 
 app = adsk.core.Application.get()
 
-
-def _walk_operations(parent, out):
-    """Recursively collect (name, operation) for every OPERATION under a setup/folder/pattern.
-    `.operations` only lists what's directly in the parent - folder/pattern-nested operations are
-    reached by recursing into `.folders` / `.patterns` (same walk cam_delete/cam_reorder use)."""
-    ops = safe(lambda: parent.operations)
-    for i in range(safe(lambda: ops.count, 0) or 0):
-        o = safe(lambda i=i: ops.item(i))
-        if o is not None:
-            out.append((safe(lambda o=o: o.name) or "", o))
-    for coll_getter in (lambda: parent.folders, lambda: parent.patterns):
-        coll = safe(coll_getter)
-        for i in range(safe(lambda: coll.count, 0) or 0):
-            c = safe(lambda i=i: coll.item(i))
-            if c is not None:
-                _walk_operations(c, out)
+# This tool takes no units input, so its tool-dimension read-back is published in mm.
+_MM = CM_TO_UNIT["mm"]
 
 
-def _find_operation(cam, name):
-    """Find an operation by name anywhere in the CAM tree, including inside folders/patterns.
-    Returns (op, available_names)."""
-    # Case-INSENSITIVE exact match, matching _cam_common.find_operation and the other CAM tools (this
-    # resolver stays folder-recursive - the fakes model a folder-nested op only via .folders/.patterns,
-    # not flattened into allOperations the way the live API does).
-    want = (name or "").strip().lower()
-    available = []
-    for si in range(safe(lambda: cam.setups.count, 0) or 0):
-        setup = cam.setups.item(si)
-        nested = []
-        if safe(lambda: setup.operations) is not None:
-            _walk_operations(setup, nested)
-        else:
-            ops = safe(lambda: setup.allOperations)
-            for oi in range(safe(lambda: ops.count, 0) or 0):
-                op = ops.item(oi)
-                nested.append((safe(lambda op=op: op.name) or "", op))
-        for nm, op in nested:
-            available.append(nm)
-            if (nm or "").lower() == want:
-                return op, available
-    return None, available
+def _flag_word(value):
+    """A flag for a wire sentence: 'True'/'False', or 'unreadable' - never a bare None, which reads
+    as a value the property held rather than a read that did not answer."""
+    return "unreadable" if value is None else str(value)
 
 
-def _parse_parameters(parameters):
-    """Normalize 'parameters' into a dict {name: expression}. Accepts a dict or a
-    'name=value, name=value' string. Returns (dict, error)."""
-    if isinstance(parameters, dict):
-        out = {str(k).strip(): str(v) for k, v in parameters.items() if str(k).strip()}
-        return out, None
-    if isinstance(parameters, str):
-        out = {}
-        for chunk in parameters.split(","):
-            chunk = chunk.strip()
-            if not chunk:
+def _request_already_held(request, held):
+    """True when the request names the value already held: same text unquoted, or same number."""
+    a, b = unquote_expression(str(request)), unquote_expression(held)
+    if a == b:
+        return True
+    try:
+        return float(a) == float(b)
+    except (TypeError, ValueError):
+        return False
+
+
+def _set_suppressed(op, name, want):
+    """(record, error) - set Operation.isSuppressed and read the effect back, hasToolpath on BOTH
+    sides: suppressing DISCARDS the toolpath rather than hiding it."""
+    was = read_flag(lambda: op.isSuppressed)
+    had_toolpath = read_flag(lambda: op.hasToolpath)
+    try:
+        op.isSuppressed = want
+    except Exception as e:
+        return None, f"Could not set isSuppressed on operation '{name}': {e}"
+    now = read_flag(lambda: op.isSuppressed)
+    if now is None:
+        return None, (f"isSuppressed cannot be read on operation '{name}' after setting it to "
+                      f"{want}, so the change is UNCONFIRMED. Re-read the operation with "
+                      "cam_get(include=['operations']).")
+    if now != want:
+        return None, (f"Setting isSuppressed={want} on operation '{name}' did not take - it reads "
+                      f"{now}.")
+    return {"is_suppressed": now,
+            # null, not False, when the prior flag could not be read - an unreadable state is not "off".
+            "was_suppressed": was,
+            "had_toolpath": had_toolpath,
+            "has_toolpath": read_flag(lambda: op.hasToolpath)}, None
+
+
+# The operation's own feed/speed parameters. MEASURED: assigning a tool - the SAME tool included -
+# reloads its preset over them, so an authored tool_feedCutting of '1234 mm/min' read '1000.' after.
+_FEED_PARAMS = ("tool_feedCutting", "tool_spindleSpeed", "tool_feedPlunge", "tool_feedPerTooth",
+                "tool_surfaceSpeed", "tool_feedRetract", "tool_feedRamp")
+
+
+def _feed_expressions(op) -> dict:
+    """{parameter: expression} for the feed/speed parameters that READ - one that does not is
+    absent, so no pair is built from a side that never answered."""
+    params = safe(lambda: op.parameters)
+    out = {}
+    for pname in _FEED_PARAMS:
+        p = safe(lambda pname=pname: params.itemByName(pname)) if params is not None else None
+        expr = safe(lambda p=p: p.expression) if p is not None else None
+        if expr is not None:
+            out[pname] = str(expr)
+    return out
+
+
+def _feeds_moved(before: dict, after: dict) -> list:
+    """[{name, before, after}] for the feed/speed values that MOVED across the assignment, read in
+    parameter order. A value missing from either side was never compared."""
+    return [{"name": pname, "before": before[pname], "after": after[pname]}
+            for pname in _FEED_PARAMS
+            if pname in before and pname in after and before[pname] != after[pname]]
+
+
+def _feeds_clause(feeds) -> str:
+    """What the assignment RELOADED: how many feed/speed values moved, and the first pair."""
+    first = feeds[0]
+    return ("; the assignment reloaded the tool's preset - "
+            f"{len(feeds)} feed/speed value(s) changed "
+            f"({first['name']} {first['before']} -> {first['after']})")
+
+
+def _set_tool(cam, op, name, scope, library_url, index):
+    """(record, error) - point the operation at a library tool by the addressing
+    cam_create_operation takes, then read Operation.tool back and compare its identity."""
+    # A tool swap under a running generation is unmeasured, unlike a rename or a parameter write.
+    # op_settled is the same judge cam_get_status settles completion on: the isGenerating flag
+    # alone stays true past an operation whose own state already reads valid, errored or suppressed.
+    facts = op_state_facts(op)
+    if facts.get("is_generating") and not op_settled(facts):
+        return None, (f"Operation '{name}' is GENERATING, so no tool was assigned. Poll it with "
+                      "cam_get_status and retry once the generation has finished.")
+    # Never a bare comparison: the wire can deliver the index as TEXT, and '<' against text raises
+    # out of the handler instead of refusing.
+    ierr = index_request_error(index)
+    if ierr:
+        return None, ierr
+    index = tool_index_of(index)
+    if scope == "document":
+        t, terr = _doc_tool_at(cam, index)
+    elif library_url:
+        t, terr = _tool_at(library_url, index)
+    else:
+        return None, ("Provide a tool reference: 'tool_scope=document' + 'tool_index', OR "
+                      "'tool_library_url' + 'tool_index' (from cam_edit_tools).")
+    if terr:
+        return None, terr
+    want_desc, want_number = _tool_facts(t)
+    prior = safe(lambda: op.tool)
+    # null, not '', when the operation carried no tool - the case this arm exists for.
+    was = _tool_facts(prior)[0] if prior is not None else None
+    was_valid = read_flag(lambda: op.isToolpathValid)
+    was_feeds = _feed_expressions(op)
+    try:
+        op.tool = t
+    except Exception as e:
+        return None, f"Could not set the tool on operation '{name}': {e}"
+    now = safe(lambda: op.tool)
+    if now is None:
+        return None, (f"Set the tool on operation '{name}' but Operation.tool reads back null - "
+                      "the assignment did not take.")
+    desc, number = _tool_facts(now)
+    named = _names_the_same_tool(desc, want_desc)
+    if named is False:
+        # 'did not take' is only claimed where the read-back is the tool it ALREADY carried. A
+        # read-back that MOVED is a write that landed, and saying it did not would be the false
+        # refusal in reverse - so that case reports what the operation now carries.
+        if was is not None and desc == was:
+            return None, (f"Set tool {want_desc!r} on operation '{name}' but Operation.tool still "
+                          f"reads the tool it already carried, {desc!r} - the assignment did not "
+                          "take.")
+        return None, (f"Set tool {want_desc!r} on operation '{name}' and Operation.tool now reads "
+                      f"{desc!r}, which does not name it - the operation carries a tool this call "
+                      "did not ask for. Re-read it with cam_get(include=['tool'], operation=...).")
+    rec = {"tool": desc, "tool_number": number, "library_tool_number": want_number,
+           "was_tool": was, "tool_index": index, "was_toolpath_valid": was_valid,
+           # the geometry the operation now cuts at, read off the tool Operation.tool ANSWERS: a
+           # description names a tool, and only these say what size it is.
+           "tool_dimensions": tool_dimensions(now, _MM, "mm"),
+           "is_toolpath_valid": read_flag(lambda: op.isToolpathValid)}
+    feeds = _feeds_moved(was_feeds, _feed_expressions(op))
+    if feeds:
+        rec["feeds_reset"] = feeds      # absent = no feed/speed expression moved across the write
+    if named is None:
+        # absent = both descriptions read and the read-back names the library tool
+        rec["tool_identity_checked"] = False
+    if was is not None and desc == was:
+        # The read-back names the library tool AND is byte-identical to the one already carried, so
+        # nothing this call read separates a re-assignment from a dropped write.
+        rec["tool_unchanged"] = True
+    return rec, None
+
+
+def _unchanged_clause(rec):
+    """The disclosure for a read-back identical to the tool already carried - nothing this call read
+    separates a re-assignment from a dropped write, and two differing numbers say why it matters."""
+    now, lib = rec["tool_number"], rec["library_tool_number"]
+    numbers = ("" if now is None or lib is None or now == lib else
+               f" Operation.tool reads tool number {now} and the library tool is number {lib}.")
+    return ("; it reads the SAME tool it already carried, so this call cannot tell a re-assignment "
+            "from a dropped write." + numbers)
+
+
+def _tool_note(rec, name):
+    """What the tool call OBSERVED: what Operation.tool reads back, and isToolpathValid on both
+    sides of the assignment. A value that did not read is named as unread, never printed as one."""
+    desc, number = rec["tool"], rec["tool_number"]
+    if desc:
+        # 'now reads' claims a change; an unmoved read-back is not one this call can claim.
+        lead = f"Operation.tool {'reads' if rec.get('tool_unchanged') else 'now reads'} '{desc}'"
+    else:
+        lead = "Operation.tool reads back a tool whose description did not answer"
+    if number is not None:
+        lead += f" (tool number {number})"
+    lead += f" on '{name}'"
+    diameter = (rec.get("tool_dimensions") or {}).get("diameter")
+    if diameter is not None:
+        lead += f"; cutting diameter {diameter} mm"
+    feeds = rec.get("feeds_reset")
+    # A moved feed IS the evidence of a landed write, so the cannot-tell clause goes when one moved.
+    if rec.get("tool_unchanged") and not feeds:
+        lead += _unchanged_clause(rec)
+    if feeds:
+        lead += _feeds_clause(feeds)
+    was, now = rec["was_toolpath_valid"], rec["is_toolpath_valid"]
+    if was is True and now is False:
+        return (lead + "; isToolpathValid read True before the assignment and False after - "
+                "regenerate the toolpath with cam_generate.")
+    if now is False:
+        return lead + "; isToolpathValid reads False - regenerate the toolpath with cam_generate."
+    return lead + f"; isToolpathValid reads {_flag_word(now)}."
+
+
+# The strategies whose face selection gates a rename: setting Operation.name on one makes the
+# platform generate it, and that generation failed behind a modal on a bore carrying no faces.
+_RENAME_GATED_STRATEGIES = ("bore", "circular", "thread")
+# The sets those strategies pick into: all three carry a 'holes' spelling (the milling thread reads
+# circularFaces).
+_RENAME_GATED_KINDS = (_HOLES,)
+
+
+def _empty_selection_set(op):
+    """(selection kind, parameter name) for the rename-gated set this operation carries when it
+    reads ZERO faces, else None - an absent parameter and a list that did not read refuse nothing."""
+    for kind in _RENAME_GATED_KINDS:
+        for nm in _DIRECT_PARAM[kind]:
+            p = safe(lambda nm=nm: op.parameters.itemByName(nm))
+            if p is None:
                 continue
-            if "=" not in chunk:
-                return None, f"'{chunk}' is not 'name=value'. Use name=value pairs, or a JSON object."
-            k, _, v = chunk.partition("=")
-            if k.strip():
-                out[k.strip()] = v.strip()
-        return out, None
-    return None, "Provide 'parameters' as an object {name: value} or a 'name=value, ...' string."
+            picked = safe(lambda p=p: list(p.value.value))
+            return (kind, nm) if picked is not None and not picked else None
+    return None
 
 
-def handler(operation: str = "", parameters=None) -> dict:
+def _rename_gate_refusal(op, name):
+    """The refusal for renaming a gated operation whose own selection reads no faces, else None."""
+    strategy = (safe(lambda: op.strategy) or "").strip().lower()
+    if strategy not in _RENAME_GATED_STRATEGIES:
+        return None
+    empty = _empty_selection_set(op)
+    if empty is None:
+        return None
+    kind, param = empty
+    return (f"Operation '{name}' runs strategy '{strategy}' and its '{param}' selection reads 0 "
+            "faces, so the rename was refused before any write. A 'bore' renamed in that state "
+            "parked Fusion behind a 'Failed to generate toolpath.' dialog. Select the faces first "
+            f"- cam_select_geometry(operation='{name}', selection='{kind}', handles=[...]) - then "
+            "rename.")
+
+
+def _rename(op, current, want):
+    """(record, error) - set Operation.name and publish the name it READS BACK: Operation.name
+    dedupes rather than refusing, so a landed name matching neither the request nor the name it held
+    is the operation's new address, not a failure. Only an unmoved name is a declined rename."""
+    # A rename onto the name it already reads is a NO-OP, not a dedupe: writing it again makes the
+    # platform dedupe the operation against itself ('Face1' -> 'Face11', measured).
+    if want == current:
+        return {"operation": current, "was_operation": current, "renamed": False,
+                "name_unchanged": True}, None
+    final, _declined = apply_rename(op, want)
+    # An unread name settles NOTHING - it is neither the declined case nor the deduped one, and
+    # publishing it would hand back 'None' as the operation's address.
+    if final is None:
+        return None, (f"Set the name of operation '{current}' to '{want}' but Operation.name does "
+                      "not read back, so the rename is UNCONFIRMED. Re-read the operation with "
+                      "cam_get(include=['operations']).")
+    if final == current:
+        return None, (f"Renaming operation '{current}' to '{want}' did not take - Operation.name "
+                      f"still reads {final!r}.")
+    rec = {"operation": final, "was_operation": current, "renamed": True}
+    if final != want:
+        rec["name_deduped"] = True      # absent = the name landed exactly as requested
+    return rec, None
+
+
+# MEASURED: a 'face' operation renamed with no cam_generate call went from no_toolpath to valid -
+# setting Operation.name generates the operation on a strategy whose generation completes.
+_RENAME_GENERATES = (" Setting the name generates the operation where its strategy can: a 'face' op "
+                     "went no_toolpath to valid with no cam_generate call. cam_get_status reads "
+                     "what this rename left.")
+
+
+def _rename_note(rec, was):
+    """What the rename OBSERVED - the name Operation.name reads back, the address to use when the
+    platform stored a different one, and the generation a rename provokes."""
+    if rec.get("name_unchanged"):
+        return f"Operation.name already reads '{rec['operation']}' - nothing was written."
+    lead = f"Operation.name now reads '{rec['operation']}' (was '{was}')."
+    if rec.get("name_deduped"):
+        lead += f" Address the operation as '{rec['operation']}' from here."
+    return lead + _RENAME_GENERATES
+
+
+def _preset_name_of(preset):
+    """The name a ToolPreset an operation carries reads, or None. Null covers BOTH absences - the
+    operation runs no preset, and the name did not read - because neither is a preset named ''."""
+    return safe(lambda: preset.name) if preset is not None else None
+
+
+def _set_preset(op, name, want):
+    """(record, error) - point the operation at one of its OWN tool's presets and read
+    Operation.toolPreset back by NAME: two fetches of one preset are different Python objects, so
+    identity proves nothing, and the resolve has already made the name unique on this tool."""
+    preset, index, rerr = resolve_operation_preset(op, name, want)
+    if rerr:
+        return None, rerr
+    assigned = safe(lambda: preset.name)
+    was = _preset_name_of(safe(lambda: op.toolPreset))
+    try:
+        op.toolPreset = preset
+    except Exception as e:
+        return None, f"Could not set toolPreset to '{assigned}' on operation '{name}': {e}"
+    now = safe(lambda: op.toolPreset)
+    if now is None:
+        return None, (f"Set toolPreset to '{assigned}' on operation '{name}' but the property reads "
+                      "back null - the assignment did not take.")
+    landed = safe(lambda: now.name)
+    if landed != assigned:
+        return None, (f"Set toolPreset to '{assigned}' on operation '{name}' but it reads back "
+                      f"{landed!r} - the assignment did not take.")
+    return {"preset": landed, "preset_index": index, "preset_id": safe(lambda: now.id),
+            # null, not '', when the operation ran no preset before - see _preset_name_of.
+            "was_preset": was}, None
+
+
+def _preset_note(rec, name):
+    """What the preset call OBSERVED: the name Operation.toolPreset reads back, and the next read;
+    an assigned preset INVALIDATES a valid operation's toolpath."""
+    return (f"toolPreset now reads '{rec['preset']}' on '{name}' - the preset this operation runs. "
+            f"cam_get(include=['tool'], operation='{name}', preset='{rec['preset']}') reads its "
+            "cutting expressions. The toolpath is now OUT OF DATE - regenerate it with "
+            "cam_generate.")
+
+
+def _applied_clause(parts):
+    """The 'what this call already landed' clause a LATER arm's failure carries, so partial success
+    is stated rather than left for the caller to infer from a bare error. Empty when nothing landed."""
+    return f" ({'. '.join(parts)}.)" if parts else ""
+
+
+_PARAM_NOTE = ("Parameters set. changed[].value is evaluated and may lag; changed[].after plus "
+               "the evaluation gate confirm the write.")
+
+
+def _parameter_state_note(op, cam) -> str:
+    """The operation lifecycle state observed after parameter writes. `cam` buys the nonfinite
+    reading - without the CAM product no machining time is read and that bucket cannot answer."""
+    state = op_primary_state(op_state_facts(op, cam))
+    if state == "unread":
+        return ("operationState did not answer after the edit; re-read with "
+                "cam_get(include=['operations']) in the Manufacture workspace.")
+    basis = validity_basis()
+    if basis != "manufacture_verified":
+        return (f"operationState reads {state}, validity_basis={basis}; re-read in Manufacture "
+                "workspace before generation.")
+    if state in ("out_of_date", "no_toolpath"):
+        return (f"operationState now reads {state} in Manufacture - regenerate with cam_generate.")
+    if state == "valid":
+        return "operationState reads valid in Manufacture after the edit."
+    if state == "generating":
+        return "The operation is generating - poll cam_get_status before another edit or launch."
+    if state == "suppressed":
+        return "The operation reads suppressed; no generation is needed while it stays parked."
+    if state == "nonfinite":
+        # The bucket op_primary_state answers ahead of valid: the path reads IsValid with a toolpath
+        # and its own motion is not a number, which no other flag on the row demotes.
+        return ("The operation reads a toolpath whose motion is NOT A NUMBER. " + NONFINITE_POST
+                + " Change what it cuts and regenerate before posting.")
+    return ("The operation reads error; cam_get(include=['operations']) carries the fault to fix "
+            "before generation.")
+
+_DISABLED_CLAUSE = (" - this row reads isEnabled false after the call's other writes; set the "
+                    "mode first and write the row this mode enables")
+
+_UNCHANGED_NOTE = ("changed[].unchanged means the requested expression already matched.")
+
+_UNLOCKED_NOTE = ("changed[].unlocked_here means another requested row made it editable first.")
+
+_LOCKED_REFUSAL = (
+    "Operation '{operation}' does not accept a write to: {names} (isEditable reads False on each"
+    "{after}). {applied} " + PARAM_READ + " marks each refusing row "
+    "editable false; set a row it does not mark.")
+
+# What this call did to the operation before the refusal, claiming only what the restore RE-READ.
+# Nothing here says the operation is as it was found: an expression put back is not a toolpath state
+# put back, and no read taken here settles that.
+_WROTE_THEN_RESTORED = (
+    "This call WROTE {n} parameter(s) on the operation and then restored each one - every restored "
+    "expression reads back what it held: {rows}. No other state was read, so re-read the operation with "
+    "cam_get(include=['operations']) before relying on it.")
+
+_RESTORE_FAILED = (
+    "This call WROTE {n} parameter(s) on the operation and restored {k} of {n}; the {unconfirmed}"
+    "{reread}")
+
+# True of a row that reads something else and of one that did not read: each row states which.
+_NOT_CONFIRMED = ("restore of {bad} is NOT confirmed: {rows}. Read each with " + PARAM_READ
+                  + " before relying on it.")
+
+
+# A row put back through its value object: the value reads as it did, the expression does not.
+_VALUE_RESTORED = (
+    "Restored the expression of {k} of {n} parameter(s); {v} came back by VALUE only, the "
+    "expression now a literal: {rows}. {failed}Operation.hasError reads {flag}.{reread}")
+
+
+
+def _unconfirmed(failed) -> str:
+    """The sentence tail naming each row whose restore the re-read did not confirm."""
+    return _NOT_CONFIRMED.format(bad=len(failed), rows="; ".join(failed))
+
+# The rows a refusal names as restored: only those whose restored expression was re-read and matched.
+_REREAD_NAMES = 6
+
+
+def _reread_rows(restored) -> str:
+    """The restored rows, each with its re-read expression, capped with the rest counted."""
+    return named_with_remainder(restored, cap=_REREAD_NAMES)
+
+
+def _reread_clause(restored) -> str:
+    """The trailing sentence naming the rows that did come back beside ones that did not."""
+    return f" Restored and re-read: {_reread_rows(restored)}." if restored else ""
+
+# The typed values a prior read is written back as - never an entity list, never an unread value.
+_SCALARS = (str, bool, int, float)
+
+
+def _restore_value(p, rec, prior, refusal):
+    """(came back, sentence) - write the prior typed value to value.value once and re-read the row."""
+    name, before = rec["name"], rec["before"]
+    refused = f"'{name}' refused its prior {before!r} ({refusal}) and reads "
+    try:
+        p.value.value = prior
+    except Exception as e:
+        return False, (refused + f"{safe(lambda: p.expression)!r}, and value.value refused the "
+                       f"prior value {prior!r} ({e})")
+    back = safe(lambda: p.expression)
+    now = safe(lambda: p.value.value)
+    if now != prior:
+        return False, (refused + f"{back!r}; value.value took the prior value {prior!r} and "
+                       f"reads {now!r}")
+    err = expression_error(p)[0]
+    return True, (f"'{name}' reads value {now!r} and expression {back!r}; CAMParameter.expression "
+                  f"refused its prior expression {before!r} ({refusal}), which was NOT restored"
+                  + (f"; its error reads {err!r}" if err else ""))
+
+
+def _value_restored_clause(restored, valued, failed, op) -> str:
+    """The restore sentence when a row came back by value only, with the operation's error flag."""
+    not_back = f"The {_unconfirmed(failed)} " if failed else ""
+    return _VALUE_RESTORED.format(k=len(restored), n=len(restored) + len(valued) + len(failed),
+                                  v=len(valued), rows="; ".join(valued), failed=not_back,
+                                  flag=_flag_word(read_flag(lambda: op.hasError)),
+                                  reread=_reread_clause(restored))
+
+
+def _restore(changed, resolved, priors):
+    """(re-read rows, value-only rows, rows that did not come back) after restoring every row."""
+    restored, valued, failed = [], [], []
+    for rec in changed:
+        p = resolved[rec["name"]]
+        try:
+            p.expression = rec["before"]
+        except Exception as e:
+            if rec["name"] in priors:
+                came_back, row = _restore_value(p, rec, priors[rec["name"]], e)
+                (valued if came_back else failed).append(row)
+                continue
+            back = safe(lambda p=p: p.expression)
+            failed.append(f"'{rec['name']}' refused its prior {rec['before']!r} ({e}) and reads "
+                          f"{back!r}")
+            continue
+        back = safe(lambda p=p: p.expression)
+        if back is None:
+            failed.append(f"'{rec['name']}' did not read back after the restore, held "
+                          f"{rec['before']!r}")
+        elif back != rec["before"]:
+            failed.append(f"'{rec['name']}' reads {back!r}, held {rec['before']!r}")
+        else:
+            restored.append(f"'{rec['name']}' reads {short_ref(back)!r}")
+    return restored, valued, failed
+
+
+def _restored_clause(changed, resolved, priors, op) -> str:
+    """The 'what this call did to the operation' sentence a refusal after a write carries: the
+    restore and its re-read, worded on whether every expression actually came back."""
+    if not changed:
+        return "Nothing was applied."
+    restored, valued, failed = _restore(changed, resolved, priors)
+    if valued:
+        return (f"This call WROTE {len(changed)} parameter(s) on the operation. "
+                + _value_restored_clause(restored, valued, failed, op))
+    if failed:
+        return _RESTORE_FAILED.format(n=len(changed), k=len(restored),
+                                      unconfirmed=_unconfirmed(failed),
+                                      reread=_reread_clause(restored))
+    return _WROTE_THEN_RESTORED.format(n=len(changed), rows=_reread_rows(restored))
+
+
+# The operation's tool IS the document-library entry: a flute count edited there read back on the
+# operation running it at once, and its toolpath went out of date.
+_TOOL_DIMENSION_REMEDY = (
+    "A cutting-TOOL dimension is edited on the document-library entry this operation runs - "
+    "cam_edit_tools(action='edit', scope='document') - which it reads at once, leaving the "
+    "toolpath out of date.")
+
+_LOCKED_REMEDY = (
+    " A row another parameter in the SAME call unlocks is written after it - deburr's "
+    "numberOfStepovers reads editable once doMultiplePasses is true. " + _TOOL_DIMENSION_REMEDY)
+
+
+def _suppression_note(rec, name):
+    """What the suppression call OBSERVED - the flag it read back and the toolpath reads on either
+    side of the set."""
+    lead = f"isSuppressed now reads {rec['is_suppressed']} on '{name}'"
+    had, has = rec["had_toolpath"], rec["has_toolpath"]
+    if rec["is_suppressed"]:
+        if had is True and has is False:
+            return (lead + "; hasToolpath read True before the set and False after - the suppression "
+                    "DISCARDED the toolpath, and the operation carries none until it is "
+                    "regenerated. Restore it with suppressed=false, then regenerate with "
+                    "cam_generate.")
+        return (lead + f"; hasToolpath read {_flag_word(had)} before the set and "
+                f"{_flag_word(has)} after.")
+    if has is False:
+        return (lead + "; hasToolpath reads False - the operation carries no toolpath. Regenerate "
+                "it with cam_generate.")
+    return lead + f"; hasToolpath reads {_flag_word(has)}."
+
+
+_WAS_GENERATING_NOTE = (
+    "The write landed while a generation was in flight - re-read the state once it settles "
+    "(cam_get_status) and relaunch if the toolpath is missing.")
+
+
+_PARTS = _inputs.OccurrenceRefList(
+    "parts", description="Additive: the occurrences an orientation, support or interference "
+                         "operation acts on.")
+_ADDITIVE_NEXT = ("cam_generate runs it; cam_get(include=['additive_results'], operation=...) reads "
+                  "what it produced.")
+
+
+def _additive_edit(cam, op, name, parts, candidate):
+    """The reply for a parts assignment or an orientation choice on an additive operation."""
+    if parts is not None and candidate is not None:
+        return error("'parts' and 'orientation_candidate' are separate steps: set the parts, "
+                     "generate, then choose a candidate.")
+    if candidate is not None:
+        chosen, reason = _cam_additive.choose_orientation(cam, op, candidate)
+        if reason:
+            return error(reason)
+        return ok({"operation": name, "orientation_candidate": chosen["index"],
+                   "candidate": chosen["candidate"], "part": chosen["part"], "pose": chosen["pose"],
+                   "note": "The candidate reads current and the part's Manufacture-side pose is turned "
+                           "to it; the design is unchanged. Later operations of the setup may read "
+                           "out of date."})
+    occurrences, reason = _PARTS.resolve(parts)
+    if reason:
+        return error(reason)
+    landed, reason = _cam_additive.assign_parts(cam, op, occurrences)
+    if reason:
+        return error(reason)
+    return ok({"operation": name, **landed, "note": "The parts read back as asked. " + _ADDITIVE_NEXT})
+
+
+def handler(operation: str = "", parameters=None, suppressed=None, preset: str = "",
+            rename: str = "", tool_scope: str = "", tool_library_url: str = "",
+            tool_index: int = -1, parts=None, orientation_candidate=None) -> dict:
     """See TOOL_DESCRIPTION."""
+    selector_error = tool_selector_error(tool_scope, tool_library_url)
+    if selector_error:
+        return error(selector_error)
     if not (operation or "").strip():
         return error("Provide 'operation' - the CAM operation name to edit (see cam_get(include=['operations'])).")
 
-    wanted, perr = _parse_parameters(parameters)
-    if perr:
-        return error(perr)
-    if not wanted:
+    wanted = {}
+    if parameters:
+        wanted, perr = parse_parameters(parameters)
+        if perr:
+            return error(perr)
+    want_preset = (preset or "").strip()
+    want_rename = (rename or "").strip()
+    scope = (tool_scope or "").strip().lower()
+    url = (tool_library_url or "").strip()
+    # A PRESENT index runs the tool arm whatever it holds, so an unusable one meets that arm's
+    # refusal naming it rather than the 'nothing to do' error.
+    want_tool = bool(scope or url) or (tool_index is not None and tool_index != _NO_INDEX)
+    additive = parts not in (None, "", []) or orientation_candidate is not None
+    if additive and (wanted or suppressed is not None or want_preset or want_rename or want_tool):
+        return error("'parts' and 'orientation_candidate' go in a call of their own, without "
+                     "parameters, preset, tool, rename or suppressed.")
+    if (not wanted and suppressed is None and not want_preset and not want_rename and not want_tool
+            and not additive):
         return error("Provide 'parameters' - at least one name=value to set (e.g. "
-    "{'tool_feedCutting': '3000', 'maximumStepdown': '1.5'}).")
+    "{'tool_feedCutting': '3000'}) - or 'preset', a preset on this operation's tool, "
+    "'tool_index' (with 'tool_scope=document' or 'tool_library_url') to change the cutting tool, "
+    "'rename' to rename it, or 'suppressed' true/false to park or restore the operation.")
 
     cam, cam_err = get_cam()
     if cam_err:
         return error(cam_err)
 
-    op, available = _find_operation(cam, operation)
-    if not op:
-        return error(f"Operation '{operation}' not found. Available: "
-                      f"{', '.join(n for n in available if n)[:300] or '(none)'}.")
+    node, oerr = resolve_cam_node(cam, operation, kinds=("operation",), label="operation")
+    if oerr:
+        return error(oerr)
+    op = node.obj
+    if additive:
+        return _additive_edit(cam, op, safe(lambda: op.name) or operation,
+                              parts if parts not in (None, "", []) else None, orientation_candidate)
+    # Read ONCE, before any write below: a write during a generation is accepted and disclosed,
+    # never refused.
+    was_generating = read_flag(lambda: op.isGenerating) is True
 
-    params = op.parameters
+    # The name clash is checked with the other pre-flights, before ANY write: the rename itself runs
+    # after the parameters, and a call refused here has changed nothing.
+    if want_rename:
+        current_name = safe(lambda: op.name) or operation
+        clash = operation_name_clash(tree_nodes(owning_setup(node)), want_rename, current_name)
+        if clash:
+            return error(clash)
+        # A rename onto the name it already reads writes nothing (see _rename), so it provokes
+        # none of the generation this gate exists for. The compare is exact, like _rename's.
+        if want_rename != current_name:
+            gate_err = _rename_gate_refusal(op, current_name)
+            if gate_err:
+                return error(gate_err)
+
+    params = safe(lambda: op.parameters) if wanted else None
+    if wanted and params is None:
+        return error(f"Operation '{operation}' parameters cannot be read before assignment; "
+                     "no write was attempted. Re-read it with cam_get(include=['parameters']).")
     # Validate ALL named parameters exist BEFORE applying any (no half-edited op on a typo).
     resolved = {}
     missing = []
@@ -112,60 +647,242 @@ def handler(operation: str = "", parameters=None) -> dict:
             resolved[name] = p
     if missing:
         return error(f"Operation '{operation}' has no parameter(s): {', '.join(missing)}. "
-    "Read the operation's parameter names first (the tool only sets existing ones).")
+                     f"{PARAM_READ} lists the rows Fusion SHOWS "
+                     "and counts the rest as hidden_count: a row behind a switch reads isEnabled "
+                     "false and is absent from that list, yet still lands when the switch rides "
+                     "the SAME call - so a name missing from that list is not the refusal, and a "
+                     "name missing HERE is.")
+
+    # isEditable False says the UI never offers the edit, not that the platform drops it (measured:
+    # a locked parameter takes the write, no raise). ALL rows locked is refused here before any
+    # write; another row present is written first - it may be the switch that unlocks the rest.
+    locked = [name for name, p in resolved.items()
+              # read_flag, not safe(..., True): a flag that read None cannot refuse.
+              if read_flag(lambda p=p: p.isEditable) is False]
+    if locked and len(locked) == len(wanted):
+        return error(_LOCKED_REFUSAL.format(operation=operation, names=", ".join(locked),
+                                            after="", applied="Nothing was applied.")
+                     + _LOCKED_REMEDY)
+
+    # Tool and preset assignment precede parameter writes so explicit overrides are final.
+    op_name = safe(lambda: op.name) or (operation or "").strip()
+    had_error = read_flag(lambda: op.hasError) if wanted else None
+    if wanted and had_error is None:
+        return error(f"Operation '{op_name}' hasError did not read before the edit; no write was "
+                     "attempted. Re-read with cam_get(include=['operations']).")
+    pre_landed = []
+    pre_notes = []
+    pre_records = {}
+    if want_tool:
+        rec, terr = _set_tool(cam, op, op_name, scope, url, tool_index)
+        if terr:
+            return error(terr)
+        pre_records.update(rec)
+        pre_notes.append(_tool_note(rec, op_name))
+        pre_landed.append(f"tool already set to '{rec['tool']}'" if rec["tool"] else
+                         "the cutting tool was already assigned")
+    if want_preset:
+        preset_rec, prerr = _set_preset(op, op_name, want_preset)
+        if prerr:
+            return error(prerr + _applied_clause(pre_landed))
+        pre_records.update(preset_rec)
+        pre_notes.append(_preset_note(preset_rec, op_name))
+        pre_landed.append(f"toolPreset already set to '{preset_rec['preset']}'")
+
+    # Assignment can replace the native parameter collection or alter editability. Re-resolve every
+    # requested row so following writes, readbacks, and rollback use the current collection.
+    if wanted:
+        params = safe(lambda: op.parameters)
+        if params is None:
+            return error(f"Operation '{operation}' parameters cannot be read after tool/preset "
+                         "assignment; no explicit parameter write was attempted."
+                         + _applied_clause(pre_landed))
+        resolved = {}
+        missing = []
+        for name in wanted:
+            p = safe(lambda name=name: params.itemByName(name))
+            if p is None:
+                missing.append(name)
+            else:
+                resolved[name] = p
+        if missing:
+            return error(f"Operation '{operation}' lost parameter(s) after tool/preset assignment: "
+                         f"{', '.join(missing)}. No parameter write was attempted."
+                         + _applied_clause(pre_landed))
+        locked = [name for name, p in resolved.items()
+                  if read_flag(lambda p=p: p.isEditable) is False]
 
     changed = []
     eval_failures = []
-    for name, expr in wanted.items():
+    no_takes = []
+    unreadable = []
+    still_locked = []
+    written_of = {}
+    priors = {}
+    # A locked row goes LAST: a switch in the same call is what unlocks it, and the flag is re-read
+    # once the rest of the request has landed.
+    order = [n for n in wanted if n not in locked] + locked
+    for name in order:
+        expr = wanted[name]
         p = resolved[name]
+        if name in locked:
+            if read_flag(lambda p=p: p.isEditable) is not True:
+                still_locked.append(name)
+                continue
         before = safe(lambda p=p: p.expression)
+        # Read BEFORE the write: the evaluated value a refused restore falls back to. Absent from
+        # `priors` = unread or not a scalar, which is not the same as holding '' or False.
+        prior = safe(lambda p=p: p.value.value)
+        if isinstance(prior, _SCALARS):
+            priors[name] = prior
+        # A parameter already holding a QUOTED expression stores a string, and Fusion refuses the
+        # bare spelling ('3 : Invalid enumeration value.'), so the request is wrapped to match.
+        written, quoted = matched_quoting(before, expr)
+        written_of[name] = written
         try:
-            p.expression = expr
+            p.expression = written
         except Exception as e:
             return error(f"Could not set '{name}' = '{expr}' on '{operation}': {e}. "
-                          f"(Already applied: {', '.join(c['name'] for c in changed) or 'none'}.)")
+                          f"(Already applied: {', '.join(c['name'] for c in changed) or 'none'}.)"
+                          + enumeration_remedy(str(e), written, PARAM_READ, p)
+                          + _applied_clause(pre_landed))
         # Read the parameter BACK for its evaluation state: the platform stores an unresolvable
         # expression silently (.expression echoes it, .value.value reads a finite 0.0) - only .error
         # exposes it (see _cam_common.expression_error).
         eval_err, eval_warn = expression_error(p)
-        rec = {"name": name, "before": before, "after": safe(lambda p=p: p.expression),
+        after = safe(lambda p=p: p.expression)
+        rec = {"name": name, "before": before, "after": after,
                "value": safe(lambda p=p: p.value.value)}
+        if name in locked:
+            rec["unlocked_here"] = True     # absent = it read editable before this call wrote
+        if quoted:
+            rec["quoted"] = True            # absent = the request was written as it was sent
         if eval_warn:
             rec["warning"] = eval_warn
+        # Observed, not guessed: after is compared to BEFORE, never to the request - the store may
+        # keep a request in its own spelling. Unmoved means already-held (a confirmed write) or
+        # dropped; an unreadable read-back is neither, and is checked first - None == None.
+        if after is None:
+            unreadable.append((name, str(expr)))
+        elif after == before:
+            if _request_already_held(str(expr), before):
+                rec["unchanged"] = True
+            else:
+                no_takes.append((name, str(expr), before))
         changed.append(rec)
         if eval_err:
             eval_failures.append((name, str(expr), eval_err))
 
-    # A stored-but-unevaluated expression is a swallowed no-op the platform reports as success. Roll
-    # EVERY parameter set in this call back to its prior expression and fail, naming each offending
-    # value and Fusion's own reason, so the operation is left exactly as found.
-    if eval_failures:
-        for rec in changed:
-            safe(lambda rec=rec: setattr(resolved[rec["name"]], "expression", rec["before"]))
-        detail = "; ".join(f"'{n}' = '{e}' ({why})" for n, e, why in eval_failures)
-        return error(f"Operation '{operation}': expression did not evaluate - {detail}. Rolled back "
-                     f"all {len(changed)} parameter(s); no change was applied. (An operation expression "
-                     "must reference existing parameters and resolve to a value - check names and units.)")
+    # A row that still read isEditable false once the rest of the call had landed. Whatever this
+    # call wrote is restored and re-read, and the refusal states that write rather than claiming the
+    # operation was never touched.
+    if still_locked:
+        after_clause = (f" after the other {len(changed)} parameter(s) in this call were applied"
+                        if changed else "")
+        return error(_LOCKED_REFUSAL.format(
+            operation=operation, names=", ".join(still_locked), after=after_clause,
+            applied=_restored_clause(changed, resolved, priors, op)) + _LOCKED_REMEDY
+                    + _applied_clause(pre_landed))
 
-    return ok({
+    after_error = read_flag(lambda: op.hasError) if changed else had_error
+    new_error = had_error is False and after_error is True
+    unknown_error = bool(changed) and after_error is None
+    # Parameter reads alone do not certify an edit that newly errors the operation.
+    if eval_failures or no_takes or unreadable or new_error or unknown_error:
+        # Read once every write has landed and before the restore: a mode write can disable a row.
+        disabled = {n for n, _e, _why in eval_failures
+                    if read_flag(lambda n=n: resolved[n].isEnabled) is False}
+        restored, valued, restore_failed = _restore(changed, resolved, priors)
+        parts = []
+        if new_error:
+            parts.append("the edit introduced an operation error (Operation.hasError changed "
+                         "from False to True)")
+        if unknown_error:
+            parts.append("Operation.hasError did not read after the edit, so the change is "
+                         "UNCONFIRMED")
+        if eval_failures:
+            detail = "; ".join(f"'{n}' = '{e}' ({why})" + (_DISABLED_CLAUSE if n in disabled else "")
+                               for n, e, why in eval_failures)
+            parts.append(f"expression did not evaluate - {detail}")
+        if no_takes:
+            # `before` is never null here: a no-take needs after == before with after readable.
+            detail = "; ".join(f"'{n}' = '{e}' (it still reads '{b}')" for n, e, b in no_takes)
+            parts.append(f"the assignment did not take - {detail}")
+        if unreadable:
+            detail = "; ".join(f"'{n}' = '{e}'" for n, e in unreadable)
+            parts.append("the expression cannot be read back, so the change is UNCONFIRMED - "
+                         + detail)
+        if eval_failures:
+            remedy = ("(An operation expression must reference existing parameters and resolve to "
+                      "a value - check names and units.)")
+            remedy += next((c for c in (enumeration_remedy(why, written_of[n], PARAM_READ,
+                                                           resolved[n])
+                                        for n, _e, why in eval_failures) if c), "")
+        elif no_takes:
+            remedy = "(" + _TOOL_DIMENSION_REMEDY + ")"
+        else:
+            remedy = "(Re-read the operation with cam_get(include=['operations']).)"
+        if valued:
+            rolled = _value_restored_clause(restored, valued, restore_failed, op)
+        elif restore_failed:
+            rolled = (f"Restored {len(restored)} of {len(changed)} parameter(s); the "
+                      + _unconfirmed(restore_failed) + _reread_clause(restored))
+        else:
+            rolled = (f"Rolled back all {len(changed)} parameter(s), each restored expression "
+                      f"re-read: {_reread_rows(restored)}.")
+        if (new_error or unknown_error) and not valued:
+            rolled += (" Operation.hasError reads " + _flag_word(read_flag(lambda: op.hasError))
+                       + " after restore.")
+        return error(f"Operation '{operation}': {'; '.join(parts)}. {rolled} {remedy}"
+                     + _applied_clause(pre_landed))
+
+    out = {
         "edited": True,
-        "operation": safe(lambda: op.name),
+        "operation": op_name,
     "strategy": safe(lambda: op.strategy),
     "updated_count": len(changed),
     "changed": changed,
-    "note": ("Parameters set. The toolpath is now OUT OF DATE - regenerate it with cam_generate "
-            "(be in the Manufacture workspace)."),
-    })
+    }
+    out.update(pre_records)
+    if was_generating:
+        out["was_generating"] = True    # absent = isGenerating did not read True before this write
+    notes = list(pre_notes)
+    if was_generating:
+        notes.append(_WAS_GENERATING_NOTE)
+    if changed:
+        notes.append(_PARAM_NOTE + " " + _parameter_state_note(op, cam))
+    if any(c.get("unchanged") for c in changed):
+        notes.append(_UNCHANGED_NOTE)
+    if any(c.get("unlocked_here") for c in changed):
+        notes.append(_UNLOCKED_NOTE)
+    # Rename and suppression run after parameters. Each failure names the arms that DID land, in
+    # `landed`; tool and preset failures return from their earlier arms with the same disclosure.
+    landed = list(pre_landed)
+    if changed:
+        landed.append("Parameters already applied: " + ", ".join(c["name"] for c in changed))
+    if want_rename:
+        rec, rerr = _rename(op, op_name, want_rename)
+        if rerr:
+            return error(rerr + _applied_clause(landed))
+        out.update(rec)
+        notes.append(_rename_note(rec, op_name))
+        # The name it LANDED under, not the one requested: that is the address every later call needs.
+        landed.append(f"already renamed to '{rec['operation']}'" if rec["operation"] else
+                      "the rename was already applied")
+        op_name = rec["operation"]
+    if suppressed is not None:
+        rec, serr = _set_suppressed(op, op_name, bool(suppressed))
+        if serr:
+            return error(serr + _applied_clause(landed))
+        out.update(rec)
+        notes.append(_suppression_note(rec, op_name))
+    out["note"] = " ".join(notes)
+    return ok(out)
 
 
 TOOL_DESCRIPTION = (
-    "Edit a CAM operation's PARAMETERS - the feeds/speeds/depths/tool values the other CAM tools "
-    "can't reach. 'operation' is the operation name (see cam_get(include=['operations'])). 'parameters' is an "
-    "object {name: expression} or a 'name=value, name=value' string; each expression is set on the "
-    "named parameter (e.g. tool_feedCutting='3000', tool_spindleSpeed='12000', maximumStepdown='1.5', "
-    "tool_stepover='2.', tolerance='0.025'). Every parameter must EXIST and every expression "
-    "EVALUATE (read back; a failure rolls back ALL params in the call). After editing, the toolpath "
-    "is out of date - regenerate with cam_generate. WRITES CAM data."
+    "Edit a CAM operation: its parameters (the feeds/speeds/depths no other CAM tool reaches), its "
+    "cutting tool, preset, name or suppression. Re-read the operation state after."
 )
 
 tool = (
@@ -173,13 +890,34 @@ tool = (
         name="cam_edit_operation",
         description=TOOL_DESCRIPTION,
         input_param_name="operation",
-        input_param_description="The CAM operation name to edit.",
+        input_param_description="Operation name (from cam_get).",
     )
     .add_input_property("parameters", {"type": "object",
-            "description": "Parameters to set: {name: expression} (or a 'name=value, ...' string). e.g. {'tool_feedCutting': '3000', 'maximumStepdown': '1.5'}."})
+            "description": "{name: expression} (or 'name=value,...'), by this operation's own parameter names."})
+    .add_input_property("preset", {"type": "string",
+            "description": "A preset on this operation's own tool."})
+    .add_input_property("suppressed", {"type": "boolean",
+            "description": "true parks the operation and discards its toolpath."})
+    .add_input_property("rename", {"type": "string"})
+    .add_input_property("tool_scope", {"type": "string", "enum": ["document"]})
+    .add_input_property("tool_library_url", {"type": "string"})
+    .add_input_property("tool_index", {"type": "integer"})
+    .add_input_property(*_PARTS.as_property(brief=True))
+    .add_input_property("orientation_candidate", {"type": "integer", "minimum": 0,
+            "description": "Additive: an 'index' from cam_get additive_results."})
+    .strict_schema()
 )
 
-item = Item.create_tool_item(tool=tool, write="write", handler=handler, run_on_main_thread=True)
+item = Item.create_tool_item(
+    tool=tool, write="write", handler=handler, run_on_main_thread=True,
+    # Every arm publishes its own post-set read and errors on a read-back that disagrees. The
+    # parameter arm refuses a non-editable parameter up front, then gates on evaluation, movement
+    # and readability, rolling every parameter in the call back.
+    verification=Verification(
+        kind="effect",
+        evidence_test="tests/unit/test_cam_edit_operation.py::TestStuckParameter"
+                      "::test_a_stuck_parameter_is_an_error_not_a_reported_success",
+        rung="value"))
 
 
 def register_tool():

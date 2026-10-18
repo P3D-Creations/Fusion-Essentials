@@ -4,82 +4,423 @@ The image capture itself needs a live viewport (integration-tested), but the fit
 visibility bookkeeping: find the named occurrence, hide the others, return a restore() that turns
 them back on. That's exactly the bug-prone part (matching + restore), so it gets unit coverage.
 """
+from conftest import install as _install_design
 
-from conftest import load_tool
+import base64
+import math
+import os
+from types import SimpleNamespace
+
+import pytest
+
+from conftest import (BRepBody, Camera, FakeApplication, FakeFusionDocument, FakeOccurrence,
+                      FakePoint, MakeComp, MakeDesign, Viewport, _NamedCollection, body_proxy,
+                      camera_state, install, load_tool, make_design, make_occurrence)
 
 gs = load_tool("view_screenshot")
 
 
-class FakeOcc:
-    def __init__(self, name, on=True):
-        self.name = name
-        self.fullPathName = name
-        self.isLightBulbOn = on
+def _install_none(monkeypatch):
+    app = gs.app
+    _install_design(gs, None)
+    monkeypatch.setattr(gs, "app", app)
 
 
-class FakeRoot:
-    def __init__(self, occs):
-        self.allOccurrences = occs
-
-
-class FakeDesign:
-    def __init__(self, occs):
-        self.rootComponent = FakeRoot(occs)
+def FakeOcc(path, on=True):
+    """One occurrence in the isolation walk: its own visibility bulb, and the shared Component fake
+    it places. A real Occurrence always answers `component`; one whose read RAISES is an unresolved
+    external reference, which the shared census keeps out of this walk."""
+    return make_occurrence(path=path, light_bulb_on=on,
+                           component=MakeComp(name=path.split("+")[-1].split(":")[0]))
 
 
 def _install(occs):
-    design = FakeDesign(occs)
-    app = type("A", (), {"activeProduct": design})()
+    design = MakeDesign(comp=MakeComp(name="Root", all_occurrences=occs))
+    app = FakeApplication(active_product=design)
     gs.app = app
     # The occurrence resolver runs through the shared OccurrenceRef kind, which reads _common.design()
     # -> _common.app. Point that at the same fake app so resolution and the isolate logic agree.
     gs._inputs._common.app = app
     import adsk.fusion
-    adsk.fusion.Design.cast = lambda x: x if isinstance(x, FakeDesign) else None
+    adsk.fusion.Design.cast = lambda x: x if isinstance(x, MakeDesign) else None
     return design
 
 
+@pytest.fixture
+def isolated_pair(monkeypatch):
+    occs = [FakeOcc("A:1"), FakeOcc("B:1")]
+    getter = FakeOccurrence.isIsolated.fget
+
+    def set_isolated(occ, value):
+        if value:
+            for peer in occs:
+                peer._isolated = False
+        occ._isolated = value
+
+    monkeypatch.setattr(FakeOccurrence, "isIsolated", property(getter, set_isolated))
+    install(gs, MakeDesign(comp=MakeComp(name="Root", all_occurrences=occs)))
+    return occs
+
+
 class TestIsolateForFit:
-    def test_hides_others_and_restores(self):
+    @pytest.mark.parametrize("previous", [0, 1])
+    def test_restores_the_same_or_a_different_preexisting_isolation(self, isolated_pair, previous):
+        a, b = isolated_pair
+        isolated_pair[previous].isIsolated = True
+        restore, _target, err = gs._isolate_for_fit("B:1")
+        assert err is None and b.isIsolated is True and a.isIsolated is False
+        assert restore() == []
+        assert [o.isIsolated for o in isolated_pair] == [previous == 0, previous == 1]
+
+    def test_unreadable_prior_isolation_refuses_without_changing_the_view(self, isolated_pair):
+        a, b = isolated_pair
+        a.isIsolated = True
+        a._raises_on["isIsolated"] = "isolation unavailable"
+        restore, _target, err = gs._isolate_for_fit("B:1")
+        assert restore is None and "prior isolation did not read" in err
+        assert "A:1" in err and "body handle" in err
+        assert a._isolated is True and b.isIsolated is False
+
+    def test_a_failed_capture_restores_the_displaced_isolation(self, isolated_pair, monkeypatch):
+        a, b = isolated_pair
+        a.isIsolated = True
+        prop = FakeOccurrence.isIsolated
+
+        def set_then_raise(occ, value):
+            prop.fset(occ, value)
+            if occ is b and value:
+                raise RuntimeError("capture isolation failed")
+
+        monkeypatch.setattr(FakeOccurrence, "isIsolated", property(prop.fget, set_then_raise))
+        restore, _target, err = gs._isolate_for_fit("B:1")
+        assert restore is None and "capture isolation failed" in err
+        assert "did not isolate" not in err and "isIsolated read back True" in err
+        assert a.isIsolated is True and b.isIsolated is False
+
+    def test_a_failed_prior_isolation_restore_names_its_remedy(self, isolated_pair, monkeypatch):
+        a, b = isolated_pair
+        a.isIsolated = True
+        restore, _target, err = gs._isolate_for_fit("B:1")
+        assert err is None and b.isIsolated is True
+        prop = FakeOccurrence.isIsolated
+
+        def refuse_prior(occ, value):
+            if occ is not a or not value:
+                prop.fset(occ, value)
+
+        monkeypatch.setattr(FakeOccurrence, "isIsolated", property(prop.fget, refuse_prior))
+        message = gs._restore_message(restore)
+        assert "view_set(action='isolate', target=['A:1'])" in message
+        assert "clear_isolation" not in message
+        assert a.isIsolated is False
+
+    def test_unreadable_restore_does_not_claim_the_occurrence_is_still_isolated(self, isolated_pair):
+        a, b = isolated_pair
+        a.isIsolated = True
+        restore, _target, err = gs._isolate_for_fit("B:1")
+        assert err is None
+        a._raises_on["isIsolated"] = "isolation unavailable"
+        a._raises_on["fullPathName"] = "path unavailable"
+        message = gs._restore_message(restore)
+        assert "A:1" in message and "isolation unreadable" in message
+        assert "still isolated" not in message and "target=['?']" not in message
+
+    def test_isolates_the_subject_in_one_write_and_clears_it(self):
+        # Fusion's own isolate lock, not a bulb walk: 184 bulb writes ran past the 30 s handler
+        # deadline on a 185-occurrence assembly, and the siblings' bulbs are never touched.
         a, b, c = FakeOcc("A:1"), FakeOcc("B:1"), FakeOcc("C:1")
         _install([a, b, c])
-        restore, err = gs._isolate_for_fit("B:1")
+        restore, target, err = gs._isolate_for_fit("B:1")
         assert restore is not None and err is None
-        # only B stays on
-        assert b.isLightBulbOn is True
-        assert a.isLightBulbOn is False and c.isLightBulbOn is False
-        restore()
+        assert target is b                     # the resolved occurrence rides along
+        assert b.isIsolated is True
+        assert a.isIsolated is False and c.isIsolated is False
         assert a.isLightBulbOn is True and c.isLightBulbOn is True
+        assert restore() == []
+        assert b.isIsolated is False
+
+    def test_an_isolate_the_platform_declines_is_a_refusal_before_the_shot(self):
+        class Inert(FakeOccurrence):
+            """isIsolated takes the write and reads back False - the shot would be of everything."""
+
+            @property
+            def isIsolated(self):
+                return False
+
+            @isIsolated.setter
+            def isIsolated(self, value):
+                pass
+
+        a = Inert(path="A:1", component=MakeComp(name="A"))
+        _install([a])
+        restore, target, err = gs._isolate_for_fit("A:1")
+        assert restore is None and target is None
+        assert "did not isolate" in err and "A:1" in err
+
+    def test_a_folder_outside_the_lineage_is_never_written(self):
+        # the isolate hides the other components whole, so only the subject's lineage (and the
+        # root) has folders left on screen to switch off
+        a, b = FakeOcc("A:1"), FakeOcc("B:1")
+        design = _install([a, b])
+        design._all_components = [a.component, b.component]
+        a.component.entityToken, b.component.entityToken = "tok-a", "tok-b"
+        a.component.isSketchFolderLightBulbOn = True
+        b.component.isSketchFolderLightBulbOn = True
+        restore, _target, err = gs._isolate_for_fit("A:1")
+        assert err is None
+        assert a.component.isSketchFolderLightBulbOn is False
+        assert b.component.isSketchFolderLightBulbOn is True
+        assert restore() == []
+        assert a.component.isSketchFolderLightBulbOn is True
+
+    def test_display_folders_hidden_for_the_shot_and_restored(self):
+        # vp.fit() frames every VISIBLE entity, so a big construction plane in the fitted
+        # component blows the frame to the whole scene (measured) - the shot switches the
+        # per-component display folders off and the restore puts back exactly what it moved.
+        a = FakeOcc("A:1")
+        design = _install([a])
+        r = design.rootComponent
+        r.entityToken = "root-tok"
+        r.isSketchFolderLightBulbOn = True
+        r.isConstructionFolderLightBulbOn = True
+        r.isOriginFolderLightBulbOn = False              # already off - never touched
+        r.isJointsFolderLightBulbOn = True
+        restore, _target, err = gs._isolate_for_fit("A:1")
+        assert err is None
+        assert r.isSketchFolderLightBulbOn is False
+        assert r.isConstructionFolderLightBulbOn is False
+        assert r.isJointsFolderLightBulbOn is False
+        assert r.isOriginFolderLightBulbOn is False      # was off, stays off
+        assert restore() == []
+        assert r.isSketchFolderLightBulbOn is True
+        assert r.isConstructionFolderLightBulbOn is True
+        assert r.isJointsFolderLightBulbOn is True
+        assert r.isOriginFolderLightBulbOn is False      # not moved, not force-lit
 
     def test_substring_match(self):
         a = FakeOcc("Bracket:1")
         _install([a, FakeOcc("Other:1")])
-        restore, err = gs._isolate_for_fit("bracket")
-        assert restore is not None and err is None and a.isLightBulbOn is True
+        restore, _target, err = gs._isolate_for_fit("bracket")
+        assert restore is not None and err is None and a.isIsolated is True
 
     def test_no_match_returns_none(self):
         _install([FakeOcc("A:1")])
-        restore, err = gs._isolate_for_fit("Ghost")
+        restore, _target, err = gs._isolate_for_fit("Ghost")
         assert restore is None and err is not None
 
     def test_ambiguous_name_refused_not_first_match(self):
         # two instances share local name "Bolt:1" under different sub-assemblies - a bare "Bolt"
         # substring must ERROR (naming both fullPathNames), NOT silently isolate the first.
-        a = FakeOcc("Bolt:1"); a.fullPathName = "Sub-A:1+Bolt:1"
-        b = FakeOcc("Bolt:1"); b.fullPathName = "Sub-B:1+Bolt:1"
+        a, b = FakeOcc("Sub-A:1+Bolt:1"), FakeOcc("Sub-B:1+Bolt:1")
         _install([a, b])
-        restore, err = gs._isolate_for_fit("Bolt")
+        restore, _target, err = gs._isolate_for_fit("Bolt")
         assert restore is None
         assert "ambiguous" in err.lower()
         assert "Sub-A:1+Bolt:1" in err and "Sub-B:1+Bolt:1" in err
 
-    def test_already_hidden_others_not_restored_on(self):
-        # an occurrence that was already OFF should stay off after restore (we only flip ones we hid)
+    def test_a_hidden_sibling_is_never_written(self):
+        # an occurrence that was already OFF stays off through the isolate and its clear
         a, b = FakeOcc("A:1", on=True), FakeOcc("B:1", on=False)
         _install([a, b])
-        restore, err = gs._isolate_for_fit("A:1")
+        restore, _target, err = gs._isolate_for_fit("A:1")
         restore()
-        assert b.isLightBulbOn is False      # we never turned it on
+        assert b.isLightBulbOn is False and b.isIsolated is False
+
+    def test_a_clean_restore_reports_nothing_stuck(self):
+        a, b = FakeOcc("A:1"), FakeOcc("B:1")
+        _install([a, b])
+        restore, _target, _err = gs._isolate_for_fit("A:1")
+        assert restore() == []
+
+    def test_an_isolation_that_will_not_clear_is_named_by_the_restore(self):
+        # This tool MUTATES the view to take its picture. A restore that silently failed leaves
+        # a read tool having changed the document, so the failure has to be reportable.
+        class Sticky(FakeOccurrence):
+            """An isolate lock that takes and then refuses to clear."""
+
+            @property
+            def isIsolated(self):
+                return object.__getattribute__(self, "_isolated")
+
+            @isIsolated.setter
+            def isIsolated(self, value):
+                if value is False and object.__getattribute__(self, "_isolated"):
+                    return
+                object.__setattr__(self, "_isolated", value)
+
+        stuck = Sticky(path="Sub:1+B:1", component=MakeComp(name="B"))
+        _install([FakeOcc("A:1"), stuck])
+        restore, _target, _err = gs._isolate_for_fit("Sub:1+B:1")
+        assert stuck.isIsolated is True               # the isolate DID take
+        assert restore() == ["Sub:1+B:1 (still isolated; view_set(action='clear_isolation'))"]
+        msg = gs._restore_message(restore)
+        assert "clear_isolation" in msg and "Sub:1+B:1" in msg
+
+
+class TestFitToOnABody:
+    """A single-body ROOT design places no occurrence at all, so an occurrence-only fit_to has
+    nothing to frame there - the subject is the body."""
+
+    def test_a_bulb_SHARED_across_placements_is_a_refusal_not_a_dark_picture(self):
+        # MEASURED: a body's bulb is SHARED across its placements - clearing instance 2's turned
+        # instance 1's and the native's off too - which body_proxy models by routing every read to
+        # the one native. Capturing then returns a picture of nothing as a success (the cardinal
+        # sin), so the isolate reads the subject back and refuses.
+        native = BRepBody(name="skin", entity_token="SKIN")
+        wing1 = make_occurrence(path="Wing:1", component=MakeComp(name="Wing"))
+        wing2 = make_occurrence(path="Wing:2", component=MakeComp(name="Wing"))
+        one, two = body_proxy(native, wing1), body_proxy(native, wing2)
+        wing1.bRepBodies = _NamedCollection([one])
+        wing2.bRepBodies = _NamedCollection([two])
+        comp = MakeComp(name="Root", all_occurrences=[wing1, wing2])
+        comp.bRepBodies = _NamedCollection([])
+        install(gs, make_design(comp=comp, tokens={"HANDLE": one}))
+        import adsk.fusion
+        adsk.fusion.BRepBody = BRepBody
+        restore, _target, err = gs._isolate_for_fit("HANDLE")
+        assert restore is None and err is not None
+        # the cause is READ off prev, not assumed: another hidden body is that same native body
+        assert "another placement of the same body was hidden" in err
+        assert "fullPathName" in err                  # the route that CAN frame one instance
+        assert native.isLightBulbOn is True           # the bulbs went back before returning
+        assert "did NOT come back on" not in err      # ...so nothing is reported stuck
+
+    def test_the_refusal_echoes_a_long_handle_as_a_head_not_in_full(self):
+        # find_geometry mints a handle of an entityToken plus a locator, and this refusal quotes the
+        # value it was given - echoed whole it buries the sentence naming the route that works.
+        handle = "TOKEN" + "z" * 205 + "|@face:1.5,2.5,3.5"
+        native = BRepBody(name="skin", entity_token="SKIN")
+        wing1 = make_occurrence(path="Wing:1", component=MakeComp(name="Wing"))
+        wing2 = make_occurrence(path="Wing:2", component=MakeComp(name="Wing"))
+        one, two = body_proxy(native, wing1), body_proxy(native, wing2)
+        wing1.bRepBodies = _NamedCollection([one])
+        wing2.bRepBodies = _NamedCollection([two])
+        comp = MakeComp(name="Root", all_occurrences=[wing1, wing2])
+        comp.bRepBodies = _NamedCollection([])
+        install(gs, make_design(comp=comp, tokens={handle.split("|@")[0]: one}))
+        import adsk.fusion
+        adsk.fusion.BRepBody = BRepBody
+        # the shared-bulb refusal, reached by registering the composite handle's token half
+        _restore, _target, shared_err = gs._isolate_for_fit(handle)
+        assert "another placement of the same body was hidden" in shared_err
+        assert handle not in shared_err                # the whole value never reaches the wire
+        assert handle[:20] in shared_err               # ...its head still says which one it was
+        assert f"({len(handle)} chars)" in shared_err   # and the cut is disclosed, not silent
+        assert "fullPathName" in shared_err            # the route that CAN frame one instance
+        # ...and the resolve MISS, the commonest way a stale handle comes back
+        stale = "STALE" + "q" * 205 + "|@face:0,0,0"
+        _r, _t, miss_err = gs._isolate_for_fit(stale)
+        assert stale not in miss_err and f"({len(stale)} chars)" in miss_err
+
+    def test_a_SINGLY_placed_body_reached_natively_is_framed_not_refused(self):
+        # The ordinary single-placement shot: the walk reaches the body through its one occurrence
+        # while the target resolved NATIVELY. Treating those two wrappers as different bodies hides
+        # the subject's own proxy, the shared bulb goes dark, and the guard refuses a working shot.
+        native = BRepBody(name="skin", entity_token="SKIN")
+        wing = make_occurrence(path="Wing:1", component=MakeComp(name="Wing"))
+        wing.bRepBodies = _NamedCollection([body_proxy(native, wing)])
+        comp = MakeComp(name="Root", all_occurrences=[wing])
+        comp.bRepBodies = _NamedCollection([])
+        install(gs, make_design(comp=comp, tokens={"SKIN": native}))
+        import adsk.fusion
+        adsk.fusion.BRepBody = BRepBody
+        restore, target, err = gs._isolate_for_fit("SKIN")
+        assert err is None and target is native
+        assert native.isLightBulbOn is True          # the subject stayed lit
+        assert restore() == []
+
+    def test_a_bulb_that_will_not_relight_on_that_refusal_is_NAMED(self):
+        # The refusal puts the bulbs back with a bare assignment, and that assignment can fail -
+        # the same failure restore() collects a stuck list for. Claiming the restore without
+        # reading it back is how a READ tool leaves the document changed and says it did not.
+        class OneWayBody(BRepBody):
+            """A body bulb that switches OFF and then refuses to come back ON."""
+            def __setattr__(self, key, value):
+                if key == "isLightBulbOn" and value is True and getattr(self, "_armed", False):
+                    return
+                object.__setattr__(self, key, value)
+
+        native = OneWayBody(name="skin", entity_token="SKIN")
+        wing1 = make_occurrence(path="Wing:1", component=MakeComp(name="Wing"))
+        wing2 = make_occurrence(path="Wing:2", component=MakeComp(name="Wing"))
+        one, two = body_proxy(native, wing1), body_proxy(native, wing2)
+        wing1.bRepBodies = _NamedCollection([one])
+        wing2.bRepBodies = _NamedCollection([two])
+        comp = MakeComp(name="Root", all_occurrences=[wing1, wing2])
+        comp.bRepBodies = _NamedCollection([])
+        install(gs, make_design(comp=comp, tokens={"HANDLE": one}))
+        import adsk.fusion
+        adsk.fusion.BRepBody = BRepBody
+        object.__setattr__(native, "_armed", True)     # armed AFTER the hide is allowed to land
+        restore, _target, err = gs._isolate_for_fit("HANDLE")
+        assert restore is None and native.isLightBulbOn is False   # the relight really did fail
+        assert "could NOT turn 1 of them back on: skin" in err
+        assert "view_set(action='show'" in err
+
+    def _install_bodies(self, bodies):
+        comp = MakeComp(name="Root", all_occurrences=[])
+        comp.bRepBodies = _NamedCollection(bodies)
+        install(gs, make_design(comp=comp, tokens={b.entityToken: b for b in bodies}))
+        import adsk.fusion
+        adsk.fusion.BRepBody = BRepBody
+
+    def test_a_body_handle_frames_a_design_with_no_occurrences(self):
+        skin = BRepBody(name="skin", entity_token="SKIN")
+        self._install_bodies([skin])
+        restore, target, err = gs._isolate_for_fit("SKIN")
+        assert err is None and target is skin
+        assert skin.isLightBulbOn is True
+        assert restore() == []
+
+    def test_the_other_bodies_are_hidden_for_the_shot_and_restored(self):
+        skin, rib = BRepBody(name="skin", entity_token="SKIN"), BRepBody(name="rib",
+                                                                        entity_token="RIB")
+        self._install_bodies([skin, rib])
+        restore, _target, err = gs._isolate_for_fit("SKIN")
+        assert err is None
+        assert skin.isLightBulbOn is True and rib.isLightBulbOn is False
+        restore()
+        assert rib.isLightBulbOn is True
+
+    def test_a_name_matching_nothing_points_at_both_lookups(self):
+        self._install_bodies([BRepBody(name="skin", entity_token="SKIN")])
+        restore, _target, err = gs._isolate_for_fit("Ghost")
+        assert restore is None and "Ghost" in err
+
+    def test_a_resolved_proxy_matches_the_walked_body_by_native_identity(self):
+        # live findEntityByToken mints a FRESH proxy, so `is` is never true across the resolve and
+        # the visibility walk - a subject matched by object identity alone would be hidden by its
+        # own framing call, and the shot would frame everything except the subject.
+        walked = BRepBody(name="skin", entity_token="SKIN")
+        rib = BRepBody(name="rib", entity_token="RIB")
+        proxy = BRepBody(name="skin", entity_token="SKIN")     # what the token map hands back
+        comp = MakeComp(name="Root", all_occurrences=[])
+        comp.bRepBodies = _NamedCollection([walked, rib])
+        install(gs, make_design(comp=comp, tokens={"SKIN": proxy}))
+        import adsk.fusion
+        adsk.fusion.BRepBody = BRepBody
+        restore, target, err = gs._isolate_for_fit("SKIN")
+        assert err is None and target is proxy and proxy is not walked
+        assert walked.isLightBulbOn is True         # the subject stayed lit
+        assert rib.isLightBulbOn is False
+        restore()
+        assert rib.isLightBulbOn is True
+
+    def test_the_restore_message_names_bodies_not_occurrences(self):
+        class OneWayBody(BRepBody):
+            """A body bulb that switches OFF and then refuses to come back ON."""
+            def __setattr__(self, key, value):
+                if key == "isLightBulbOn" and value is True and getattr(self, "_armed", False):
+                    return
+                object.__setattr__(self, key, value)
+
+        stuck = OneWayBody(name="rib", entity_token="RIB")
+        object.__setattr__(stuck, "_armed", True)
+        self._install_bodies([BRepBody(name="skin", entity_token="SKIN"), stuck])
+        restore, _target, err = gs._isolate_for_fit("SKIN")
+        assert err is None and stuck.isLightBulbOn is False
+        msg = gs._restore_message(restore)
+        assert "hid the other bodies" in msg and "rib" in msg
 
 
 # ── active-component note: a non-root activation dims everything else to ghosts ──
@@ -110,53 +451,624 @@ class TestActiveComponentNote:
         assert gs._active_component_note(None) is None
 
 
-# ── true-orthographic camera vectors (square 'right'/'top' views) ──
-# The camera is set to EXACT world-axis vectors per named view, so an orthographic read is guaranteed
-# square ([±1,0,0] etc.) — not a rotate-toward that leaves a tilt and silently distorts the screenshot.
-
-class TestOrthoCameraVectors:
-    def _unit(self, v):
-        import math
-        return math.isclose(sum(c * c for c in v) ** 0.5, 1.0, abs_tol=1e-9)
-
-    def test_front_looks_along_plus_y_z_up(self):
-        look, up = gs._ortho_camera_vectors("front")
-        assert look == (0, 1, 0) and up == (0, 0, 1)
-
-    def test_right_looks_along_minus_x(self):
-        look, up = gs._ortho_camera_vectors("right")
-        assert look == (-1, 0, 0) and up == (0, 0, 1)
-
-    def test_top_looks_down_z(self):
-        look, up = gs._ortho_camera_vectors("top")
-        assert look == (0, 0, -1)
-
-    def test_all_six_faces_are_pure_world_axes(self):
-        # every orthographic FACE look-dir is a pure ±world-axis (exactly one nonzero == ±1)
-        for v in ("front", "back", "top", "bottom", "right", "left"):
-            look, _ = gs._ortho_camera_vectors(v)
-            nonzero = [c for c in look if c != 0]
-            assert len(nonzero) == 1 and abs(nonzero[0]) == 1, f"{v} look {look} not a pure axis"
-
-    def test_iso_vectors_are_unit_length(self):
-        for v in ("iso-top-right", "iso-top-left", "iso-bottom-right", "iso-bottom-left"):
-            look, up = gs._ortho_camera_vectors(v)
-            assert self._unit(look), f"{v} look not unit length"
-
-    def test_current_and_unknown_return_none(self):
-        assert gs._ortho_camera_vectors("current") is None
-        assert gs._ortho_camera_vectors("banana") is None
-
-    def test_only_the_six_faces_force_orthographic(self):
-        for v in ("front", "back", "top", "bottom", "right", "left"):
-            assert gs._is_ortho_face(v) is True
-        for v in ("iso-top-right", "current", "banana"):
-            assert gs._is_ortho_face(v) is False
-
+# The exact-world-axis camera math the handler orients with is _view_common.apply_named_view,
+# pinned in test__view_common.py.
 
 # ── _keep_visible: fit_to isolate keeps the target + its ancestors + descendants visible, matched ──
 # ── by fullPathName (NOT Python `is`, which never matches across fresh occurrence proxies and would ──
 # ── hide the target itself -> a BLANK image). Nesting boundary is '+' per level. ──────────────────
+
+class TestCaptureSwitchPassThrough:
+    """transparent_background/anti_aliased reach the ONE shared capture seam unchanged, and stay
+    absent (None) when the caller omits them - the plain-overload default the seam keys on."""
+
+    @pytest.fixture
+    def rig(self, monkeypatch):
+        monkeypatch.setattr(gs, "app", SimpleNamespace(activeViewport=SimpleNamespace()))
+        _install_none(monkeypatch)
+        calls = []
+
+        def fake_capture(viewport, width, height, prefix="fe_mcp_shot",
+                         transparent_background=None, anti_aliased=None):
+            calls.append({"width": width, "height": height,
+                          "transparent_background": transparent_background,
+                          "anti_aliased": anti_aliased})
+            return "B64DATA", None
+
+        monkeypatch.setattr(gs._view_common, "capture_png_b64", fake_capture)
+        return calls
+
+    def test_omitting_both_leaves_the_capture_on_the_plain_path(self, rig):
+        result = gs.handler()
+        assert result["isError"] is False
+        assert rig == [{"width": 800, "height": 600,
+                        "transparent_background": None, "anti_aliased": None}]
+
+    def test_transparent_background_reaches_the_capture(self, rig):
+        gs.handler(transparent_background=True)
+        assert rig[0]["transparent_background"] is True
+        assert rig[0]["anti_aliased"] is None       # the switch not asked for stays absent
+
+    def test_anti_aliased_false_is_forwarded_not_dropped(self, rig):
+        # False must survive as False, not collapse to "unset" - otherwise an explicit
+        # anti_aliased=False silently renders anti-aliased.
+        gs.handler(anti_aliased=False)
+        assert rig[0]["anti_aliased"] is False
+        assert rig[0]["transparent_background"] is None
+
+    def test_both_switches_forwarded_together(self, rig):
+        gs.handler(transparent_background=False, anti_aliased=True)
+        assert rig[0]["transparent_background"] is False and rig[0]["anti_aliased"] is True
+
+    def test_image_content_block_still_returned(self, rig):
+        result = gs.handler(transparent_background=True)
+        assert [c["type"] for c in result["content"]] == ["image"]
+        assert result["content"][0]["data"] == "B64DATA"
+
+    def test_capture_failure_is_an_error(self, rig, monkeypatch):
+        monkeypatch.setattr(gs._view_common, "capture_png_b64",
+                            lambda *a, **k: (None, "Viewport capture failed."))
+        result = gs.handler(transparent_background=True)
+        assert result["isError"] is True and "capture failed" in result["message"]
+
+
+class TestFitParam:
+    """'fit' gates whether a named-view orient actually fits the model - the bounce (zoom out to
+    fit everything, then bounce to a new zoom) this tool caused on every reorient. Drives the REAL
+    _view_common orient against the shared Viewport/Camera fakes, not a mock."""
+
+    @pytest.fixture
+    def rig(self, monkeypatch):
+        import adsk.core
+        monkeypatch.setattr(adsk.core.Point3D, "create", lambda x, y, z: FakePoint(x, y, z))
+        vp = Viewport(camera=Camera(eye=(0.0, -20.0, 0.0), target=(0.0, 0.0, 0.0)))
+        monkeypatch.setattr(gs, "app", SimpleNamespace(activeViewport=vp))
+        _install_none(monkeypatch)
+        monkeypatch.setattr(gs._view_common, "capture_png_b64", lambda *a, **k: ("B64DATA", None))
+        return vp
+
+    def test_a_named_view_frames_the_visible_geometry(self, rig):
+        # a named view aimed at the current distance framed a 50 mm part as a blank shot (measured
+        # on a 185-occurrence assembly), so every named view fits; the exact restore takes it back
+        result = gs.handler(view="iso-top-right")
+        assert result["isError"] is False
+        assert rig._fit_calls == 1
+
+    def test_current_keeps_the_users_framing(self, rig):
+        before = rig._original_camera.eye.distanceTo(rig._original_camera.target)
+        result = gs.handler(view="current", zoom=1.5)
+        assert result["isError"] is False
+        assert rig._fit_calls == 0
+        after = rig._assigned[-1]
+        assert math.isclose(after.eye.distanceTo(after.target), before, rel_tol=1e-9)
+
+    def test_a_zoom_on_a_perspective_view_moves_the_eye(self, rig, monkeypatch):
+        # a perspective camera has no extents: showing half as much means half the eye distance
+        import adsk.core
+        monkeypatch.setattr(adsk.core.Point3D, "create", lambda x, y, z: FakePoint(x, y, z))
+        rig.camera = Camera(eye=(0, -20, 0), target=(0, 0, 0), perspective_angle=0.4,
+                            camera_type=adsk.core.CameraTypes.PerspectiveCameraType)
+        result = gs.handler(view="current", zoom=0.5)
+        assert result["isError"] is False
+        assert not any("could NOT be applied" in (block.get("text") or "")
+                       for block in result["content"])
+        assert any(math.isclose(cam.eye.distanceTo(cam.target), 10.0) for cam in rig._assigned)
+
+    def test_fit_true_frames_the_current_view(self, rig):
+        result = gs.handler(view="current", fit=True)
+        assert result["isError"] is False
+        assert rig._fit_calls == 1
+
+    def test_the_orient_and_the_restore_glide(self, rig):
+        # A shot's camera moves are the one place the view family glides: the orient and the
+        # restore both assign with isSmoothTransition True so a watcher sees the shot happen.
+        gs.handler(view="iso-top-right")
+        assert len(rig._assigned) >= 2
+        assert all(c.isSmoothTransition is True for c in rig._assigned)
+
+
+class TestFitToRestoreDisclosure:
+    """fit_to hides the other occurrences to frame one - a mutation a READ tool must undo. A
+    restore that did not take is surfaced on the result, never swallowed in a finally."""
+
+    @pytest.fixture
+    def rig(self, monkeypatch):
+        vp = Viewport(camera=Camera())
+        monkeypatch.setattr(gs, "app", SimpleNamespace(activeViewport=vp))
+        _install_none(monkeypatch)
+        monkeypatch.setattr(gs._view_common, "capture_png_b64",
+                            lambda *a, **k: ("B64DATA", None))
+        monkeypatch.setattr(gs._view_common, "apply_named_view", lambda v, name, fit=False, smooth=False: (None, None))
+        return monkeypatch
+
+    def _stub_isolate(self, monkeypatch, stuck):
+        monkeypatch.setattr(gs, "_isolate_for_fit",
+                            lambda name: (lambda: list(stuck), object(), None))
+
+    def test_an_unresolved_fit_to_is_an_error_before_anything_is_hidden(self, rig):
+        # the shared isolate hands back its own refusal (a miss, or an ambiguous name naming the
+        # candidates); the shot must not proceed on a frame nobody chose
+        rig.setattr(gs, "_isolate_for_fit",
+                    lambda name: (None, None, "fit_to: 'Ghost' matched no occurrence."))
+        result = gs.handler(fit_to="Ghost")
+        assert result["isError"] is True and "Ghost" in result["message"]
+
+    def test_a_clean_restore_leaves_the_image_alone(self, rig):
+        self._stub_isolate(rig, [])
+        result = gs.handler(fit_to="Bracket:1")
+        assert result["isError"] is False
+        assert [c["type"] for c in result["content"]] == ["image"]
+
+    def test_a_failed_restore_rides_on_the_successful_shot(self, rig):
+        self._stub_isolate(rig, ["Sub:1+Gear:1"])
+        result = gs.handler(fit_to="Bracket:1")
+        assert result["isError"] is False              # the picture WAS taken
+        text = result["content"][0]["text"]
+        assert "Sub:1+Gear:1" in text and "view_set" in text
+        assert [c["type"] for c in result["content"]] == ["text", "image"]
+
+    def test_a_restore_that_raises_is_reported_not_swallowed(self, rig):
+        def boom():
+            raise RuntimeError("occurrence went invalid")
+        rig.setattr(gs, "_isolate_for_fit", lambda name: (boom, object(), None))
+        result = gs.handler(fit_to="Bracket:1")
+        assert "occurrence went invalid" in result["content"][0]["text"]
+
+    def test_a_failed_orient_still_names_the_bulb_it_could_not_restore(self, rig):
+        # The orient blows up AFTER fit_to hid the others. This exit returns before the capture
+        # block, so without its own restore disclosure a stuck bulb is named nowhere at all while
+        # the document is left with occurrences hidden.
+        self._stub_isolate(rig, ["Sub:1+Gear:1"])
+        rig.setattr(gs._view_common, "apply_named_view",
+                    lambda v, name, fit=False, smooth=False: (_ for _ in ()).throw(RuntimeError("camera is busy")))
+        result = gs.handler(view="top", fit_to="Bracket:1")
+        assert result["isError"] is True
+        assert "Failed to set view 'top'" in result["message"]
+        assert "Sub:1+Gear:1" in result["message"] and "view_set" in result["message"]
+
+    def test_a_failed_orient_with_a_clean_restore_says_nothing_extra(self, rig):
+        self._stub_isolate(rig, [])
+        rig.setattr(gs._view_common, "apply_named_view",
+                    lambda v, name, fit=False, smooth=False: (_ for _ in ()).throw(RuntimeError("camera is busy")))
+        result = gs.handler(view="top", fit_to="Bracket:1")
+        assert result["isError"] is True and "could NOT turn" not in result["message"]
+
+    def test_a_failed_restore_is_appended_to_a_capture_error_too(self, rig):
+        self._stub_isolate(rig, ["Sub:1+Gear:1"])
+        rig.setattr(gs._view_common, "capture_png_b64",
+                    lambda *a, **k: (None, "Viewport capture failed."))
+        result = gs.handler(fit_to="Bracket:1")
+        assert result["isError"] is True
+        assert "capture failed" in result["message"] and "Sub:1+Gear:1" in result["message"]
+
+    def test_the_description_discloses_the_hide_and_restore(self):
+        # disclosed on 'fit_to' itself - the input whose value triggers the visibility change
+        desc = gs.tool.to_dict()["inputSchema"]["properties"]["fit_to"]["description"]
+        assert "Isolates" in desc
+        assert "restores the view" in desc
+
+
+class TestFitToModifiedFlag:
+    """A fit_to shot that turned a clean document modified says so; an already-modified one not."""
+
+    @pytest.fixture
+    def shoot(self, monkeypatch):
+        def _shoot(is_modified):
+            doc = FakeFusionDocument(is_modified=is_modified)
+            occs = [make_occurrence(path=p, component=MakeComp(name=p[0]), document=doc)
+                    for p in ("A:1", "B:1")]
+            design = install(gs, MakeDesign(comp=MakeComp(name="Root", all_occurrences=occs)))
+            app = FakeApplication(active_product=design, active_document=doc,
+                                  active_viewport=Viewport(camera=Camera()))
+            monkeypatch.setattr(gs, "app", app)
+            monkeypatch.setattr(gs._common, "app", app)
+            monkeypatch.setattr(gs._view_common, "capture_png_b64",
+                                lambda *a, **k: ("B64DATA", None))
+            return gs.handler(fit_to="B:1"), doc
+        return _shoot
+
+    def test_a_clean_document_the_shot_modified_is_disclosed(self, shoot):
+        result, doc = shoot(is_modified=False)
+        assert result["isError"] is False and doc.isModified is True
+        assert "records as a document modification" in result["content"][0]["text"]
+
+    def test_an_already_modified_document_gets_no_such_sentence(self, shoot):
+        result, _doc = shoot(is_modified=True)
+        assert [c["type"] for c in result["content"]] == ["image"]
+
+    @pytest.fixture
+    def shared_body(self, monkeypatch):
+        import adsk.fusion
+        monkeypatch.setattr(adsk.fusion, "BRepBody", BRepBody)
+        doc = FakeFusionDocument(is_modified=False)
+        native = BRepBody(name="skin", entity_token="SKIN")
+        part = MakeComp(name="Wing", bodies=[native])
+        occs = [make_occurrence(path=path, component=part) for path in ("Wing:1", "Wing:2")]
+        proxies = [body_proxy(native, occ) for occ in occs]
+        for occ, proxy in zip(occs, proxies):
+            occ.bRepBodies = _NamedCollection([proxy])
+        design = install(gs, make_design(comp=MakeComp(name="Root", all_occurrences=occs),
+                                         tokens={"HANDLE": proxies[0]}))
+        def set_bulb(body, value):
+            body.__dict__["isLightBulbOn"] = value
+            doc.isModified = True
+        monkeypatch.setattr(BRepBody, "isLightBulbOn", property(
+            lambda body: body.__dict__["isLightBulbOn"], set_bulb), raising=False)
+        viewport = Viewport(camera=Camera())
+        app = FakeApplication(active_product=design, active_document=doc, active_viewport=viewport)
+        monkeypatch.setattr(gs, "app", app)
+        monkeypatch.setattr(gs._common, "app", app)
+        captured = []
+        monkeypatch.setattr(gs._view_common, "capture_png_b64", lambda *a, **k:
+                            (captured.append(True) or "B64DATA", None))
+        return doc, native, viewport, captured
+
+    @pytest.mark.parametrize("modified", [False, True])
+    def test_shared_body_refusal_discloses_new_dirty_flag_after_relighting(self, shared_body, modified):
+        doc, native, viewport, captured = shared_body
+        doc.isModified = modified
+        before = camera_state(viewport.camera)
+        result = gs.handler(view="top", fit_to="HANDLE")
+        assert result["isError"] is True
+        assert "another placement of the same body was hidden" in result["message"]
+        assert "Nothing was captured" in result["message"] and "fullPathName" in result["message"]
+        assert ("records as a document modification" in result["message"]) is (not modified)
+        assert native.isLightBulbOn is True and doc.isModified is True
+        assert captured == [] and camera_state(viewport.camera) == before
+
+    def test_the_flag_is_read_after_the_restore_runs(self, monkeypatch):
+        doc = FakeFusionDocument(is_modified=False)
+        monkeypatch.setattr(gs._common, "app", FakeApplication(active_document=doc))
+
+        def restore():
+            doc.isModified = True             # the restore's own write sets the flag
+            return []
+        restore.modified_before = False
+        assert "records as a document modification" in gs._restore_message(restore)
+
+    def test_a_body_subject_names_the_bodies_it_hid_not_an_isolation(self, monkeypatch):
+        doc = FakeFusionDocument(is_modified=False)
+        monkeypatch.setattr(gs._common, "app", FakeApplication(active_document=doc))
+
+        def restore():
+            doc.isModified = True
+            return []
+        restore.modified_before, restore.isolated, restore.hidden = False, False, "bodies"
+        msg = gs._restore_message(restore)
+        assert "hid the other bodies for this shot, which Fusion records as a document" in msg
+        assert "isolated" not in msg
+
+
+class TestCameraRestore:
+    """The camera this tool moves to take its picture is the USER's. Every exit puts it back, and a
+    restore (or a zoom) the viewport refuses is NAMED, never swallowed."""
+
+    class _Viewport(Viewport):
+        """A viewport whose camera READ or camera assignment can be made to raise, modelling a
+        platform that refuses the snapshot, or refuses the restore after accepting the move."""
+
+        class _StuckExtents:
+            """A camera whose extents read but will not be written - the zoom the platform drops."""
+            def getExtents(self):
+                return [True, 1.0, 1.0]
+
+            def setExtents(self, width, height):
+                raise RuntimeError("extents locked")
+
+        def __init__(self, refuse_assign=False, zoom_raises=False, camera_unreadable=False,
+                     mismatch_restore=False):
+            super().__init__(camera=(self._StuckExtents() if zoom_raises else Camera()))
+            self._refuse = refuse_assign
+            self._unreadable = camera_unreadable
+            self._mismatch = mismatch_restore
+
+        @property
+        def camera(self):
+            if self._unreadable:
+                raise RuntimeError("camera unavailable")
+            return self._cam
+
+        @camera.setter
+        def camera(self, value):
+            if self._refuse:
+                raise RuntimeError("viewport busy")
+            if self._mismatch:
+                # the measured trap: the write succeeds (no raise) but the eye reads back
+                # multiplied - the write is NOT what a naive success check would assume.
+                value = Camera(eye=(value.eye.x * 13, value.eye.y * 13, value.eye.z * 13),
+                               target=value.target)
+            self._assigned.append(value)
+            self._cam = value
+
+    @pytest.fixture
+    def rig(self, monkeypatch):
+        _install_none(monkeypatch)
+        monkeypatch.setattr(gs._view_common, "capture_png_b64",
+                            lambda *a, **k: ("B64DATA", None))
+        return monkeypatch
+
+    def test_a_dropped_non_square_restore_is_named_while_retaining_the_image(self, rig):
+        vp = Viewport(camera=Camera())
+        vp._cam.setExtents(3.8, 3.2)
+        rig.setattr(gs, "app", SimpleNamespace(activeViewport=vp))
+        normal_set = Viewport.camera.fset
+
+        def drop_restore(self, value):
+            normal_set(self, value)
+            if value.getExtents() == [True, 3.8, 3.2]:
+                self._cam._sides = (100, 100)  # Injected extent loss on restore only.
+
+        def orient(viewport, *args, **kwargs):
+            viewport.camera = Camera(view_extents=100)
+            return None, None
+
+        rig.setattr(Viewport, "camera", property(Viewport.camera.fget, drop_restore))
+        rig.setattr(gs._view_common, "apply_named_view", orient)
+        result = gs.handler(view="top")
+        assert result["isError"] is False
+        assert [c["type"] for c in result["content"]] == ["text", "image"]
+        assert "camera framing does not match" in result["content"][0]["text"]
+        assert vp.camera.getExtents() == [True, 100, 100]
+
+    @pytest.mark.parametrize("projection", ["orthographic", "perspective"])
+    def test_a_dropped_zoom_is_named_in_the_public_image_reply(self, rig, projection):
+        import adsk.core
+        rig.setattr(adsk.core.Point3D, "create", lambda x, y, z: FakePoint(x, y, z))
+        kind = (adsk.core.CameraTypes.OrthographicCameraType if projection == "orthographic"
+                else adsk.core.CameraTypes.PerspectiveCameraType)
+        vp = Viewport(camera=Camera(eye=(0, -20, 0), camera_type=kind, perspective_angle=.4))
+        vp._cam.setExtents(3.8, 3.2) if projection == "orthographic" else None
+        before = camera_state(vp.camera)
+        rig.setattr(gs, "app", SimpleNamespace(activeViewport=vp))
+        normal_set = Viewport.camera.fset
+
+        def drop_zoom(self, value):
+            eye, sides = self._cam.eye, self._cam._sides
+            normal_set(self, value)
+            self._cam.eye, self._cam._sides = eye, sides  # Injected framing drop.
+
+        rig.setattr(Viewport, "camera", property(Viewport.camera.fget, drop_zoom))
+        result = gs.handler(view="current", zoom=.5)
+        assert result["isError"] is False
+        assert [c["type"] for c in result["content"]] == ["text", "image"]
+        assert "zoom=0.5 could NOT be applied" in result["content"][0]["text"]
+        assert "read-back camera framing" in result["content"][0]["text"]
+        assert camera_state(vp.camera) == before
+
+    def test_a_failed_orient_puts_the_camera_back(self, rig):
+        # apply_named_view moves the camera and THEN fails; returning without restoring leaves the
+        # user's viewport somewhere they never asked for, with no way back.
+        vp = self._Viewport()
+        original = vp.camera
+        rig.setattr(gs, "app", SimpleNamespace(activeViewport=vp))
+
+        def move_then_fail(viewport, name, fit=False, smooth=False):
+            viewport.camera = Camera(view_extents=99.0)   # the camera HAS moved
+            raise RuntimeError("camera is busy")
+        rig.setattr(gs._view_common, "apply_named_view", move_then_fail)
+        result = gs.handler(view="top")
+        assert result["isError"] is True and "Failed to set view 'top'" in result["message"]
+        # a restore rebuilds a FRESH camera rather than reassigning 'original' - judged on state.
+        assert camera_state(vp.camera) == camera_state(original)
+
+    def test_a_camera_restore_the_viewport_refuses_is_named_on_the_shot(self, rig):
+        vp = self._Viewport(refuse_assign=True)
+        rig.setattr(gs, "app", SimpleNamespace(activeViewport=vp))
+        rig.setattr(gs._view_common, "apply_named_view", lambda v, name, fit=False, smooth=False: (None, None))
+        result = gs.handler(view="top")
+        assert result["isError"] is False                         # the picture WAS taken
+        text = result["content"][0]["text"]
+        assert "could NOT be put back" in text and "viewport busy" in text
+        assert "view_set(orient)" in text
+
+    def test_a_restore_whose_read_back_eye_does_not_match_is_reported(self, rig):
+        # no exception - the platform accepts the write and lies about it (measured 2705.1.25).
+        vp = self._Viewport(mismatch_restore=True)
+        rig.setattr(gs, "app", SimpleNamespace(activeViewport=vp))
+        rig.setattr(gs._view_common, "apply_named_view", lambda v, name, fit=False, smooth=False: (None, None))
+        result = gs.handler(view="top")
+        assert result["isError"] is False                         # the picture WAS taken
+        text = result["content"][0]["text"]
+        assert "could NOT be put back" in text and "does not match" in text
+
+    def test_a_clean_restore_says_nothing_extra(self, rig):
+        vp = self._Viewport()
+        rig.setattr(gs, "app", SimpleNamespace(activeViewport=vp))
+        rig.setattr(gs._view_common, "apply_named_view", lambda v, name, fit=False, smooth=False: (None, None))
+        result = gs.handler(view="top")
+        assert [c["type"] for c in result["content"]] == ["image"]
+
+    def test_a_camera_that_will_not_snapshot_says_the_view_is_LEFT_where_the_shot_put_it(self, rig):
+        # The snapshot is the only thing that makes the move undoable. When the camera cannot be
+        # READ the orient still happens, so the payload owes the caller the fact that the viewport
+        # is parked at the capture view - silence reads as "your view came back".
+        vp = self._Viewport(camera_unreadable=True)
+        rig.setattr(gs, "app", SimpleNamespace(activeViewport=vp))
+        oriented = []
+        rig.setattr(gs._view_common, "apply_named_view",
+                    lambda v, name, fit=False, smooth=False: (oriented.append(name), None))
+        result = gs.handler(view="front")
+        assert result["isError"] is False and oriented == ["front"]   # the camera DID move
+        assert [c["type"] for c in result["content"]] == ["text", "image"]
+        text = result["content"][0]["text"]
+        assert "LEFT at the capture view" in text
+        assert "view_set(orient)" in text
+
+    def test_a_zoom_the_camera_refuses_is_disclosed_not_silently_dropped(self, rig):
+        # The caller asked for zoom=0.5; a swallowed failure returns the FITTED frame as if the
+        # zoom had applied, and the image is read as the requested framing.
+        vp = self._Viewport(zoom_raises=True)
+        rig.setattr(gs, "app", SimpleNamespace(activeViewport=vp))
+        rig.setattr(gs._view_common, "apply_named_view", lambda v, name, fit=False, smooth=False: (None, None))
+        result = gs.handler(view="top", zoom=0.5)
+        assert result["isError"] is False
+        text = result["content"][0]["text"]
+        assert "zoom=0.5 could NOT be applied" in text and "extents locked" in text
+
+
+class TestStandoffFallbackDisclosure:
+    """apply_named_view answers the standoff it fell back to when the camera's eye-target distance
+    did not read as a positive number: the eye is placed at that standoff before the fit. The shot
+    says so, since silence means the camera's own distance was the one used."""
+
+    @pytest.fixture
+    def rig(self, monkeypatch):
+        vp = Viewport(camera=Camera())
+        monkeypatch.setattr(gs, "app", SimpleNamespace(activeViewport=vp))
+        _install_none(monkeypatch)
+        monkeypatch.setattr(gs._view_common, "capture_png_b64", lambda *a, **k: ("B64DATA", None))
+        return monkeypatch
+
+    def test_a_used_fallback_rides_on_the_shot(self, rig):
+        rig.setattr(gs._view_common, "apply_named_view", lambda v, name, fit=False, smooth=False: (100.0, None))
+        result = gs.handler(view="top")
+        assert result["isError"] is False
+        text = result["content"][0]["text"]
+        # ONE rendering of the number, in both places it is spelled
+        assert "standoff_fallback_cm=100:" in text and "100 cm from the target" in text
+        assert "100.0" not in text
+        assert [c["type"] for c in result["content"]] == ["text", "image"]
+
+    def test_a_capture_that_failed_claims_no_eye_placement(self, rig):
+        # the orient placed an eye, but there is no picture the placement produced - saying so on
+        # the failure describes a shot that does not exist
+        rig.setattr(gs._view_common, "apply_named_view", lambda v, name, fit=False, smooth=False: (100.0, None))
+        rig.setattr(gs._view_common, "capture_png_b64",
+                    lambda *a, **k: (None, "Viewport capture failed."))
+        result = gs.handler(view="top")
+        assert result["isError"] is True
+        assert "standoff_fallback_cm" not in result["message"]
+
+    def test_a_camera_that_framed_the_shot_itself_publishes_nothing(self, rig):
+        rig.setattr(gs._view_common, "apply_named_view", lambda v, name, fit=False, smooth=False: (None, None))
+        result = gs.handler(view="top")
+        assert [c["type"] for c in result["content"]] == ["image"]
+
+    def test_the_current_view_never_claims_a_fallback(self, rig):
+        # view='current' does not orient at all, so no eye was placed at a fallback standoff
+        rig.setattr(gs._view_common, "apply_named_view", lambda v, name, fit=False, smooth=False: (100.0, None))
+        result = gs.handler(view="current")
+        assert all("standoff_fallback_cm" not in c.get("text", "") for c in result["content"])
+
+
+class TestFilePathWrite:
+    """'file_path' writes the captured PNG to local disk - the raster file drawing_insert_image
+    needs. The inline image is returned either way; a file that does not land is a failure, since
+    the caller asked for a path to hand on."""
+
+    PNG = b"\x89PNG\r\n\x1a\nSTUB-BYTES"
+
+    @pytest.fixture
+    def rig(self, monkeypatch):
+        vp = Viewport(camera=Camera())
+        monkeypatch.setattr(gs, "app", SimpleNamespace(activeViewport=vp))
+        _install_none(monkeypatch)
+        oriented = []
+        monkeypatch.setattr(gs._view_common, "apply_named_view",
+                            lambda v, name, fit=False, smooth=False: (oriented.append(name), None))
+        monkeypatch.setattr(gs._view_common, "capture_png_b64",
+                            lambda *a, **k: (base64.b64encode(self.PNG).decode("ascii"), None))
+        return SimpleNamespace(monkeypatch=monkeypatch, oriented=oriented)
+
+    def _text(self, result):
+        return " ".join(c["text"] for c in result["content"] if c["type"] == "text")
+
+    def test_the_captured_png_bytes_land_on_disk(self, rig, tmp_path):
+        out = str(tmp_path / "shot.png")
+        result = gs.handler(file_path=out)
+        assert result["isError"] is False
+        # the file carries the CAPTURED bytes, not the base64 text of them
+        assert open(out, "rb").read() == self.PNG
+
+    def test_the_path_and_size_are_published_beside_the_image(self, rig, tmp_path):
+        out = str(tmp_path / "shot.png")
+        result = gs.handler(file_path=out)
+        text = self._text(result)
+        assert f"file_path={out}" in text
+        assert f"size_bytes={len(self.PNG)}" in text
+        assert [c["type"] for c in result["content"]] == ["text", "image"]
+
+    def test_omitting_file_path_writes_nothing_and_returns_the_image_alone(self, rig, tmp_path):
+        result = gs.handler()
+        assert [c["type"] for c in result["content"]] == ["image"]
+        assert list(tmp_path.iterdir()) == []
+
+    def test_a_missing_png_extension_is_appended(self, rig, tmp_path):
+        # the capture IS a PNG whatever the path says - the fleet's export idiom appends rather
+        # than leaving PNG bytes under another format's name
+        result = gs.handler(file_path=str(tmp_path / "shot.jpg"))
+        assert (tmp_path / "shot.jpg.png").read_bytes() == self.PNG
+        assert "shot.jpg.png" in self._text(result)
+
+    def test_an_existing_png_extension_is_not_doubled(self, rig, tmp_path):
+        gs.handler(file_path=str(tmp_path / "SHOT.PNG"))
+        assert (tmp_path / "SHOT.PNG").exists()
+        assert not (tmp_path / "SHOT.PNG.png").exists()
+
+    def test_a_missing_output_directory_is_created(self, rig, tmp_path):
+        out = str(tmp_path / "renders" / "deep" / "shot.png")
+        result = gs.handler(file_path=out)
+        assert result["isError"] is False and os.path.isfile(out)
+
+    def test_an_uncreatable_directory_refuses_before_the_camera_moves(self, rig, tmp_path):
+        # the refusal costs the caller nothing: a read tool that reoriented the view and then
+        # failed would have moved the user's camera for no picture at all
+        rig.monkeypatch.setattr(gs._export.os, "makedirs",
+                                lambda *a, **k: (_ for _ in ()).throw(OSError("read-only volume")))
+        result = gs.handler(view="top", file_path=str(tmp_path / "nope" / "shot.png"))
+        assert result["isError"] is True
+        assert "read-only volume" in result["message"] and "nope" in result["message"]
+        assert rig.oriented == []
+
+    def test_a_zero_byte_write_is_a_failure_not_an_ok_carrying_the_image(self, rig, tmp_path):
+        # a captured-but-empty file is the false success this gate exists for: the caller would be
+        # sent to a path holding nothing
+        rig.monkeypatch.setattr(gs._view_common, "capture_png_b64", lambda *a, **k: ("", None))
+        out = str(tmp_path / "shot.png")
+        result = gs.handler(file_path=out)
+        assert result["isError"] is True
+        assert "size_bytes=0" in result["message"] and out in result["message"]
+
+    def test_an_undecodable_capture_is_reported_naming_the_path(self, rig, tmp_path):
+        rig.monkeypatch.setattr(gs._view_common, "capture_png_b64", lambda *a, **k: ("ABC", None))
+        out = str(tmp_path / "shot.png")
+        result = gs.handler(file_path=out)
+        assert result["isError"] is True
+        assert "could not be decoded" in result["message"] and out in result["message"]
+
+    def test_a_capture_failure_writes_no_file(self, rig, tmp_path):
+        # the capture's OWN error must survive to the caller: attempting the decode/write on a
+        # failed capture would relabel it as a decode failure and point at the wrong cause
+        rig.monkeypatch.setattr(gs._view_common, "capture_png_b64",
+                                lambda *a, **k: (None, "Viewport capture failed."))
+        out = str(tmp_path / "shot.png")
+        result = gs.handler(file_path=out)
+        assert result["isError"] is True
+        assert "capture failed" in result["message"]
+        assert "could not be decoded" not in result["message"]
+        assert not os.path.exists(out)
+
+    def test_the_users_camera_is_restored_after_a_reoriented_shot(self, rig, tmp_path):
+        # the shot reorients the camera; a read the user sees as a moved view is a side effect
+        # this tool undoes - the snapshot goes back whether or not a file was requested
+        vp = gs.app.activeViewport
+        snapshot = vp.camera
+
+        def orient(viewport, name, fit=False, smooth=False):
+            viewport.camera = Camera(view_extents=9.0)    # the orient moves the camera
+            return None, None
+
+        rig.monkeypatch.setattr(gs._view_common, "apply_named_view", orient)
+        gs.handler(view="top", file_path=str(tmp_path / "shot.png"))
+        # a restore rebuilds a FRESH camera rather than reassigning 'snapshot' - judged on state.
+        assert camera_state(vp.camera) == camera_state(snapshot)
+
+    def test_the_surface_offers_the_path_and_says_the_image_still_returns(self):
+        props = gs.tool.to_dict()["inputSchema"]["properties"]
+        assert props["file_path"]["type"] == "string"
+        assert "PNG" in props["file_path"]["description"]
+        assert "file_path" in gs.TOOL_DESCRIPTION and "inline" in gs.TOOL_DESCRIPTION
+
 
 class TestKeepVisible:
     def test_target_itself_kept(self):
@@ -180,3 +1092,51 @@ class TestKeepVisible:
     def test_missing_path_is_hidden(self):
         assert gs._keep_visible(None, "Frame:1") is False
         assert gs._keep_visible("Frame:1", None) is False
+
+
+class TestHandlerInputGuards:
+    """The two guards ahead of any camera move: an unknown view name, and pixel dimensions that
+    are not numbers at all (which must fall back to the documented default, not raise)."""
+
+    @pytest.fixture
+    def rig(self, monkeypatch):
+        vp = Viewport(camera=Camera())
+        monkeypatch.setattr(gs, "app", SimpleNamespace(activeViewport=vp))
+        _install_none(monkeypatch)
+        monkeypatch.setattr(gs._view_common, "apply_named_view", lambda v, name, fit=False, smooth=False: (None, None))
+        return monkeypatch
+
+    def test_unknown_view_is_refused_and_lists_the_valid_ones(self, rig):
+        result = gs.handler(view="sideways")
+        assert result["isError"] is True
+        assert "sideways" in result["message"] and "iso-top-right" in result["message"]
+
+    def test_unusable_dimensions_fall_back_to_the_default_size(self, rig):
+        seen = {}
+
+        def capture(vp, width, height, **kw):
+            seen["size"] = (width, height)
+            return "B64DATA", None
+
+        rig.setattr(gs._view_common, "capture_png_b64", capture)
+        result = gs.handler(width="wide", height=None)
+        assert result["isError"] is False
+        assert seen["size"] == (800, 600)
+
+    def test_no_active_viewport_is_an_error(self, monkeypatch):
+        monkeypatch.setattr(gs, "app", SimpleNamespace(activeViewport=None))
+        monkeypatch.setattr(gs._drawing_common, "active_drawing", lambda: None)
+        result = gs.handler()
+        assert result["isError"] is True
+        assert result["message"] == "No active viewport (is a document open?)."
+        assert "drawing_export" not in result["message"]
+
+    def test_a_drawing_without_a_viewport_points_to_pdf_export(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(gs, "app", SimpleNamespace(activeViewport=None))
+        monkeypatch.setattr(gs._drawing_common, "active_drawing", lambda: object())
+        path = tmp_path / "drawing.png"
+        result = gs.handler(file_path=str(path))
+        assert result["isError"] is True
+        assert "No viewport is available for this drawing" in result["message"]
+        assert "drawing_export(format='pdf', file_path=...)" in result["message"]
+        assert not path.exists()

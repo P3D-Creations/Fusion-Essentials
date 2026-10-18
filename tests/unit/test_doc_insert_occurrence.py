@@ -7,23 +7,26 @@ ambiguity REFUSED - never the wrong instance). The DataFile resolution is monkey
 test stays offline; occurrence resolution goes through the real _inputs kind against a fake design
 (dual seam: both io._common.design and io._inputs._common.design point at the same fake).
 """
+from conftest import install as _install_design
 
-import json
-from conftest import load_tool
+import math
+
+import pytest
+
+from conftest import (FakeApplication, FakeData, FakeDataFile, FakeDocumentReference,
+                      FakeFusionDocument, LinkedInsertOccurrences, FakeMatrix3D, FakePoint,
+                      FakeVector3D, MakeComp,
+                      MakeDesign, _NamedCollection, load_tool, make_occurrence)
 
 io = load_tool("doc_insert_occurrence")
 
 
-class FakeMatrix:
+class FakeOccurrences(_NamedCollection):
+    """component.occurrences as an insert reaches it: the shared walk plus addByInsert, which
+    records the transform and the as-reference flag and answers the occurrence `insert_result`
+    names, 'default' being an inserted reference that reads back valid."""
     def __init__(self):
-        self.translation = None
-        self.rotation = None
-    def setToRotation(self, angle, axis, origin):
-        self.rotation = (angle, axis, origin)
-
-
-class FakeOccurrences:
-    def __init__(self):
+        super().__init__()
         self.last_transform = None
         self.last_as_ref = None
         self.insert_result = "default"
@@ -32,77 +35,57 @@ class FakeOccurrences:
         self.last_transform = transform
         self.last_as_ref = as_ref
         if self.insert_result == "default":
-            return type("NewOcc", (), {"name": "Part:1", "isReferencedComponent": as_ref,
-                                       "isValid": True})()
+            return make_occurrence(path="Part:1", referenced=as_ref, transform2=transform)
         return self.insert_result
 
 
-class FakeComp:
-    def __init__(self, name="Root"):
-        self.name = name
-        self.occurrences = FakeOccurrences()
+def FakeComp(name="Root"):
+    """A component whose occurrences collection is the insert seam."""
+    comp = MakeComp(name)
+    comp.occurrences = FakeOccurrences()
+    return comp
 
 
-class FakeOcc:
-    """A fake assembly Occurrence: name + fullPathName + .component + deleteMe()."""
-    def __init__(self, name, component=None, full_path=None, delete_returns=True):
-        self.name = name
-        self.fullPathName = full_path or name
-        self.component = component
-        self._delete_returns = delete_returns
-        self.deleted = False
-
-    def deleteMe(self):
-        self.deleted = True
-        return self._delete_returns
+def FakeOcc(name, component=None, full_path=None, delete_returns=True):
+    """One assembly occurrence: name + fullPathName + .component + deleteMe()."""
+    return make_occurrence(path=full_path or name, component=component,
+                           delete_ok=delete_returns)
 
 
-class FakeRoot:
-    def __init__(self, comp, occurrences=()):
-        self.name = comp.name
-        self._comp = comp
-        self.allOccurrences = list(occurrences)
-
-
-class FakeDesign:
-    def __init__(self, root_comp, occurrences=()):
-        self.rootComponent = FakeRoot(root_comp, occurrences)
-        # rootComponent must behave like the real root Component too (has .occurrences)
-        self.rootComponent.occurrences = root_comp.occurrences
-        self.rootComponent.name = root_comp.name
-
-
-def _install(monkeypatch, occurrences=(), root_comp=None):
-    """Point BOTH design seams (the tool's and the shared _inputs resolver's) at one fake design."""
+def _install(monkeypatch, occurrences=(), root_comp=None, data_file=None, host_document=None):
+    """Point BOTH design seams (the tool's and the shared _inputs resolver's) at one fake design.
+    `host_document` is the design's parent Document, which carries the documentReferences an insert
+    is read back through; `data_file` is the source the patched resolve hands back."""
     root_comp = root_comp or FakeComp("Root")
-    design = FakeDesign(root_comp, occurrences)
-    monkeypatch.setattr(io._common, "design", lambda: design)
-    monkeypatch.setattr(io._inputs._common, "design", lambda: design)
-    df = type("DF", (), {"name": "Part"})()
-    monkeypatch.setattr(io, "_resolve_data_file", lambda raw: (df, raw, [raw]))
+    root_comp.allOccurrences = list(occurrences)
+    design = (MakeDesign(comp=root_comp) if host_document is None
+              else MakeDesign(comp=root_comp, parent_document=host_document))
+    source = FakeDataFile("Part") if data_file is None else data_file
+    _install_design(io, design)
+    monkeypatch.setattr(io, "_resolve_data_file", lambda raw: (source, raw, [raw]))
     import adsk.core
-    monkeypatch.setattr(adsk.core.Matrix3D, "create", staticmethod(FakeMatrix))
-    monkeypatch.setattr(adsk.core.Vector3D, "create", staticmethod(lambda x, y, z: ("vec", x, y, z)))
-    monkeypatch.setattr(adsk.core.Point3D, "create", staticmethod(lambda x, y, z: ("pt", x, y, z)))
+    monkeypatch.setattr(adsk.core.Matrix3D, "create", staticmethod(FakeMatrix3D))
+    monkeypatch.setattr(adsk.core.Vector3D, "create",
+                        staticmethod(lambda x, y, z: FakeVector3D(x, y, z)))
+    monkeypatch.setattr(adsk.core.Point3D, "create",
+                        staticmethod(lambda x, y, z: FakePoint(x, y, z)))
     return design, root_comp
 
 
-def _payload(res):
-    assert res["isError"] is False, res
-    return json.loads(res["content"][0]["text"])
+from conftest import payload as _payload
 
 
 class TestPlacement:
     def test_default_identity(self, monkeypatch):
         design, root_comp = _install(monkeypatch)
         _payload(io.handler(document_id="urn:x"))
-        assert root_comp.occurrences.last_transform.translation is None
+        m = root_comp.occurrences.last_transform
+        assert m.asArray() == FakeMatrix3D().asArray()   # nothing placed, nothing rotated
 
     def test_invalid_inserted_occurrence_bites(self, monkeypatch):
         # addByInsert returns an occurrence object that reads isValid=false -> error, not ok
         design, root_comp = _install(monkeypatch)
-        root_comp.occurrences.insert_result = type(
-            "BadOcc", (), {"name": "Part:1", "isValid": False})()
+        root_comp.occurrences.insert_result = make_occurrence(path="Part:1", valid=False)
         res = io.handler(document_id="urn:x")
         assert res["isError"] is True
         assert "isValid=false" in res["message"]
@@ -111,13 +94,29 @@ class TestPlacement:
         design, root_comp = _install(monkeypatch)
         out = _payload(io.handler(document_id="urn:x", x=10, y=0, z=5, units="mm"))
         t = root_comp.occurrences.last_transform.translation
-        assert abs(t[1] - 1.0) < 1e-9 and abs(t[3] - 0.5) < 1e-9
-        assert out["placed_at"]["x"] == 10
+        assert abs(t.x - 1.0) < 1e-9 and abs(t.z - 0.5) < 1e-9
+        assert out["placed_at"] == {"x": 10.0, "y": 0.0, "z": 5.0, "units": "mm"}
+        assert out["placement_matches"] is True
+        assert out["note"].startswith("Inserted at the requested placement")
+
+    def test_a_placement_the_occurrence_does_not_read_is_not_claimed(self, monkeypatch):
+        design, root_comp = _install(monkeypatch)
+        root_comp.occurrences.insert_result = make_occurrence(path="Part:1", referenced=True,
+                                                              transform2=FakeMatrix3D())
+        out = _payload(io.handler(document_id="urn:x", x=10, y=0, z=5, units="mm"))
+        assert out["placed_at"] == {"x": 0.0, "y": 0.0, "z": 0.0, "units": "mm"}
+        assert out["placement_matches"] is False
+        assert "not the requested placement" in out["note"]
 
     def test_rotation_built(self, monkeypatch):
         design, root_comp = _install(monkeypatch)
         out = _payload(io.handler(document_id="urn:x", rotate_deg=90, rotate_axis="y"))
-        assert root_comp.occurrences.last_transform.rotation is not None
+        # setToRotation takes RADIANS about world Y at the origin: +90 deg there sends +X to -Z.
+        # Degrees passed through unconverted, another axis, or a pivot off the origin all land the
+        # vector somewhere else.
+        m = root_comp.occurrences.last_transform
+        assert [round(v, 6) for v in m._apply_vector(1.0, 0.0, 0.0)] == [0.0, 0.0, -1.0]
+        assert [round(v, 6) for v in m._apply_point(0.0, 0.0, 0.0)] == [0.0, 0.0, 0.0]
         assert out["rotate_deg"] == 90
 
     def test_bad_units(self, monkeypatch):
@@ -129,6 +128,98 @@ class TestPlacement:
         _install(monkeypatch)
         res = io.handler(document_id="urn:x", rotate_deg=45, rotate_axis="w")
         assert res["isError"] is True and "rotate_axis" in res["message"]
+
+
+class TestSavedVersionWireSentence:
+    def test_result_note_states_it_reads_the_last_saved_version(self, monkeypatch):
+        # insert brings in the source's last SAVED cloud version, not live in-session edits.
+        design, root_comp = _install(monkeypatch)
+        out = _payload(io.handler(document_id="urn:x"))
+        assert "last SAVED cloud version" in out["note"]
+
+    def test_description_states_the_saved_version_rule(self):
+        assert "last SAVED cloud version" in io.TOOL_DESCRIPTION
+
+
+class TestTheVersionTheReferenceBound:
+    """A fresh insert bound its source at v2 while that source's stream had reached v3, so the
+    reference read out of date on the very next walk. The version the reference HOLDS is read off
+    the reference itself and published beside the source's tip - a caller may not assume a fresh
+    insert is current."""
+
+    def _inserted(self, monkeypatch, bound, latest, lineage="urn:src"):
+        source = FakeDataFile("Part", file_id=lineage, version=latest, latest_version=latest)
+        host = FakeFusionDocument(
+            name="Host", references=[FakeDocumentReference(data_file=source, version=bound)])
+        _install(monkeypatch, data_file=source, host_document=host)
+        return _payload(io.handler(document_id=lineage))
+
+    def test_a_reference_behind_the_source_tip_is_published_as_not_the_tip(self, monkeypatch):
+        out = self._inserted(monkeypatch, bound=2, latest=3)
+        assert out["bound_version"] == 2
+        assert out["source_latest_version"] == 3
+        assert out["bound_is_tip"] is False
+        assert "bound_is_tip" in out["note"] and "doc_update_xref" in out["note"]
+
+    def test_a_reference_on_the_source_tip_reads_as_the_tip(self, monkeypatch):
+        # the other side of the same equality: equal numbers are current, not merely 'not stale'.
+        out = self._inserted(monkeypatch, bound=3, latest=3)
+        assert out["bound_is_tip"] is True
+
+    def test_a_version_that_does_not_read_is_null_never_false(self, monkeypatch):
+        # no reference row answers here, so the bound version is UNKNOWN - published as false it
+        # would read as a stale insert the walk never saw.
+        _install(monkeypatch)
+        out = _payload(io.handler(document_id="urn:x"))
+        assert out["bound_version"] is None
+        assert out["bound_is_tip"] is None
+
+    def test_a_reference_id_carrying_a_version_suffix_still_matches_its_source(self, monkeypatch):
+        # the id is matched on its LINEAGE key, as every other reference walk here matches. A
+        # '?version=' suffix was NOT seen on this path; raw equality would miss one if it appeared.
+        source = FakeDataFile("Part", file_id="urn:src", version=3, latest_version=3)
+        suffixed = FakeDataFile("Part", file_id="urn:src?version=2", version=2, latest_version=3)
+        host = FakeFusionDocument(
+            name="Host", references=[FakeDocumentReference(data_file=suffixed, version=2)])
+        _install(monkeypatch, data_file=source, host_document=host)
+        out = _payload(io.handler(document_id="urn:src"))
+        assert out["bound_version"] == 2
+        assert out["bound_is_tip"] is False
+
+    def test_a_source_id_that_did_not_read_matches_nothing(self, monkeypatch):
+        # an unread id keys to '' - and so does every unread REFERENCE id, so a bare key compare
+        # would bind this insert to whatever other reference also failed to read.
+        source = FakeDataFile("Part", file_id=None, version=3, latest_version=3)
+        other = FakeDataFile("Other", file_id=None, version=7, latest_version=7)
+        host = FakeFusionDocument(
+            name="Host", references=[FakeDocumentReference(data_file=other, version=7)])
+        _install(monkeypatch, data_file=source, host_document=host)
+        out = _payload(io.handler(document_id="urn:src"))
+        assert out["bound_version"] is None
+        assert out["bound_is_tip"] is None
+
+    def test_a_matched_row_whose_version_did_not_read_is_unknown_not_agreement(self, monkeypatch):
+        # two references to ONE source, one of them unreadable: {2, None} is not "bound at 2" - the
+        # unread row could hold any version, so the answer is UNKNOWN.
+        source = FakeDataFile("Part", file_id="urn:src", version=3, latest_version=3)
+        host = FakeFusionDocument(name="Host", references=[
+            FakeDocumentReference(data_file=source, version=2),
+            FakeDocumentReference(data_file=source, version=None)])
+        _install(monkeypatch, data_file=source, host_document=host)
+        out = _payload(io.handler(document_id="urn:src"))
+        assert out["bound_version"] is None
+        assert out["bound_is_tip"] is None
+
+    def test_two_references_at_two_versions_have_no_single_answer(self, monkeypatch):
+        # one source can be referenced twice; two rows disagreeing is not one bound version, and
+        # picking either would name a version the other reference does not hold.
+        source = FakeDataFile("Part", file_id="urn:src", version=3, latest_version=3)
+        host = FakeFusionDocument(name="Host", references=[
+            FakeDocumentReference(data_file=source, version=2),
+            FakeDocumentReference(data_file=source, version=3)])
+        _install(monkeypatch, data_file=source, host_document=host)
+        out = _payload(io.handler(document_id="urn:src"))
+        assert out["bound_version"] is None and out["bound_is_tip"] is None
 
 
 class TestAlwaysReference:
@@ -156,20 +247,10 @@ class TestAlwaysReference:
 import base64
 
 
-class _Data:
-    """app.data.findFileById: returns a DataFile only for ids in `known`."""
-    def __init__(self, known):
-        self._known = dict(known)
-        self.queried = []
-
-    def findFileById(self, c):
-        self.queried.append(c)
-        return self._known.get(c)
-
-
 def _set_data(monkeypatch, known):
-    data = _Data(known)
-    monkeypatch.setattr(io._data_common, "app", type("A", (), {"data": data})())
+    """app.data.findFileById answers a DataFile only for the ids in `known`."""
+    data = FakeData(files_by_id=known)
+    monkeypatch.setattr(io._data_common, "app", FakeApplication(data=data))
     return data
 
 
@@ -204,14 +285,80 @@ class TestResolveDataFile:
         assert got is None and resolved is None
 
 
-class TestB64UrlDecode:
-    def test_roundtrip(self):
-        raw = "urn:adsk:lineage:Hello"
-        seg = base64.b64encode(raw.encode()).decode().replace('+', '-').replace('/', '_').rstrip('=')
-        assert io._b64url_decode(seg) == raw
+class TestNestedHostPlacement:
+    """Into a host that is moved and turned, the request is the pose in the HOST's frame."""
+    ASK = dict(document_id="urn:x", into_component="Chassis:1", x=30, y=-25, z=12, units="mm",
+               rotate_deg=90, rotate_axis="x")
+    HOST = dict(deg=40, t=(-5.0, 2.0, 3.5))
 
-    def test_garbage_returns_none(self):
-        assert io._b64url_decode("!!!notb64!!!") is None
+    def _host(self, monkeypatch, pose, others=()):
+        chassis = MakeComp("Chassis")
+        chassis.occurrences = LinkedInsertOccurrences(FakeMatrix3D(**self.HOST).asArray())
+        occ = make_occurrence(path="Chassis:1", component=chassis, transform2=pose)
+        _install(monkeypatch, occurrences=[occ, *others])
+        return chassis
+
+    def test_the_request_lands_in_the_hosts_frame(self, monkeypatch):
+        host = FakeMatrix3D(**self.HOST)
+        chassis = self._host(monkeypatch, host)
+        out = _payload(io.handler(**self.ASK))
+        assert out["placement_matches"] is True
+        assert out["placed_at"] == {"x": 30.0, "y": -25.0, "z": 12.0, "units": "mm"}
+        assert "placed_at is in the host component's frame" in out["note"]
+        assert "its world placements are unconfirmed - read each path with assembly_get"             in out["note"]
+        # what was handed to addByInsert is the request carried through the host's world pose
+        want = FakeMatrix3D()
+        want.setToRotation(math.radians(90), FakeVector3D(1, 0, 0), FakePoint(0, 0, 0))
+        want.translation = FakeVector3D(3.0, -2.5, 1.2)
+        h = host.asArray()
+        assert chassis.occurrences._last_transform.asArray() == pytest.approx(
+            io._mul(io._mul(h, want.asArray()), io._rigid_inverse(h)))
+
+    def test_a_root_insertion_is_never_carried_whatever_wrapper_names_the_root(self, monkeypatch):
+        # design.rootComponent hands back a fresh wrapper on each read, so object identity cannot
+        # tell the root; a placed root insertion must not reach the carried matrix at all
+        import adsk.core
+        design, root_comp = _install(monkeypatch)
+        def fresh(_self):
+            twin = MakeComp("Root")
+            twin.occurrences = root_comp.occurrences
+            return twin
+        type(design).rootComponent = property(fresh)
+
+        class NeverCarried(FakeMatrix3D):
+            def setWithArray(self, cells):
+                raise AssertionError("a root insertion built a carried matrix")
+        monkeypatch.setattr(adsk.core.Matrix3D, "create", staticmethod(NeverCarried))
+        try:
+            out = _payload(io.handler(document_id="urn:x", x=30, units="mm"))
+        finally:
+            del type(design).rootComponent
+        assert out["placement_matches"] is True and "host component's frame" not in out["note"]
+
+    def test_an_unplaced_insertion_needs_no_host_pose(self, monkeypatch):
+        chassis = self._host(monkeypatch, None)
+        out = _payload(io.handler(document_id="urn:x", into_component="Chassis:1"))
+        assert out["inserted"] is True
+        assert chassis.occurrences._last_transform.asArray() == FakeMatrix3D().asArray()
+
+    @pytest.mark.parametrize("fault, why", [
+        ("pose", "its world pose did not read"), ("refused", "the carried matrix was refused")])
+    def test_a_placement_that_cannot_be_carried_is_refused_before_any_removal(
+            self, monkeypatch, fault, why):
+        doomed = FakeOcc("Old:1")
+        chassis = self._host(monkeypatch, None if fault == "pose" else FakeMatrix3D(**self.HOST),
+                             others=[doomed])
+        if fault == "refused":
+            import adsk.core
+
+            class Refusing(FakeMatrix3D):
+                def setWithArray(self, cells):
+                    return False
+            monkeypatch.setattr(adsk.core.Matrix3D, "create", staticmethod(Refusing))
+        msg = io.handler(remove_existing="Old:1", **self.ASK)
+        assert msg["isError"] is True and why in msg["message"]
+        assert "Nothing was inserted or removed" in msg["message"]
+        assert doomed._deleted is False and chassis.occurrences._last_transform is None
 
 
 # ── into_component / remove_existing via the shared OccurrenceRef kind ────────
@@ -257,8 +404,26 @@ class TestRemoveExisting:
         old = FakeOcc("OldPart:1", component=FakeComp("OldPart"))
         design, root_comp = _install(monkeypatch, occurrences=[old])
         out = _payload(io.handler(document_id="urn:x", remove_existing="OldPart:1"))
-        assert old.deleted is True
+        assert old._deleted is True
         assert out["removed_occurrence"] == "OldPart:1"
+
+    def test_removal_note_carries_only_the_measured_side_effect(self, monkeypatch):
+        # a removal's blast radius is stated from measurement: a feature that referenced the
+        # occurrence's geometry STAYS in the timeline with reference failures. The CAM-selection
+        # claim was measured FALSE (the operation's selection survives valid and unwarned), so no
+        # wording may re-assert it.
+        old = FakeOcc("OldPart:1", component=FakeComp("OldPart"))
+        _install(monkeypatch, occurrences=[old])
+        out = _payload(io.handler(document_id="urn:x", remove_existing="OldPart:1"))
+        note = out["note"]
+        assert "referenced its geometry carrying reference failures" in note
+        assert "CAM" not in note and "stripped" not in note
+
+    def test_no_removal_note_when_nothing_was_removed(self, monkeypatch):
+        # the sentence is about a removal; a plain insert must not claim one happened
+        _install(monkeypatch, occurrences=[])
+        out = _payload(io.handler(document_id="urn:x"))
+        assert out["removed_occurrence"] is None
 
     def test_delete_returns_false_errors(self, monkeypatch):
         old = FakeOcc("OldPart:1", component=FakeComp("OldPart"), delete_returns=False)
@@ -272,7 +437,57 @@ class TestRemoveExisting:
         _install(monkeypatch, occurrences=[a, b])
         res = io.handler(document_id="urn:x", remove_existing="Wheel")
         assert res["isError"] is True and "ambiguous" in res["message"].lower()
-        assert a.deleted is False and b.deleted is False
+        assert a._deleted is False and b._deleted is False
+
+    def test_an_insert_failure_after_the_removal_discloses_the_part_is_gone(self, monkeypatch):
+        # remove_existing DELETES before addByInsert runs: a failure after that point must say the
+        # removed occurrence is already gone, or the caller retries into an assembly missing a part
+        # it believes is still there.
+        old = FakeOcc("OldPart:1", component=FakeComp("OldPart"))
+        design, root_comp = _install(monkeypatch, occurrences=[old])
+        root_comp.occurrences.insert_result = None       # addByInsert returns nothing
+        res = io.handler(document_id="urn:x", remove_existing="OldPart:1")
+        assert res["isError"] is True
+        assert old._deleted is True
+        assert "OldPart:1" in res["message"] and "ALREADY REMOVED" in res["message"]
+
+    def test_a_clean_failure_before_any_removal_makes_no_removed_claim(self, monkeypatch):
+        design, root_comp = _install(monkeypatch)
+        root_comp.occurrences.insert_result = None
+        res = io.handler(document_id="urn:x")
+        assert res["isError"] is True
+        assert "ALREADY REMOVED" not in res["message"]
+
+    def test_bad_placement_inputs_refuse_before_the_removal_deletes_anything(self, monkeypatch):
+        # placement validation runs BEFORE the destructive removal - a typo in units/axis must not
+        # cost the caller a part.
+        old = FakeOcc("OldPart:1", component=FakeComp("OldPart"))
+        _install(monkeypatch, occurrences=[old])
+        res = io.handler(document_id="urn:x", remove_existing="OldPart:1",
+                         x=5, units="furlongs")
+        assert res["isError"] is True
+        assert old._deleted is False
+        res = io.handler(document_id="urn:x", remove_existing="OldPart:1",
+                         rotate_deg=45, rotate_axis="w")
+        assert res["isError"] is True
+        assert old._deleted is False
+
+    def test_a_refused_setToRotation_bool_is_an_error_not_an_unrotated_insert(self, monkeypatch):
+        # the live API answers a bool: a false means the rotation never landed on the matrix, so
+        # the occurrence would insert UNROTATED while the payload echoed rotate_deg
+        design, root_comp = _install(monkeypatch)
+
+        class RefusingMatrix(FakeMatrix3D):
+            """The platform declining the rotation - the bool a caller must gate on."""
+            def setToRotation(self, angle, axis, origin):
+                return False
+
+        import adsk.core
+        monkeypatch.setattr(adsk.core.Matrix3D, "create", staticmethod(RefusingMatrix))
+        res = io.handler(document_id="urn:x", rotate_deg=90, rotate_axis="y")
+        assert res["isError"] is True
+        assert "setToRotation" in res["message"]
+        assert root_comp.occurrences.last_transform is None   # nothing was inserted
 
 
 # ── handler error gates that don't reach placement ────────────────────────────
@@ -283,12 +498,12 @@ class TestHandlerGates:
         assert res["isError"] is True and "document_id" in res["message"]
 
     def test_no_active_design(self, monkeypatch):
-        monkeypatch.setattr(io._common, "design", lambda: None)
+        _install_design(io, None)
         res = io.handler(document_id="urn:x")
         assert res["isError"] is True and "No active design" in res["message"]
 
     def test_unresolvable_document_errors(self, monkeypatch):
-        monkeypatch.setattr(io._common, "design", lambda: object())
+        _install_design(io, object())
         monkeypatch.setattr(io, "_resolve_data_file", lambda raw: (None, None, []))
         res = io.handler(document_id="urn:nope")
         assert res["isError"] is True and "Could not resolve" in res["message"]

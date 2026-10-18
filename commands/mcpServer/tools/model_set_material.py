@@ -4,98 +4,110 @@
 """MCP building block: assign a PHYSICAL material (a density-bearing adsk.core.Material) to a body,
 occurrence, component, or the whole design. WRITES.
 
-Distinct from appearance_set (cosmetic color): this sets the mass-bearing material, so model_inspect's
-mass/density numbers reflect reality. The material is looked up by exact name across the document's own
-materials AND every loaded material library; a name matching nothing returns nearest candidates, and a
-name present in more than one library is refused as ambiguous.
+Distinct from appearance_set (cosmetic color): this one carries the mass and density model_inspect
+reports.
 """
 
 import difflib
-
-import adsk.core
-import adsk.fusion
+import re
 
 from ..mcp_primitives.tool import Tool
-from ..mcp_primitives.item import Item
+from ..mcp_primitives.item import Item, Verification
 from ..mcp_primitives.registry import register
-from ._common import error, ok, safe
+from ._common import error, iter_collection, ok, safe
 from . import _common
 from . import _inputs
+from . import _materials
 from . import _outputs
 
-app = adsk.core.Application.get()
-
-# A physical material lives on a BRepBody or a Component (whole design = root component); a face or a
-# mesh body carries no physical material, so TargetRef is restricted to the mass-bearing kinds here.
-_TARGET = _inputs.TargetRef("target", allow=("body", "occurrence", "component", "design"))
+# A physical material lives on a BRepBody, a MeshBody or a Component (whole design = root
+# component); a FACE carries none. MeshBody.material is settable and echoes on read-back, and an
+# unassigned mesh carries a default steel density.
+_TARGET = _inputs.TargetRef("target", allow=("body", "mesh", "occurrence", "component", "design"))
 
 RETURNS = [
-    _outputs.ReturnsName("material", of="material", consumers=["model_inspect"]),
+    _outputs.ReturnsName("material", of="material"),
     _outputs.ReturnsValue("density_kg_per_m3", "the assigned material's density - makes model_inspect mass trustworthy"),
 ]
 
 
-def _iter_collection(coll):
-    """Yield each item of a Fusion count/item(i) collection (empty when the collection is absent)."""
-    n = safe(lambda: coll.count, 0) or 0
-    for i in range(n):
-        it = safe(lambda i=i: coll.item(i))
-        if it is not None:
-            yield it
-
-
-def _catalog(design):
-    """Every physical material searchable, as (material, name, scope): the document's own materials
-    first (scope 'document'), then each loaded material library (scope = the library name)."""
+def _catalog(design, selected=None):
+    """Physical materials as (object, name, scope), optionally restricted to one catalog owner."""
+    owners = ([selected] if selected else [(design, "document")] + [
+        (lib, safe(lambda lib=lib: lib.name) or "library") for lib in _materials.libraries()])
     out = []
-    for m in _iter_collection(safe(lambda: design.materials)):
-        nm = safe(lambda m=m: m.name)
-        if nm:
-            out.append((m, nm, "document"))
-    for lib in _iter_collection(safe(lambda: app.materialLibraries)):
-        lib_name = safe(lambda lib=lib: lib.name) or "library"
-        for m in _iter_collection(safe(lambda lib=lib: lib.materials)):
-            nm = safe(lambda m=m: m.name)
-            if nm:
-                out.append((m, nm, lib_name))
+    for owner, scope in owners:
+        for mat in iter_collection(_materials.collection(owner, "materials")):
+            name = safe(lambda mat=mat: mat.name)
+            if name:
+                out.append((mat, name, scope))
     return out
 
 
-def _find_material(design, name):
-    """Resolve a physical material by EXACT name (case-insensitive) across document + libraries.
-    Returns (material, scope, error_or_None). A document-scope match wins outright (it is the copy
-    already imported into the document, never ambiguous). No match -> an error naming the nearest
-    candidates; a name in 2+ libraries -> an ambiguity refusal listing where each lives."""
+def _tokens(s):
+    """The lowercase alphanumeric word tokens of a name - punctuation dropped, so 'Rubber - Black'
+    and 'Rubber, Black' tokenize identically."""
+    return set(re.findall(r"[a-z0-9]+", (s or "").lower()))
+
+
+def _nearest(want, names, cap=6):
+    """Catalog `names` ranked for a no-match hint: those carrying every one of `want`'s tokens
+    first (a longer, more specific name over a same-prefix decoy difflib's edit distance would
+    rank ahead of it), difflib's similarity filling the rest, capped."""
+    want_tokens = _tokens(want)
+    contains = sorted((n for n in names if want_tokens and want_tokens <= _tokens(n)),
+                      key=len)
+    fuzzy = difflib.get_close_matches(want, [n for n in names if n not in contains], n=cap,
+                                      cutoff=0.4)
+    return (contains + [n for n in fuzzy if n not in contains])[:cap]
+
+
+def _find_material(design, name, library="", material_id=""):
+    """Resolve an exact material name and optional source selectors, refusing multiple matches."""
     want = (name or "").strip()
     if not want:
-        return None, None, "Provide 'material' - a physical material name (e.g. 'Steel', 'Aluminum 6061')."
-    catalog = _catalog(design)
+        return None, None, "Provide 'material' - a name from design_get(include=['materials'])."
+    selected = None
+    if library:
+        if library.strip().lower() == "document":
+            selected = (design, "document")
+        else:
+            lib, lerr = _materials.find_library(library)
+            if lerr:
+                return None, None, lerr
+            selected = (lib, safe(lambda: lib.name))
+    catalog = _catalog(design, selected)
     if not catalog:
-        return None, None, ("No materials available (the document has none and no material library is "
-                            "loaded). Open a design with a material library loaded.")
+        return None, None, "No materials available in the requested catalog scope."
     wl = want.lower()
-    exact = [(m, nm, scope) for (m, nm, scope) in catalog if nm.lower() == wl]
-
-    doc_hits = [t for t in exact if t[2] == "document"]
-    if doc_hits:
-        m, _nm, scope = doc_hits[0]
-        return m, scope, None
-
+    name_hits = [(m, nm, scope) for m, nm, scope in catalog if nm.lower() == wl]
+    exact = [(m, nm, scope) for m, nm, scope in name_hits
+             if not material_id or safe(lambda m=m: m.id) == material_id]
+    doc_hits = [row for row in exact if row[2] == "document"]
+    if doc_hits and not library:
+        exact = doc_hits
     if not exact:
-        names = sorted({nm for (_m, nm, _s) in catalog})
-        near = difflib.get_close_matches(want, names, n=6, cutoff=0.4)
-        if not near:
-            near = [nm for nm in names if wl in nm.lower()][:6]
+        # The name IS in the catalog, just not under the id asked for - a wrong SELECTOR, not a
+        # missing material, and the fuzzy 'Nearest' list below would bury the exact name under it.
+        if material_id and name_hits:
+            other = ", ".join(f"'{safe(lambda m=m: m.id)}' (in {scope})"
+                              for m, _nm, scope in name_hits[:6])
+            return None, None, (f"'{want}' exists in the requested catalog scope, but not under "
+                                f"material_id='{material_id}' - found under {other}. Drop "
+                                "'material_id' or pass the id design_get(include=['materials']) lists.")
+        names = sorted({nm for _m, nm, _s in catalog})
+        near = _nearest(want, names)
         hint = (" Nearest: " + ", ".join(f"'{n}'" for n in near)) if near else ""
-        return None, None, f"No material named '{want}' in the document or any loaded library.{hint}"
-
+        selector = f" with material_id='{material_id}'" if material_id else ""
+        return None, None, f"No material named '{want}'{selector} in the requested catalog scope.{hint}"
     if len(exact) > 1:
-        listed = ", ".join(f"'{nm}' (in {scope})" for (_m, nm, scope) in exact[:6])
-        return None, None, (f"'{want}' is ambiguous - it exists in more than one library: {listed}. "
-                            "Copy the one you want into the document first, or unload the others.")
-
-    m, _nm, scope = exact[0]
-    return m, scope, None
+        listed = ", ".join(f"'{nm}' (in {scope}, id={safe(lambda m=m: m.id)})"
+                           for m, nm, scope in exact[:6])
+        return None, None, (f"'{want}' is ambiguous: {listed}. Pass 'library' and 'material_id' "
+                            "from design_get(include=['materials']); use library='document' "
+                            "for a document copy.")
+    mat, _name, scope = exact[0]
+    return mat, scope, None
 
 
 def _density_kg_per_m3(entity):
@@ -106,14 +118,27 @@ def _density_kg_per_m3(entity):
     return round(d * 1e6, 3) if isinstance(d, (int, float)) else None
 
 
-def handler(target: str = "", material: str = "") -> dict:
+def _owner_name(body):
+    """The name of the component a body belongs to, or None."""
+    return safe(lambda: body.parentComponent.name)
+
+
+def _body_label(row):
+    """'<component>/<body>' for one applied/failed row - a body name is unique only inside its own
+    component, so a design-wide walk can emit several rows reading 'Body1'."""
+    comp = row.get("component")
+    return f"{comp}/{row.get('body')}" if comp else str(row.get("body"))
+
+
+def handler(target: str = "", material: str = "", library: str = "",
+            material_id: str = "") -> dict:
     """Assign a physical material to the resolved target, then read back each body's material + density
     to prove it took. WRITES."""
-    design = _common.design()
-    if not design:
-        return error("No active design with geometry.")
+    design, design_refusal = _common.require_design()
+    if design_refusal is not None:
+        return design_refusal
 
-    mat, scope, merr = _find_material(design, material)
+    mat, scope, merr = _find_material(design, material, library, material_id)
     if merr:
         return error(merr)
 
@@ -121,56 +146,93 @@ def handler(target: str = "", material: str = "") -> dict:
     if terr:
         return terr if isinstance(terr, dict) else error(terr)
     entity, kind = resolved
-    if kind == "design":
-        kind = "component" # whole design = the root component; assign to all its bodies
+    whole_design = kind == "design"
+    if whole_design:
+        kind = "component" # whole design = every component's bodies, not just the root's
 
     # Collect the bodies to assign to. A component/design/occurrence assigns PER BODY (so
     # model_inspect's per-body mass is trustworthy and a partial failure stays visible); a body target
     # is just that one body.
-    if kind == "body":
-        bodies = [entity]
-        desc = f"body '{safe(lambda: entity.name)}'"
+    comps, walked = None, None
+    if kind in ("body", "mesh"):
+        bodies = [(_owner_name(entity), entity)]
+        desc = f"{'mesh ' if kind == 'mesh' else ''}body '{safe(lambda: entity.name)}'"
     elif kind == "occurrence":
-        bodies = list(_iter_collection(safe(lambda: entity.bRepBodies)))
+        # BRep AND mesh bodies: an unreached mesh keeps default steel density, silently wrong mass.
+        occ_owner = safe(lambda: entity.component.name)
+        bodies = [(occ_owner, b) for b in
+                  (list(iter_collection(safe(lambda: entity.bRepBodies)))
+                   + list(iter_collection(safe(lambda: entity.component.meshBodies))))]
         desc = f"occurrence '{safe(lambda: entity.fullPathName) or safe(lambda: entity.name)}'"
     else: # component
-        bodies = list(_iter_collection(safe(lambda: entity.bRepBodies)))
-        desc = f"component '{safe(lambda: entity.name)}'"
+        # An empty target is the WHOLE design: a body lives on the component that owns it, so a
+        # root-only read misses every body held by a child component. all_components DEGRADES to
+        # [root] when the design's own collection will not read, which `walked` keeps apart.
+        walked = safe(lambda: design.allComponents) is not None if whole_design else None
+        comps = _common.all_components(design) if whole_design else [entity]
+        bodies = []
+        for c in comps:
+            cname = safe(lambda c=c: c.name)
+            bodies += [(cname, b) for b in
+                       (list(iter_collection(safe(lambda c=c: c.bRepBodies)))
+                        + list(iter_collection(safe(lambda c=c: c.meshBodies))))]
+        if not whole_design:
+            desc = f"component '{safe(lambda: entity.name)}'"
+        elif walked:
+            desc = "the whole design (%d component(s))" % len(comps)
+        else:
+            desc = "the design's ROOT component (its component list did not read)"
 
     if not bodies:
         return error(f"{desc} has no bodies to assign a material to.")
 
-    want_name = safe(lambda: mat.name) or (material or "").strip()
+    want_name = safe(lambda: mat.name)
+    selected_id = safe(lambda: mat.id)
+    if not want_name or not selected_id:
+        return error("Selected material source identity is unavailable (name or id could not be read); "
+                     "refusing mutation. Read design_get(include=['materials']) and retry with a "
+                     "source carrying both fields.")
+    selected_source = {"name": want_name, "id": selected_id, "library": scope}
     applied = []
     failed = []
-    for b in bodies:
+    for owner, b in bodies:
         bname = safe(lambda b=b: b.name)
         try:
             # The MUTATION - NOT safe-wrapped so a genuine failure raises here and is reported per
             # body, never swallowed into a false success.
             b.material = mat
         except Exception as e:
-            failed.append({"body": bname, "error": str(e)})
+            failed.append({"body": bname, "component": owner, "error": str(e)})
             continue
-        # Verify the assignment actually took: read the body's material back. A silent no-op (the API
-        # returned but nothing changed) leaves a name that doesn't match the one requested - treat that
-        # as failure. Fusion may suffix a duplicated name ('Steel (2)'), so accept a startswith match.
-        got = safe(lambda b=b: b.material.name)
-        if not got or not (got == want_name or got.lower().startswith(want_name.lower())):
-            failed.append({"body": bname,
-                           "error": f"assignment did not take (material reads '{got}')"})
+        # Verify the assigned material by exact readback of its source name and nonempty asset ID.
+        actual = safe(lambda b=b: b.material)
+        got = safe(lambda actual=actual: actual.name) if actual is not None else None
+        got_id = safe(lambda actual=actual: actual.id) if actual is not None else None
+        if got != want_name or got_id != selected_id:
+            failed.append({"body": bname, "component": owner,
+                           "error": (f"assignment effect is UNVERIFIED: selected name='{want_name}', "
+                                     f"id='{selected_id}'; actual name='{got}', id='{got_id}'")})
             continue
-        applied.append({"body": bname, "material": got, "density_kg_per_m3": _density_kg_per_m3(b)})
+        applied.append({"body": bname, "component": owner, "material": got,
+                        "material_id": got_id,
+                        "density_kg_per_m3": _density_kg_per_m3(b)})
 
     if not applied:
-        return error(f"Could not assign material '{want_name}' to any body of {desc}: "
-                     f"{failed[0]['error'] if failed else 'unknown error'}.")
+        first = (f"{_body_label(failed[0])}: {failed[0]['error']}" if failed else "unknown error")
+        return error(f"No body assignment was verified for material '{want_name}' on {desc}: {first}.")
 
     note = (f"Physical material '{want_name}' assigned (source: {scope}). model_inspect mass/density "
             "now reflects this material. This is NOT color - use appearance_set for cosmetic color.")
+    if whole_design and walked:
+        note = (f"Empty target: assigned to the bodies of all {len(comps)} component(s) the design "
+                "listed. " + note)
+    elif whole_design:
+        note = ("Empty target: the design's component list did not read, so only the ROOT "
+                "component's bodies were reached - a child component's bodies keep the material "
+                "they had. " + note)
     if failed:
         note = (f"Material assigned to {len(applied)} of {len(applied) + len(failed)} bodies; "
-                f"{len(failed)} failed - see 'failed'. " + note)
+                f"{len(failed)} failed - see 'failed' ('<component>/<body>' names each). " + note)
 
     result = {
         "assigned": True,
@@ -178,21 +240,24 @@ def handler(target: str = "", material: str = "") -> dict:
         "kind": kind,
         "material": want_name,
         "source": scope,
+        "selected_source": selected_source,
         "density_kg_per_m3": applied[0]["density_kg_per_m3"],
         "applied_to": applied,
         "note": note,
     }
+    if whole_design:
+        result["components_covered"] = len(comps)
+        if not walked:
+            # The count is the ROOT alone, not a design-wide census - a reader must not take it
+            # for one.
+            result["component_walk_complete"] = False
     if failed:
         result["failed"] = failed
     return ok(result)
 
 
 _DESC = (
-"Assign a PHYSICAL material (density-bearing) to a body, occurrence, component (all its bodies), or the "
-"whole design (empty target), so model_inspect's mass/density is trustworthy. This is NOT color - use "
-"appearance_set for cosmetic color. 'material' is matched by EXACT name across the document's materials "
-"and every loaded material library; an unknown name returns nearest candidates and a name present in "
-"more than one library is refused as ambiguous. WRITES; reads back each body's material + density.\n"
+"Assign a PHYSICAL material; appearance_set does color.\n"
 + _outputs.produces_block(RETURNS)
 )
 
@@ -200,10 +265,20 @@ tool = (
     Tool.create_simple(name="model_set_material", description=_DESC)
     .add_input_property(*_TARGET.as_property())
     .add_input_property("material", {"type": "string",
-            "description": "Physical material name, e.g. 'Steel', 'Aluminum 6061', 'ABS Plastic'."})
+            "description": "Exact name from design_get materials."})
+    .add_input_property("library", {"type": "string",
+            "description": "Library name/id, or 'document'."})
+    .add_input_property("material_id", {"type": "string",
+            "description": "Source asset id, with 'material'."})
     .strict_schema()
 )
-item = Item.create_tool_item(tool=tool, write="write", handler=handler, run_on_main_thread=True)
+item = Item.create_tool_item(
+    tool=tool, write="write", handler=handler, run_on_main_thread=True,
+    verification=Verification(
+        kind="inline",
+        rung="value",
+        evidence_test="tests/unit/test_model_set_material.py::TestPartialSuccess"
+                      "::test_a_swallowed_assignment_on_the_only_body_is_an_error"))
 
 
 def register_tool():

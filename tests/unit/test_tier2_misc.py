@@ -9,12 +9,11 @@ Each tool has one or two pure helpers worth pinning:
 import json as _json
 from types import SimpleNamespace
 
-from conftest import load_tool
+from conftest import FakeDataFile, FakeDocumentReference, load_tool
 
 uxref = load_tool("doc_update_xref")
-# NB: _cam_common is loaded LAZILY inside each TestLiveReadiness test (not at module top). test_cam_get
-# swaps the cam modules for a stub via monkeypatch.setitem; pre-caching the real module here
-# would change that swap's timing and leak the real handler into test_cam_get. Lazy load avoids it.
+# _cam_common is loaded inside each TestLiveReadiness test rather than at module top, so this file's
+# import does not decide which module object the cam tests find already cached.
 
 
 # ── doc_update_xref._ref_name ──────────────────────────────────────────────────
@@ -35,19 +34,13 @@ class TestRefName:
 
 # ── doc_update_xref.handler ────────────────────────────────────────────────
 
-class _XRef:
+class _XRef(FakeDocumentReference):
     def __init__(self, name, ood=False, version=1, latest_returns=True, after_version=None):
-        self.dataFile = SimpleNamespace(name=name)
-        self.isOutOfDate = ood
-        self.version = version
-        self._latest_returns = latest_returns
-        self._after = after_version if after_version is not None else version + 1
-
-    def getLatestVersion(self):
-        if self._latest_returns:
-            self.version = self._after
-            self.isOutOfDate = False
-        return self._latest_returns
+        latest = after_version if after_version is not None else version + 1
+        super().__init__(data_file=FakeDataFile(name=name, version=version,
+                                                latest_version=latest),
+                         version=version, out_of_date=ood,
+                         refresh_ok=latest_returns, refresh_lands=True)
 
 
 class _XRefColl:
@@ -145,13 +138,17 @@ def _coll(items):
     return _C()
 
 
-def _cam_with(ops, setup_error=None, programs=()):
+def _cam_with(ops, setup_error=None, programs=(), machine=SimpleNamespace(description="Haas VF-2")):
     """Fake CAM with a single setup holding the given operations. setup_error makes the SETUP itself
     hasError; programs is a list of NC programs (each a SimpleNamespace with hasError/error/name).
-    allOperations is the count/item collection shape (_coll) - the measured live protocol
-    _cam_common.walk_operations reads (live_readiness's op walk), not a plain Python list."""
-    setup = SimpleNamespace(allOperations=_coll(list(ops)), name="Setup1",
-                            hasError=setup_error is not None, error=setup_error or "")
+    `children` is what the tree walk reads and allOperations the flat total it is counted against,
+    both in the count/item collection shape (_coll) - the measured live protocol, not a list.
+    The setup carries an assigned machine by default: setup_blockers reads Setup.machine, so a
+    machine-less fake is a setup blocked by no_machine_selected, not a clean job."""
+    setup = SimpleNamespace(children=_coll(list(ops)), allOperations=_coll(list(ops)),
+                            name="Setup1",
+                            hasError=setup_error is not None, error=setup_error or "",
+                            machine=machine)
     return SimpleNamespace(setups=_coll([setup]), ncPrograms=_coll(list(programs)))
 
 
@@ -167,7 +164,7 @@ class TestLiveReadiness:
         ccom = load_tool("_cam_common")
         # states: 0=valid, 1/3=out_of_date, 2=suppressed
         ops = [_op(0), _op(0), _op(1), _op(3), _op(2)]
-        monkeypatch.setattr(ccom, "get_cam", lambda: (_cam_with(ops), None))
+        monkeypatch.setattr(ccom, "get_cam", lambda **_:(_cam_with(ops), None))
         sig, err = ccom.live_readiness()
         assert err is None
         assert sig["valid"] == 2
@@ -179,7 +176,7 @@ class TestLiveReadiness:
         ccom = load_tool("_cam_common")
         ops = [_op(1, generating=True, progress="Pending", name="queued"),
                _op(1, generating=True, progress="42.0%", name="running")]
-        monkeypatch.setattr(ccom, "get_cam", lambda: (_cam_with(ops), None))
+        monkeypatch.setattr(ccom, "get_cam", lambda **_:(_cam_with(ops), None))
         sig, _ = ccom.live_readiness()
         assert sig["generating"] == 2
         # The op with real progress wins over the "Pending" one.
@@ -192,7 +189,7 @@ class TestLiveReadiness:
         # never finish); samples.op carries name + first error line, and readiness is a BLOCKER.
         ops = [_op(0), _op(1, error="Top height must not be below the bottom height\nOn the Heights tab...",
                        name="Rough to Model Top"), _op(1)]
-        monkeypatch.setattr(ccom, "get_cam", lambda: (_cam_with(ops), None))
+        monkeypatch.setattr(ccom, "get_cam", lambda **_:(_cam_with(ops), None))
         sig, _ = ccom.live_readiness()
         assert sig["errored"] == 1
         assert sig["out_of_date"] == 1          # only the non-errored state-1 op
@@ -207,7 +204,8 @@ class TestLiveReadiness:
         # a faulted SETUP blocks the job even with clean ops - surfaced as setups_errored + a sample.
         ops = [_op(0)]
         monkeypatch.setattr(ccom, "get_cam",
-                            lambda: (_cam_with(ops, setup_error="WCS orientation is invalid"), None))
+                            lambda **_: (_cam_with(ops, setup_error="WCS orientation is invalid"),
+                                         None))
         sig, _ = ccom.live_readiness()
         assert sig["setups_errored"] == 1
         assert sig["programs_errored"] == 0
@@ -219,7 +217,7 @@ class TestLiveReadiness:
         # a faulted NC PROGRAM (no post config / no ops) blocks posting - surfaced as programs_errored.
         ops = [_op(0)]
         progs = [_ncp("Main", error="No post configuration selected")]
-        monkeypatch.setattr(ccom, "get_cam", lambda: (_cam_with(ops, programs=progs), None))
+        monkeypatch.setattr(ccom, "get_cam", lambda **_:(_cam_with(ops, programs=progs), None))
         sig, _ = ccom.live_readiness()
         assert sig["programs_errored"] == 1
         assert sig["samples"]["program"]["name"] == "Main"
@@ -228,14 +226,18 @@ class TestLiveReadiness:
     def test_clean_job_is_ready(self, monkeypatch):
         ccom = load_tool("_cam_common")
         monkeypatch.setattr(ccom, "get_cam",
-                            lambda: (_cam_with([_op(0), _op(0)], programs=[_ncp("Main")]), None))
+                            lambda **_: (_cam_with([_op(0), _op(0)], programs=[_ncp("Main")]),
+                                         None))
         sig, _ = ccom.live_readiness()
         assert sig["setups_errored"] == 0 and sig["programs_errored"] == 0
         assert sig["samples"]["op"] is None
-        assert "ready to post" in sig["readiness"]
+        assert sig["setups_blocked"] == []
+        # the whole sentence, not a substring: the blocked verdict CONTAINS "ready to post" inside
+        # "'ready to post' is NOT established", so a substring check passes on a blocked job too.
+        assert sig["readiness"] == "2 of 2 active ops valid - ready to post."
 
     def test_cam_unavailable_returns_error(self, monkeypatch):
         ccom = load_tool("_cam_common")
-        monkeypatch.setattr(ccom, "get_cam", lambda: (None, "no CAM"))
+        monkeypatch.setattr(ccom, "get_cam", lambda **_:(None, "no CAM"))
         sig, err = ccom.live_readiness()
         assert sig is None and err == "no CAM"

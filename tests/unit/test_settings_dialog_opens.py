@@ -360,6 +360,7 @@ class TestTheDialogOpens:
         monkeypatch.setattr(adsk.core, 'BoolValueCommandInput', Bool, raising=False)
         monkeypatch.setattr(adsk.core, 'DropDownCommandInput', type('DD', (), {}), raising=False)
         monkeypatch.setattr(adsk.core, 'StringValueCommandInput', type('SV', (), {}), raising=False)
+        monkeypatch.setattr(adsk.core, 'IntegerSpinnerCommandInput', type('IS', (), {}), raising=False)
         inputs = FakeInputs()
         addin.entry.command_created(FakeArgs(inputs))
         input_id = next(i for i, (m, k) in addin.entry._input_map.items()

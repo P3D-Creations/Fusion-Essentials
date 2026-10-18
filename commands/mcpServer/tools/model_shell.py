@@ -5,54 +5,31 @@
 
   model_shell -> hollow a solid body to a wall thickness, optionally opening it by removing faces.
                  WRITES.
-
-The face(s) to remove and the body to shell go into ONE input collection (createInput's contract):
-when faces are passed the owning body is implied, so the body is NOT added alongside them.
 """
 
 import adsk.core
 import adsk.fusion
 
 from ..mcp_primitives.tool import Tool
-from ..mcp_primitives.item import Item
+from ..mcp_primitives.item import Item, Verification
 from ..mcp_primitives.registry import register
 from ._common import error, ok, safe, target_component
 from . import _common
+from . import _geom
 from . import _inputs
 from . import _outputs
 
 app = adsk.core.Application.get()
 
-# Face-handle list: the faces to OPEN the shell on (omit = a fully closed hollow shell).
-_REMOVE_FACES = _inputs.GeometryHandleList("remove_faces", require="face", required=False,
-    description="Faces to remove (open the shell on these); omit for a closed hollow shell.")
-# Body to hollow: a find_geometry handle (precise) OR a name; omit = most-recent solid body.
+_REMOVE_FACES = _inputs.GeometryHandleList("remove_faces", require="face", required=False)
 _BODY = _inputs.BodyRef("body_name", kind="solid", required=False,
-    description="Solid body to hollow (a handle or name; omit = most recent). Ignored when remove_faces is given.")
-_THICKNESS = _inputs.Distance("thickness", allow_zero=False, allow_negative=False, required=True,
-    description="Wall thickness in 'units'.")
-_DIRECTION = _inputs.Choice("direction", ["inside", "outside", "both"], default="inside",
-    description="Which way the wall is offset from the original surface.")
+    description="Omit for the most recent.")
+_THICKNESS = _inputs.Distance("thickness", allow_zero=False, allow_negative=False, required=True)
+_DIRECTION = _inputs.Choice("direction", ["inside", "outside", "both"], default="inside")
 
-# What this tool RETURNS (declared once; drives the PRODUCES: prose + the assert-present contract test).
 RETURNS = [
     _outputs.ReturnsName("feature", of="shell feature"),
 ]
-
-
-def _resolve_body(comp, body_name):
-    """Resolve the body to hollow when no faces are removed. A given value (a find_geometry handle OR a
-    name) resolves through BodyRef (kind-checked solid, precise error). Empty = the most-recent body in
-    the active component. Returns (body, error)."""
-    if body_name in (None, "", []):
-        bodies = safe(lambda: comp.bRepBodies)
-        n = safe(lambda: bodies.count, 0) if bodies else 0
-        body = bodies.item(n - 1) if n else None
-        if not body:
-            return None, ("No body in the active component to shell. Model one first, or pass "
-                          "'remove_faces' = face handles from find_geometry.")
-        return body, None
-    return _BODY.resolve(body_name)
 
 
 def handler(body_name: str = "", thickness: float = 1.0, units: str = "mm",
@@ -68,9 +45,9 @@ def handler(body_name: str = "", thickness: float = 1.0, units: str = "mm",
     if derr:
         return error(derr)
 
-    design = _common.design()
-    if not design:
-        return error("No active design. Create or open a document first (see doc_new).")
+    design, design_refusal = _common.require_design()
+    if design_refusal is not None:
+        return design_refusal
     comp = target_component(design)
 
     # Build the input collection: faces to remove imply their owning body (do NOT add the body too);
@@ -85,15 +62,18 @@ def handler(body_name: str = "", thickness: float = 1.0, units: str = "mm",
         body = safe(lambda: faces[0].body)
         removed_faces = coll.count
     else:
-        body, berr = _resolve_body(comp, body_name)
+        body, berr = _common.resolve_body_or_recent(
+            _BODY, comp, body_name,
+            "No body in the active component to shell. Model one first, or pass 'remove_faces' = "
+            "face handles from find_geometry.")
         if berr:
             return error(berr)
         coll.add(body)
         removed_faces = 0
 
     body_label = safe(lambda: body.name) if body else None
-    # Pre-mutation read-back: shelling hollows the body, so its volume drops (and face count rises).
-    vol_before = safe(lambda: body.volume, None) if body else None
+    # Record volume and topology before mutation; shell direction changes the volume invariant.
+    vol_before = _common.measured(lambda: _geom.signed_volume(body), places=12) if body else None
     faces_before = safe(lambda: body.faces.count, None) if body else None
 
     # isTangentChain=False so exactly the passed faces are removed (no tangent-face propagation).
@@ -105,35 +85,50 @@ def handler(body_name: str = "", thickness: float = 1.0, units: str = "mm",
         shell_input.outsideThickness = adsk.core.ValueInput.createByReal(outside_t)
         feature = comp.features.shellFeatures.add(shell_input)
     except Exception as e:
-        return error(f"Shell failed: {e}. (The thickness may be too large for the geometry, or the "
-                     "removed faces span more than one body - try a smaller thickness.)")
+        # The platform's own text is the only cause that was read - nothing here measures the
+        # thickness against the geometry or which bodies the removed faces span.
+        return error(f"Shell failed: {e}")
     if not feature:
-        return error("Shell returned no feature (the body could not be hollowed at this thickness).")
+        return error(_common.no_feature_error(
+            design, "Shell", "(The body could not be hollowed at this thickness.)"))
 
     # Post-mutation read-back: prove the body was actually hollowed rather than trust the API's success.
-    vol_after = safe(lambda: body.volume, None) if body else None
+    vol_after = _common.measured(lambda: _geom.signed_volume(body), places=12) if body else None
     faces_after = safe(lambda: body.faces.count, None) if body else None
     is_solid = safe(lambda: body.isSolid, None) if body else None
 
-    changed = None
-    if isinstance(vol_before, (int, float)) and isinstance(vol_after, (int, float)):
-        changed = vol_after < vol_before - 1e-9
-    elif isinstance(faces_before, int) and isinstance(faces_after, int):
-        changed = faces_after != faces_before
-    if changed is False:
-        # A no-op that the API still reported as success - surface it as failure, never a false ok.
-        return error(f"Shell reported success but body '{body_label}' is unchanged (volume and face "
-                     "count identical). The thickness is likely too large for the geometry - try a "
-                     "smaller value.")
+    # Outward walls can increase, decrease, or preserve the original solid's volume.
+    changes = []
+    wrong_direction = False
+    if vol_before is not None and vol_after is not None:
+        delta = vol_after - vol_before
+        wrong_direction = dir_key == "inside" and delta > _common.NO_VOLUME_CHANGE_CM3
+        changes.append(delta < -_common.NO_VOLUME_CHANGE_CM3 if dir_key == "inside"
+                       else abs(delta) > _common.NO_VOLUME_CHANGE_CM3)
+    if isinstance(faces_before, int) and isinstance(faces_after, int):
+        changes.append(faces_after != faces_before)
+    obs_inside = _common.measured(lambda: feature.insideThickness.value, places=12)
+    obs_outside = _common.measured(lambda: feature.outsideThickness.value, places=12)
+    def _thickness_matches(observed, requested):
+        if requested > 0.0:
+            return observed is not None and abs(observed - requested) <= 1e-9
+        return observed is None or abs(observed) <= 1e-9
 
-    result_bodies = []
-    fbodies = safe(lambda: feature.bodies)
-    for i in range(safe(lambda: fbodies.count, 0) if fbodies else 0):
-        result_bodies.append(safe(lambda i=i: fbodies.item(i).name))
+    thickness_matches = (_thickness_matches(obs_inside, inside_t)
+                         and _thickness_matches(obs_outside, outside_t))
+    if not any(changes) or not thickness_matches or wrong_direction:
+        observations = []
+        if vol_before is not None and vol_after is not None:
+            observations.append(f"volume {vol_before:.6g} -> {vol_after:.6g} cm3")
+        if isinstance(faces_before, int) and isinstance(faces_after, int):
+            observations.append(f"faces {faces_before} -> {faces_after}")
+        observations.append(f"inside/outside thickness {obs_inside}/{obs_outside} cm")
+        return error(f"Shell returned feature '{safe(lambda: feature.name)}' on '{body_label}', "
+                     f"but its effect is unverified: {', '.join(observations)}. Nothing was rolled "
+                     "back. Inspect the retained feature with model_inspect and view_section "
+                     "before retrying.")
 
-    # Observed thicknesses read back off the feature's ModelParameters (cm -> display units).
-    obs_inside = safe(lambda: feature.insideThickness.value, None)
-    obs_outside = safe(lambda: feature.outsideThickness.value, None)
+    result_bodies = [f["name"] for f in _common.body_facts(_common.result_bodies(feature))]
 
     payload = {
         "shelled": True,
@@ -159,12 +154,7 @@ def handler(body_name: str = "", thickness: float = 1.0, units: str = "mm",
 
 
 TOOL_DESCRIPTION = (
-    "Hollow a solid body into a thin-walled shell (Fusion's Shell feature). Give 'body_name' (a body "
-    "handle or name; omit = most recent solid body) to hollow it into a CLOSED shell, OR pass "
-    "'remove_faces' = face handles from find_geometry to OPEN the shell on those faces (the body is "
-    "then implied by the faces). 'thickness' is the wall thickness in 'units' (mm default); "
-    "'direction' offsets the wall from the original surface. WRITES to the design. Pair with "
-    "view_section or view_screenshot to inspect the resulting wall.\n"
+    "Hollow a solid; 'remove_faces' opens the shell.\n"
     + _outputs.produces_block(RETURNS)
 )
 
@@ -177,7 +167,13 @@ shell_tool = (
     .add_input_property(*_DIRECTION.as_property())
     .strict_schema()
 )
-shell_item = Item.create_tool_item(tool=shell_tool, write="write", handler=handler, run_on_main_thread=True)
+shell_item = Item.create_tool_item(
+    tool=shell_tool, write="write", handler=handler, run_on_main_thread=True,
+    verification=Verification(
+        kind="inline",
+        rung="geometry",
+        evidence_test="tests/unit/test_model_shell.py::TestHonesty"
+                      "::test_unchanged_body_reports_error_not_ok"))
 
 
 def register_tool():

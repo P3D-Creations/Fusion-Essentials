@@ -1,383 +1,758 @@
-"""Unit tests for ``cam_generate.py`` — launch/poll toolpath generation.
+"""Unit tests for ``cam_generate.py`` - launching toolpath generation.
 
-``_live_op_tally`` is already pinned in test_tier2_misc.py. This file covers the rest of the real
-logic (no live Fusion): ``_find_target`` (setup/folder/operation classification + not-found),
-``_collect_op_health`` (warning/error collection and the EMPTY-toolpath text derivation), and the two
-handlers' branching — generate's skip-valid short-circuit and target-not-found, and status's
-handle/'latest' resolution, the unknown-handle guard, the pump-budget clamp, the "nothing generating
-but out-of-date remain" stall warning, and the NO-HANDLE live-poll path (document + by-name target)
-that reports an inline/UI generation with no cam_generate handle.
+Covers the launch's real logic (no live Fusion): target resolution through the shared
+``_cam_common.resolve_cam_node`` (setup/folder classification, the duplicate-name refusal,
+not-found), the skip-valid short-circuit, the scope walk behind operations_to_generate, and the
+entitlement pre-flight that launches around an operation reading isGenerationAllowed false. The
+status read this launch hands completion to is pinned in test_cam_get_status.py.
 """
 
-import json
+import ast
 from types import SimpleNamespace
 
-from conftest import load_tool, _NamedCollection
+import pytest
+
+
+from conftest import FakeApplication, FakeFusionDocument, FakeProducts, load_tool, make_cam
+from conftest import FakeSetup as SharedSetup, FakeCAMFolder as SharedFolder, FakeOperation as SharedOp
 
 gen = load_tool("cam_generate")
+st = load_tool("cam_get_status")
+
+# The generation registry lives in _cam_common - the ONE home the launch registers into and the
+# status read polls; these names are that same object.
+_GENERATIONS = gen._cam_common._GENERATIONS
+_HANDLE_SEQ = gen._cam_common._HANDLE_SEQ
 
 
-def _payload(result):
-    assert result["isError"] is False, result
-    return json.loads(result["content"][0]["text"])
+from conftest import payload as _payload
 
 
-# ── _find_target: classify a name as setup / folder / operation ─────────────────────────────────────
+# ── target resolution (via the shared _cam_common.resolve_cam_node) ─────────────────────────────────
 
-class _FakeCAM:
-    def __init__(self, setups):
-        s = list(setups)
-        self.setups = SimpleNamespace(count=len(s), item=lambda i: s[i])
-        self.generate_calls = []
+def _FakeCAM(setups, machining_times=None, check_validity=None):
+    """A CAM product that RECORDS its launches: generate_calls holds ('target', obj) / ('all',
+    skip_valid) in order. The machining-time answer is the shared one, borrowed not re-rolled."""
+    cam = make_cam(*setups, machining_times=machining_times, check_validity=check_validity)
+    cam.generate_calls = []
 
-    def generateToolpath(self, tgt):
-        self.generate_calls.append(("target", tgt))
+    def generate_toolpath(tgt):
+        cam.generate_calls.append(("target", tgt))
         return SimpleNamespace(numberOfOperations=1)
 
-    def generateAllToolpaths(self, skip_valid):
-        self.generate_calls.append(("all", skip_valid))
+    def generate_all(skip_valid):
+        cam.generate_calls.append(("all", skip_valid))
         return SimpleNamespace(numberOfOperations=3)
+
+    cam.generateToolpath = generate_toolpath
+    cam.generateAllToolpaths = generate_all
+    return cam
 
 
 def _setup(name, ops=()):
-    return SimpleNamespace(name=name, allOperations=_NamedCollection(ops))
+    """A setup as the launch walks it. No machine member is set: cam_generate's blocked list is the
+    entitlement one (isGenerationAllowed), and it never reads Setup.machine."""
+    return SharedSetup(name, ops=ops)
 
 
-class TestFindTarget:
-    def test_matches_setup_by_name_ci(self, monkeypatch):
-        cam = _FakeCAM([_setup("Roughing")])
-        # CAMFolder/Operation casts only matter for ops; here the name matches the SETUP first.
-        tgt, kind = gen._find_target(cam, "roughing")
-        assert kind == "setup" and tgt.name == "Roughing"
-
-    def test_matches_operation(self, monkeypatch):
-        op = SimpleNamespace(name="Face1")
-        cam = _FakeCAM([_setup("S", [op])])
-        import adsk.cam
-        monkeypatch.setattr(adsk.cam.CAMFolder, "cast", staticmethod(lambda x: None))   # not a folder
-        monkeypatch.setattr(adsk.cam.Operation, "cast", staticmethod(lambda x: x))      # is an operation
-        tgt, kind = gen._find_target(cam, "face1")
-        assert kind == "operation" and tgt is op
-
-    def test_matches_folder(self, monkeypatch):
-        folder = SimpleNamespace(name="Drilling")
-        cam = _FakeCAM([_setup("S", [folder])])
-        import adsk.cam
-        monkeypatch.setattr(adsk.cam.CAMFolder, "cast", staticmethod(lambda x: x))      # IS a folder
-        monkeypatch.setattr(adsk.cam.Operation, "cast", staticmethod(lambda x: None))
-        tgt, kind = gen._find_target(cam, "drilling")
-        assert kind == "folder"
-
-    def test_unknown_name_returns_none(self, monkeypatch):
-        cam = _FakeCAM([_setup("S", [SimpleNamespace(name="Face1")])])
-        import adsk.cam
-        monkeypatch.setattr(adsk.cam.CAMFolder, "cast", staticmethod(lambda x: None))
-        monkeypatch.setattr(adsk.cam.Operation, "cast", staticmethod(lambda x: x))
-        assert gen._find_target(cam, "Ghost") == (None, None)
-
-    def test_empty_name_returns_none(self):
-        cam = _FakeCAM([_setup("S")])
-        assert gen._find_target(cam, "") == (None, None)
+@pytest.fixture
+def empty_path_cam(monkeypatch):
+    op = SharedOp("EmptyContour", has_toolpath=False, valid=True, operation_state=0)
+    cam = _FakeCAM([_setup("EmptySetup", [op])])
+    monkeypatch.setattr(gen._cam_common, "get_cam", lambda **_: (cam, None))
+    return cam, op
 
 
-# ── _collect_op_health: warnings / errors / empty derivation ────────────────────────────────────────
-
-def _op(name, warning=None, error=None):
-    return SimpleNamespace(
-        name=name,
-        hasWarning=warning is not None, warning=warning or "",
-        hasError=error is not None, error=error or "",
-    )
-
-
-def _cam_with_ops(ops):
-    setup = SimpleNamespace(allOperations=_NamedCollection(ops))
-    return SimpleNamespace(setups=SimpleNamespace(count=1, item=lambda i: setup))
+def test_the_empty_path_remedy_actually_launches_generation(empty_path_cam):
+    cam, op = empty_path_cam
+    assert gen._cam_common.is_empty_toolpath(gen._cam_common.op_state_facts(op, cam))
+    remedy = gen._cam_common.EMPTY_TOOLPATH_REMEDY.split(")", 1)[0] + ")"
+    call = ast.parse(remedy.replace("<op>", repr(op.name)).replace("false", "False"), mode="eval").body
+    args = {kw.arg: ast.literal_eval(kw.value) for kw in call.keywords}
+    out = _payload(gen.handler(**args))
+    assert out["launched"] is True and cam.generate_calls == [("target", op)]
 
 
-class TestCollectOpHealth:
-    def _wire_cast(self, monkeypatch):
-        import adsk.cam
-        monkeypatch.setattr(adsk.cam.Operation, "cast", staticmethod(lambda x: x))
+class TestTargetResolution:
+    """cam_generate's 'target' resolves through the shared _cam_common resolver - pin the
+    classification, the folder reachability, and THE contract fix: a duplicated operation name is
+    refused at this entry point, never first-matched."""
 
-    def test_warnings_and_errors_separated(self, monkeypatch):
-        self._wire_cast(monkeypatch)
-        ops = [_op("a", warning="Spindle too fast"), _op("b", error="bad geometry"), _op("c")]
-        monkeypatch.setattr(gen._cam_common, "get_cam", lambda: (_cam_with_ops(ops), None))
-        out = gen._collect_op_health()
-        assert out["warnings"] == [{"name": "a", "warning": "Spindle too fast"}]
-        assert out["errors"] == [{"name": "b", "error": "bad geometry"}]
+    def _install(self, monkeypatch, setups):
+        cam = _FakeCAM(setups)
+        monkeypatch.setattr(gen._cam_common, "get_cam", lambda **_:(cam, None))
+        return cam
 
-    def test_empty_toolpath_derived_from_warning_text(self, monkeypatch):
-        self._wire_cast(monkeypatch)
-        ops = [_op("face", warning="The toolpath is empty.")]
-        monkeypatch.setattr(gen._cam_common, "get_cam", lambda: (_cam_with_ops(ops), None))
-        out = gen._collect_op_health()
-        # surfaces in BOTH warnings and the convenience 'empty' list
-        assert out["empty"] == ["face"]
-        assert out["warnings"][0]["name"] == "face"
+    def test_setup_target_launches_scoped_generation_ci(self, monkeypatch):
+        setup = SharedSetup("Roughing", ops=[SharedOp("Face1", operation_state=1)])
+        cam = self._install(monkeypatch, [setup])
+        out = _payload(gen.handler(target="roughing"))   # case-insensitive exact
+        assert out["launched"] is True
+        assert cam.generate_calls == [("target", setup)]
+        assert out["target"] == "setup 'roughing'"
 
-    def test_warning_text_stripped(self, monkeypatch):
-        self._wire_cast(monkeypatch)
-        ops = [_op("a", warning="  padded  ")]
-        monkeypatch.setattr(gen._cam_common, "get_cam", lambda: (_cam_with_ops(ops), None))
-        out = gen._collect_op_health()
-        assert out["warnings"][0]["warning"] == "padded"
+    def test_scoped_launch_records_the_resolved_target_name(self, monkeypatch):
+        # The handle carries the RAW resolved name (not just the display description), because the
+        # status read settles completion on that target's OWN operations - see _handle_scope_state.
+        _GENERATIONS.clear()
+        setup = SharedSetup("Roughing", ops=[SharedOp("Face1", operation_state=1)])
+        self._install(monkeypatch, [setup])
+        out = _payload(gen.handler(target="roughing"))
+        entry = _GENERATIONS[out["handle"]]
+        assert entry["target_name"] == "Roughing" and entry["scope"] == "setup"
+
+    def test_document_launch_records_no_target_name(self, monkeypatch):
+        _GENERATIONS.clear()
+        self._install(monkeypatch, [SharedSetup("S", ops=[SharedOp("Face1", operation_state=1)])])
+        out = _payload(gen.handler(target=""))
+        entry = _GENERATIONS[out["handle"]]
+        assert entry["target_name"] == "" and entry["scope"] == "document"
+
+    def test_folder_target_resolves_via_explicit_folder_walk(self, monkeypatch):
+        # setup.allOperations DROPS folder containers (live-verified), so a folder target is only
+        # reachable through the shared walk's explicit .folders recursion.
+        folder = SharedFolder("Drilling", ops=[SharedOp("D1", operation_state=1)])
+        setup = SharedSetup("S", folders=[folder])
+        cam = self._install(monkeypatch, [setup])
+        out = _payload(gen.handler(target="Drilling", skip_valid=False))
+        assert out["launched"] is True
+        assert cam.generate_calls == [("target", folder)]
+        assert out["target"] == "folder 'Drilling'"
+
+    def test_duplicate_op_name_across_setups_is_refused(self, monkeypatch):
+        # "Drill1" exists in TWO setups - generating by that name must REFUSE with both setup
+        # paths and launch NOTHING, never regenerate whichever op the walk met first.
+        cam = self._install(monkeypatch, [SharedSetup("Setup1", ops=[SharedOp("Drill1")]),
+                                          SharedSetup("Setup2", ops=[SharedOp("Drill1")])])
+        res = gen.handler(target="Drill1", skip_valid=False)
+        assert res["isError"] is True and "ambiguous" in res["message"].lower()
+        assert "Setup1 / Drill1" in res["message"] and "Setup2 / Drill1" in res["message"]
+        assert cam.generate_calls == []                      # nothing was launched
 
 
 # ── generate_handler: scope selection + skip-valid short-circuit ────────────────────────────────────
 
 class TestGenerateHandler:
     def test_whole_document_calls_generate_all(self, monkeypatch):
-        cam = _FakeCAM([_setup("S")])
-        monkeypatch.setattr(gen._cam_common, "get_cam", lambda: (cam, None))
-        out = _payload(gen.generate_handler(target=""))
+        # the setup carries an out-of-date operation: a scope with nothing to build is the
+        # skipped payload, not a launch, so a launch test needs something in scope.
+        cam = _FakeCAM([_setup("S", [SharedOp("Face1", operation_state=1)])])
+        monkeypatch.setattr(gen._cam_common, "get_cam", lambda **_:(cam, None))
+        out = _payload(gen.handler(target=""))
         assert out["launched"] is True
         assert cam.generate_calls[0][0] == "all"
 
     def test_target_not_found_errors(self, monkeypatch):
-        cam = _FakeCAM([_setup("S", [SimpleNamespace(name="Face1")])])
+        cam = _FakeCAM([_setup("S", [SharedOp("Face1")])])
         import adsk.cam
         monkeypatch.setattr(adsk.cam.CAMFolder, "cast", staticmethod(lambda x: None))
         monkeypatch.setattr(adsk.cam.Operation, "cast", staticmethod(lambda x: x))
-        monkeypatch.setattr(gen._cam_common, "get_cam", lambda: (cam, None))
-        res = gen.generate_handler(target="Ghost")
+        monkeypatch.setattr(gen._cam_common, "get_cam", lambda **_:(cam, None))
+        res = gen.handler(target="Ghost")
         assert res["isError"] is True and "Ghost" in res["message"]
 
     def test_skip_valid_short_circuits_already_valid_operation(self, monkeypatch):
-        op = SimpleNamespace(name="Face1", operationState=0)   # 0 = valid/up-to-date
+        op = SharedOp("Face1", operation_state=0)              # 0 = valid/up-to-date
         cam = _FakeCAM([_setup("S", [op])])
         import adsk.cam
         monkeypatch.setattr(adsk.cam.CAMFolder, "cast", staticmethod(lambda x: None))
         monkeypatch.setattr(adsk.cam.Operation, "cast", staticmethod(lambda x: x))
-        monkeypatch.setattr(gen._cam_common, "get_cam", lambda: (cam, None))
-        out = _payload(gen.generate_handler(target="Face1", skip_valid=True))
+        monkeypatch.setattr(gen._cam_common, "get_cam", lambda **_:(cam, None))
+        out = _payload(gen.handler(target="Face1", skip_valid=True))
         assert out["launched"] is False and out["skipped"] is True
         assert cam.generate_calls == []          # never launched a generation
 
     def test_skip_valid_false_forces_regen_of_valid_op(self, monkeypatch):
-        op = SimpleNamespace(name="Face1", operationState=0)
+        op = SharedOp("Face1", operation_state=0)
         cam = _FakeCAM([_setup("S", [op])])
         import adsk.cam
         monkeypatch.setattr(adsk.cam.CAMFolder, "cast", staticmethod(lambda x: None))
         monkeypatch.setattr(adsk.cam.Operation, "cast", staticmethod(lambda x: x))
-        monkeypatch.setattr(gen._cam_common, "get_cam", lambda: (cam, None))
-        out = _payload(gen.generate_handler(target="Face1", skip_valid=False))
+        monkeypatch.setattr(gen._cam_common, "get_cam", lambda **_:(cam, None))
+        out = _payload(gen.handler(target="Face1", skip_valid=False))
         assert out["launched"] is True
         assert cam.generate_calls[0][0] == "target"
 
+    def test_skip_valid_never_passes_over_a_nonfinite_toolpath(self, monkeypatch):
+        # THE BITE, at the SINGLE-OPERATION short-circuit (the walk's own gate is pinned in
+        # TestEntitlementPreflight): it reads operationState IsValid with a toolpath, so without
+        # this gate the arm calls it already valid and skips the operation the verdict sends here.
+        op = SharedOp("Groove1", operation_state=0)
+        cam = _FakeCAM([_setup("S", [op])], machining_times={"Groove1": 9223372036854.775})
+        import adsk.cam
+        monkeypatch.setattr(adsk.cam.CAMFolder, "cast", staticmethod(lambda x: None))
+        monkeypatch.setattr(adsk.cam.Operation, "cast", staticmethod(lambda x: x))
+        monkeypatch.setattr(gen._cam_common, "get_cam", lambda **_:(cam, None))
+        out = _payload(gen.handler(target="Groove1", skip_valid=True))
+        assert out["launched"] is True and cam.generate_calls[0][0] == "target"
+        assert out["launch_reasons"] == {"nonfinite": 1}
+        assert out["launched_operations"] == [{"operation": "Groove1", "reason": "nonfinite"}]
+        assert "launch_reasons tallies why" in out["note"]
 
-# ── status_handler: guards, handle resolution, clamp, stall warning ─────────────────────────────────
-
-class TestStatusHandler:
-    def setup_method(self):
-        gen._GENERATIONS.clear()
-        gen._HANDLE_SEQ[0] = 0
-
-    def test_unknown_handle_lists_active(self):
-        gen._GENERATIONS["gen1"] = {"future": SimpleNamespace(isGenerationCompleted=True),
-                                    "target": "t", "started_at": 0, "total": 1}
-        res = gen.status_handler(handle="gen99")
-        assert res["isError"] is True and "gen1" in res["message"]
-
-    def _completed_entry(self):
-        # numberOfCompleted is pass-through data, not a completion signal - live it reads 0 even
-        # when isGenerationCompleted is True (cam-generate-future in tests/live/VERIFIED_API_FACTS.md).
-        return {"future": SimpleNamespace(isGenerationCompleted=True, numberOfOperations=2,
-                                          numberOfCompleted=2),
-                "target": "all setups", "started_at": 0.0, "total": 2}
-
-    # status_handler now DELEGATES CAM health to _cam_common.live_readiness (the single source) - tests
-    # patch that seam (gen._cam_common.live_readiness -> (signal, None)) instead of a local tally.
-    def _states(self, **kw):
-        base = {"valid": 0, "out_of_date": 0, "errored": 0, "generating": 0, "suppressed": 0,
-                "total": 0, "active": None, "setups_errored": 0, "programs_errored": 0,
-                "readiness": "", "samples": {"op": None, "setup": None, "program": None}}
-        base.update(kw)
-        return base
-
-    def _readiness(self, **kw):
-        base = self._states(**kw)
-        return lambda: (base, None)
-
-    def test_latest_resolves_to_last_handle(self, monkeypatch):
-        gen._GENERATIONS["gen1"] = self._completed_entry()
-        gen._GENERATIONS["gen2"] = self._completed_entry()
-        gen._HANDLE_SEQ[0] = 2
-        monkeypatch.setattr(gen._cam_common, "live_readiness", self._readiness(readiness="ready to post."))
-        monkeypatch.setattr(gen, "_collect_op_health",
-                            lambda: {"warnings": [], "errors": [], "empty": []})
-        out = _payload(gen.status_handler(handle="latest", pump_seconds=0))
-        assert out["handle"] == "gen2" and out["completed"] is True
-
-    def test_stall_warning_when_nothing_generating_but_ood_remains(self, monkeypatch):
-        gen._GENERATIONS["gen1"] = {
-            "future": SimpleNamespace(isGenerationCompleted=False, numberOfOperations=2,
-                                      numberOfCompleted=0),
-            "target": "all setups", "started_at": 0.0, "total": 2}
-        gen._HANDLE_SEQ[0] = 1
-        monkeypatch.setattr(gen._cam_common, "live_readiness",
-                            self._readiness(out_of_date=2, generating=0, total=2,
-                                            readiness="0 of 2 active ops valid - run cam_generate to finish the rest."))
-        out = _payload(gen.status_handler(handle="gen1", pump_seconds=0))
-        assert out["completed"] is False
-        assert "WARNING" in out["note"]
-
-    def test_errored_op_surfaced_while_still_generating(self, monkeypatch):
-        # THE refinement: an errored op (hasError) will NEVER finish, so a still-generating poll must
-        # flag it NOW (the BLOCKER readiness + one sample + a pointer to cam_get), not wait for a
-        # completion that can't come. The verdict comes from _cam_common.live_readiness (one source).
-        gen._GENERATIONS["gen1"] = {
-            "future": SimpleNamespace(isGenerationCompleted=False, numberOfOperations=3,
-                                      numberOfCompleted=0),
-            "target": "all setups", "started_at": 0.0, "total": 3}
-        gen._HANDLE_SEQ[0] = 1
-        monkeypatch.setattr(gen._cam_common, "live_readiness",
-                            self._readiness(errored=1, generating=2, total=3,
-                                            readiness="BLOCKER: 1 operation(s) have errors - the job will not post until fixed.",
-                                            samples={"op": {"name": "Rough to Model Top",
-                                                            "error": "Top height must not be below the bottom height"},
-                                                     "setup": None, "program": None}))
-        out = _payload(gen.status_handler(handle="gen1", pump_seconds=0))
-        assert out["completed"] is False
-        assert out["live_states"]["errored"] == 1
-        # the note carries the BLOCKER verdict, the sample op, and points at the deeper read
-        assert "BLOCKER" in out["note"]
-        assert "Rough to Model Top" in out["note"]
-        assert "will NOT complete" in out["note"]
-        assert "cam_get(include=['operations'])" in out["note"]
-
-    def test_setup_error_blocks_via_readiness(self, monkeypatch):
-        # a faulted SETUP is in the BLOCKER readiness from live_readiness - status surfaces it + stops.
-        gen._GENERATIONS["gen1"] = {
-            "future": SimpleNamespace(isGenerationCompleted=False, numberOfOperations=2,
-                                      numberOfCompleted=0),
-            "target": "all setups", "started_at": 0.0, "total": 2}
-        gen._HANDLE_SEQ[0] = 1
-        monkeypatch.setattr(gen._cam_common, "live_readiness",
-                            self._readiness(valid=1, out_of_date=1, generating=1, total=2, setups_errored=1,
-                                            readiness="BLOCKER: 1 setup(s) have errors - the job will not post until fixed.",
-                                            samples={"op": None, "program": None,
-                                                     "setup": {"name": "Op1", "error": "WCS orientation is invalid"}}))
-        out = _payload(gen.status_handler(handle="gen1", pump_seconds=0))
-        assert "BLOCKER" in out["note"]
-        assert "Op1" in out["note"]
-        assert "will NOT complete" in out["note"]
-
-    def test_pump_budget_is_clamped(self, monkeypatch):
-        # a huge pump_seconds must be clamped to <=10; with a completed future no pumping happens.
-        gen._GENERATIONS["gen1"] = self._completed_entry()
-        gen._HANDLE_SEQ[0] = 1
-        monkeypatch.setattr(gen._cam_common, "live_readiness", self._readiness(readiness="ready to post."))
-        monkeypatch.setattr(gen, "_collect_op_health",
-                            lambda: {"warnings": [], "errors": [], "empty": []})
-        out = _payload(gen.status_handler(handle="gen1", pump_seconds=9999))
-        # completed already -> no pumping loop entered, pumped stays 0
-        assert out["pumped_seconds"] == 0.0
-
-
-# ── status_handler live-poll path: NO cam_generate handle (inline / UI generation) ──────────────────
-
-def _live_op(name, state=0, generating=False, error=False):
-    return SimpleNamespace(name=name, operationState=state, isGenerating=generating,
-                           hasError=error, error="broken" if error else "")
-
-
-class TestStatusLivePoll:
-    def setup_method(self):
-        gen._GENERATIONS.clear()
-        gen._HANDLE_SEQ[0] = 0
-
-    def _states(self, **kw):
-        return TestStatusHandler._states(TestStatusHandler(), **kw)
-
-    def _readiness(self, **kw):
-        return TestStatusHandler._readiness(TestStatusHandler(), **kw)
-
-    # An op generated INLINE (cam_create_operation(generate=true), cam_select_geometry, or the UI) has
-    # no cam_generate handle. Polling with NO handle must report its live generation state, not refuse
-    # for lack of a launched generation.
-    def test_no_handle_reports_inline_generation(self, monkeypatch):
-        monkeypatch.setattr(gen._cam_common, "get_cam", lambda: (object(), None))
-        monkeypatch.setattr(gen._cam_common, "live_readiness",
-                            self._readiness(generating=1, out_of_date=1, total=2,
-                                            readiness="0 of 2 active ops valid - run cam_generate to finish the rest."))
-        out = _payload(gen.status_handler(pump_seconds=0))     # no handle, no generations registered
-        assert out["handle"] is None                            # no self-minted handle
-        assert out["target"] == "document"
-        assert out["completed"] is False
-        assert out["live_states"]["generating"] == 1
-
-    def test_document_completed_only_when_nothing_generating(self, monkeypatch):
-        monkeypatch.setattr(gen._cam_common, "get_cam", lambda: (object(), None))
-        monkeypatch.setattr(gen._cam_common, "live_readiness",
-                            self._readiness(valid=3, generating=0, total=3,
-                                            readiness="3 of 3 active ops valid - ready to post."))
-        monkeypatch.setattr(gen, "_collect_op_health",
-                            lambda: {"warnings": [], "errors": [], "empty": []})
-        out = _payload(gen.status_handler(pump_seconds=0))
-        assert out["completed"] is True and out["handle"] is None
-
-    def test_live_errored_op_flagged_not_generating_forever(self, monkeypatch):
-        # an errored op will NEVER finish - a still-generating live poll must flag the BLOCKER now, not
-        # report it as generating forever.
-        monkeypatch.setattr(gen._cam_common, "get_cam", lambda: (object(), None))
-        monkeypatch.setattr(gen._cam_common, "live_readiness",
-                            self._readiness(errored=1, generating=1, total=2,
-                                            readiness="BLOCKER: 1 operation(s) have errors - the job will not post until fixed.",
-                                            samples={"op": {"name": "Bad Op", "error": "broken"},
-                                                     "setup": None, "program": None}))
-        out = _payload(gen.status_handler(pump_seconds=0))
-        assert out["completed"] is False
-        assert "BLOCKER" in out["note"] and "will NOT complete" in out["note"]
-        assert "Bad Op" in out["note"]
-
-    def test_target_by_name_reports_that_setups_state(self, monkeypatch):
+    def test_the_document_sweep_names_the_nonfinite_op_it_does_not_cover(self, monkeypatch):
+        # MEASURED: generateAllToolpaths(true) regenerated the out-of-date operation and left the
+        # nonfinite one untouched - state, machining time and distances unchanged after. Counting
+        # it as launched would report a regeneration this call did not get.
+        _GENERATIONS.clear()
+        cam = _FakeCAM([_setup("S", [SharedOp("Stale1", operation_state=1),
+                                     SharedOp("Groove1", operation_state=0)])],
+                       machining_times={"Groove1": 9223372036854.775})
         import adsk.cam
         monkeypatch.setattr(adsk.cam.Operation, "cast", staticmethod(lambda x: x))
-        setup = _setup("Roughing", [_live_op("Op1", state=0),
-                                    _live_op("Op2", state=1, generating=True)])
-        cam = _FakeCAM([setup])
-        monkeypatch.setattr(gen._cam_common, "get_cam", lambda: (cam, None))
-        out = _payload(gen.status_handler(target="Roughing", pump_seconds=0))
-        assert "Roughing" in out["target"]
-        assert out["live_states"]["valid"] == 1
-        assert out["live_states"]["generating"] == 1
-        assert out["completed"] is False                        # Op2 still generating
+        monkeypatch.setattr(gen._cam_common, "get_cam", lambda **_:(cam, None))
+        out = _payload(gen.handler(target="", skip_valid=True))
+        assert out["launched"] is True and cam.generate_calls == [("all", True)]
+        assert out["operations_to_generate"] == 1
+        assert out["launched_operations"] == [{"operation": "Stale1", "reason": "out_of_date"}]
+        assert out["nonfinite_not_relaunched"] == ["Groove1"]
+        assert "regenerate that operation by name" in out["nonfinite_triage"]
+        assert "Triage: nonfinite_triage." in out["note"]
+        _GENERATIONS.clear()
 
-    def test_target_by_name_errored_op_is_its_own_bucket(self, monkeypatch):
-        # an errored op in a scoped walk is counted as errored (never out_of_date/generating).
+    def test_a_sweep_of_only_nonfinite_paths_launches_nothing_and_says_why(self, monkeypatch):
+        # the other side: nothing the sweep would touch, so no Future is minted and no caller is
+        # sent to poll a generation nobody started.
+        cam = _FakeCAM([_setup("S", [SharedOp("Groove1", operation_state=0)])],
+                       machining_times={"Groove1": 9223372036854.775})
         import adsk.cam
         monkeypatch.setattr(adsk.cam.Operation, "cast", staticmethod(lambda x: x))
-        setup = _setup("Finish", [_live_op("Bad", error=True), _live_op("Good", state=0)])
-        cam = _FakeCAM([setup])
-        monkeypatch.setattr(gen._cam_common, "get_cam", lambda: (cam, None))
-        out = _payload(gen.status_handler(target="Finish", pump_seconds=0))
-        assert out["live_states"]["errored"] == 1
-        assert out["live_states"]["valid"] == 1
-        assert out["completed"] is True                         # nothing generating (errored != generating)
-        assert "BLOCKER" in out["note"]
+        monkeypatch.setattr(gen._cam_common, "get_cam", lambda **_:(cam, None))
+        out = _payload(gen.handler(target="", skip_valid=True))
+        assert out["launched"] is False and out["skipped"] is True
+        assert cam.generate_calls == []
+        assert out["nonfinite_not_relaunched"] == ["Groove1"]
+        assert "1 nonfinite" in out["reason"] and "nonfinite_triage" in out["hint"]
+        assert "no operations in scope" not in out["reason"]
 
-    def test_target_not_found_errors(self, monkeypatch):
-        cam = _FakeCAM([_setup("Roughing")])
-        monkeypatch.setattr(gen._cam_common, "get_cam", lambda: (cam, None))
-        res = gen.status_handler(target="Ghost")
-        assert res["isError"] is True and "Ghost" in res["message"]
+    def test_a_scoped_launch_still_covers_the_nonfinite_op(self, monkeypatch):
+        # the boundary: generateToolpath regenerates its whole target whatever the flag says, so a
+        # SETUP target keeps it in the launch rather than stranding it.
+        _GENERATIONS.clear()
+        cam = _FakeCAM([_setup("S", [SharedOp("Groove1", operation_state=0)])],
+                       machining_times={"Groove1": 9223372036854.775})
+        import adsk.cam
+        monkeypatch.setattr(adsk.cam.CAMFolder, "cast", staticmethod(lambda x: None))
+        monkeypatch.setattr(adsk.cam.Operation, "cast", staticmethod(lambda x: x))
+        monkeypatch.setattr(gen._cam_common, "get_cam", lambda **_:(cam, None))
+        out = _payload(gen.handler(target="S", skip_valid=True))
+        assert out["operations_to_generate"] == 1
+        assert out["launched_operations"] == [{"operation": "Groove1", "reason": "nonfinite"}]
+        assert "nonfinite_not_relaunched" not in out
+        _GENERATIONS.clear()
 
-    def test_live_poll_pumps_then_returns_non_blocking(self, monkeypatch):
-        # pumps a bounded burst (calls adsk.doEvents) and RETURNS the moment nothing is generating -
-        # never sleeps to completion. Stub _scope_state so the first read is generating, the next is done.
-        monkeypatch.setattr(gen._cam_common, "get_cam", lambda: (object(), None))
-        monkeypatch.setattr(gen, "_collect_op_health",
-                            lambda: {"warnings": [], "errors": [], "empty": []})
-        pumps = {"n": 0}
-        monkeypatch.setattr(gen.adsk, "doEvents", lambda: pumps.__setitem__("n", pumps["n"] + 1),
-                            raising=False)
-        monkeypatch.setattr(gen.time, "sleep", lambda s: None)
-        seq = iter([self._states(generating=1, total=1),
-                    self._states(valid=1, generating=0, total=1,
-                                 readiness="1 of 1 active ops valid - ready to post.")])
-        monkeypatch.setattr(gen, "_scope_state", lambda cam, target: (next(seq), "document", None))
-        out = _payload(gen.status_handler(pump_seconds=5))
-        assert pumps["n"] >= 1                                   # it pumped the main-thread loop
-        assert out["completed"] is True                         # broke out as soon as generating hit 0
+    def test_a_valid_operation_whose_time_reads_is_still_skipped(self, monkeypatch):
+        # the discriminator: same state, same flags, a machining time that IS a measurement.
+        op = SharedOp("Groove1", operation_state=0)
+        cam = _FakeCAM([_setup("S", [op])], machining_times={"Groove1": 9.241742})
+        import adsk.cam
+        monkeypatch.setattr(adsk.cam.CAMFolder, "cast", staticmethod(lambda x: None))
+        monkeypatch.setattr(adsk.cam.Operation, "cast", staticmethod(lambda x: x))
+        monkeypatch.setattr(gen._cam_common, "get_cam", lambda **_:(cam, None))
+        out = _payload(gen.handler(target="Groove1", skip_valid=True))
+        assert out["skipped"] is True and cam.generate_calls == []
+
+
+# ── the launch hands completion to the status read, and claims none of its own ──────────────────
+
+
+class TestLaunchHandsOffToTheStatusRead:
+    """Generation runs in the background at its own pace once launched, so this call can only
+    report the LAUNCH. The payload therefore names the read that settles completion and mints the
+    handle that read is spent on - and asserts nothing about a toolpath being finished."""
+
+    def test_the_launch_claims_no_completion_and_names_the_poller(self, monkeypatch):
+        _GENERATIONS.clear()
+        cam = _FakeCAM([SharedSetup("S", ops=[SharedOp("Face1", operation_state=1)])])
+        monkeypatch.setattr(gen._cam_common, "get_cam", lambda **_:(cam, None))
+        out = _payload(gen.handler(target=""))
+        assert out["launched"] is True                       # the launch, and only the launch
+        assert "completed" not in out and "generated" not in out
+        assert "cam_get_status" in out["note"]               # where completion IS confirmed
+        assert out["handle"] in _GENERATIONS             # the handle that read is spent on
+
+
+class TestLaunchCountIsTheScopeWalk:
+    """operations_to_generate names the operations THIS launch covers, walked off the resolved
+    scope. The generation Future's own numberOfOperations counts some other collection (2 over a
+    six-operation turning setup, measured), so it is never what the payload publishes."""
+
+    def _install(self, monkeypatch, setups, future_count):
+        import adsk.cam
+        monkeypatch.setattr(adsk.cam.Operation, "cast", staticmethod(lambda x: x))
+        cam = _FakeCAM(setups)
+        cam.generateAllToolpaths = lambda skip_valid: SimpleNamespace(
+            numberOfOperations=future_count)
+        monkeypatch.setattr(gen._cam_common, "get_cam", lambda **_:(cam, None))
+        return cam
+
+    def _ops(self):
+        return [SharedOp("Todo1", operation_state=1), SharedOp("Todo2", operation_state=1),
+                SharedOp("Todo3", operation_state=1), SharedOp("Done", operation_state=0),
+                SharedOp("Parked", operation_state=2, suppressed=True)]
+
+    def test_the_document_count_is_the_scope_not_the_futures_number(self, monkeypatch):
+        # THE BITE: the Future counts 13 while three operations in scope are out of date - its
+        # counter is not this scope, so it is not what the payload publishes.
+        _GENERATIONS.clear()
+        self._install(monkeypatch, [SharedSetup("S", ops=self._ops())], 13)
+        out = _payload(gen.handler(target="", skip_valid=True))
+        assert out["operations_to_generate"] == 3
+        _GENERATIONS.clear()
+
+    def test_the_launch_names_each_operation_it_covers_and_why(self, monkeypatch):
+        # MEASURED: skip_valid=true launched 11 operations where 5 were new - a count alone cannot
+        # say whether the extra six were stale or the launch over-reached, so each covered operation
+        # is named beside the state it read before the launch.
+        _GENERATIONS.clear()
+        self._install(monkeypatch, [SharedSetup("S", ops=[
+            SharedOp("Stale", operation_state=1),
+            SharedOp("New", operation_state=3),
+            SharedOp("Done", operation_state=0),
+            SharedOp("Parked", operation_state=2, suppressed=True)])], 13)
+        out = _payload(gen.handler(target="", skip_valid=True))
+        assert out["launch_reasons"] == {"out_of_date": 1, "no_toolpath": 1}
+        assert out["launched_operations"] == [{"operation": "Stale", "reason": "out_of_date"},
+                                              {"operation": "New", "reason": "no_toolpath"}]
+        assert "launch_reasons tallies why" in out["note"]
+        _GENERATIONS.clear()
+
+    def test_a_forced_launch_says_the_valid_ones_were_forced(self, monkeypatch):
+        # skip_valid=false is the one way a valid operation joins a launch; a reason of
+        # 'out_of_date' over it would misdescribe the whole call.
+        _GENERATIONS.clear()
+        self._install(monkeypatch, [SharedSetup("S", ops=[
+            SharedOp("Done", operation_state=0), SharedOp("Stale", operation_state=1)])], 13)
+        out = _payload(gen.handler(target="", skip_valid=False))
+        assert out["launch_reasons"] == {"valid_forced": 1, "out_of_date": 1}
+        _GENERATIONS.clear()
+
+    def test_a_scoped_launch_says_skip_valid_was_not_applied(self, monkeypatch):
+        # MEASURED: cam.generateToolpath over a SETUP regenerated all four of its operations, two
+        # already valid, under skip_valid=true - the flag narrows the DOCUMENT sweep only. Without
+        # this the valid_forced rows read as a stale-state fault the caller would go hunting.
+        _GENERATIONS.clear()
+        self._install(monkeypatch, [SharedSetup("S", ops=[
+            SharedOp("Done", operation_state=0), SharedOp("Stale", operation_state=1)])], 13)
+        out = _payload(gen.handler(target="S", skip_valid=True))
+        assert out["skip_valid_applied"] is False
+        assert out["launch_reasons"] == {"valid_forced": 1, "out_of_date": 1}
+        assert "skip_valid was requested but NOT applied" in out["note"]
+        assert "always regenerates its whole target" in out["note"]
+        # the worst composition this tool ships: LAUNCH + REASONS + SKIP_VALID_UNUSED all armed
+        assert len(out["note"]) <= 400, len(out["note"])   # test_prose_budget.NOTE_BUDGET_CHARS
+        _GENERATIONS.clear()
+
+    def test_the_document_sweep_publishes_no_such_disclosure(self, monkeypatch):
+        # the boundary: the flag DOES narrow a document sweep, so the key would be noise there.
+        _GENERATIONS.clear()
+        self._install(monkeypatch, [SharedSetup("S", ops=self._ops())], 13)
+        out = _payload(gen.handler(target="", skip_valid=True))
+        assert "skip_valid_applied" not in out
+        assert "skip_valid was requested but NOT applied" not in out["note"]
+        _GENERATIONS.clear()
+
+    def test_the_launch_set_is_walked_after_the_validity_sync(self, monkeypatch):
+        # THE BITE: this operation reads operationState valid until get_cam's CAM.checkValidity
+        # flips it (measured), so a launch set walked before the sync would skip the one operation
+        # a model edit left stale and report nothing to generate.
+        _GENERATIONS.clear()
+        import adsk.cam
+        monkeypatch.setattr(adsk.cam.Operation, "cast", staticmethod(lambda x: x))
+        monkeypatch.setattr(gen._cam_common, "_VALIDITY_SYNCED", [True])
+        stale = SharedOp("Stale", operation_state=0)
+        cam = _FakeCAM([SharedSetup("S", ops=[stale])],
+                       check_validity=lambda: setattr(stale, "_operation_state", 1))
+        monkeypatch.setattr(gen._cam_common, "app", FakeApplication(
+            active_document=FakeFusionDocument(products=FakeProducts(cam=cam))))
+        monkeypatch.setattr(adsk.cam.CAM, "cast", lambda x: x if x is cam else None)
+        out = _payload(gen.handler(target="", skip_valid=True))
+        assert cam.check_validity_calls == [True]
+        assert out["launched"] is True and out["operations_to_generate"] == 1
+        assert out["launch_reasons"] == {"out_of_date": 1}
+        _GENERATIONS.clear()
+
+    def test_the_named_rows_are_capped_and_the_overflow_is_flagged(self, monkeypatch):
+        # A whole-document sweep can cover hundreds; a silently cut list would read as the complete
+        # set of what is being rebuilt.
+        _GENERATIONS.clear()
+        monkeypatch.setattr(gen, "_LAUNCH_ROWS_CAP", 2)
+        self._install(monkeypatch, [SharedSetup("S", ops=[
+            SharedOp(f"Op{i}", operation_state=1) for i in range(4)])], 13)
+        out = _payload(gen.handler(target="", skip_valid=True))
+        assert len(out["launched_operations"]) == 2
+        assert out["launched_operations_truncated"] is True
+        assert out["launch_reasons"] == {"out_of_date": 4}     # the tally covers every one
+        _GENERATIONS.clear()
+
+    def test_the_walk_runs_before_the_launch_that_moves_the_state_it_reads(self, monkeypatch):
+        # generateAllToolpaths marks every operation valid here. Counting after it would read the
+        # states the launch just wrote and report 0 over a launch covering three.
+        _GENERATIONS.clear()
+        ops = self._ops()
+        cam = self._install(monkeypatch, [SharedSetup("S", ops=ops)], 13)
+        plain = cam.generateAllToolpaths
+
+        def _launch_and_settle(skip_valid):
+            for op in ops:
+                op._operation_state = 0
+            return plain(skip_valid)
+
+        cam.generateAllToolpaths = _launch_and_settle
+        out = _payload(gen.handler(target="", skip_valid=True))
+        assert out["operations_to_generate"] == 3
+        _GENERATIONS.clear()
+
+    def test_a_scope_with_nothing_to_build_is_skipped_not_a_launch(self, monkeypatch):
+        # launched=true with a count of 0 sends the caller to poll a generation nobody started.
+        _GENERATIONS.clear()
+        ops = [SharedOp("Done", operation_state=0),
+               SharedOp("Parked", operation_state=2, suppressed=True)]
+        cam = self._install(monkeypatch, [SharedSetup("S", ops=ops)], 13)
+        out = _payload(gen.handler(target="", skip_valid=True))
+        assert out["launched"] is False and out["skipped"] is True
+        assert "1 already valid, 1 suppressed" in out["reason"]
+        assert out["hint"] == "Pass skip_valid=false to force-regenerate the valid one(s)."
+        assert "handle" not in out                    # no Future was minted
+        assert cam.generate_calls == []               # and nothing was launched
+        assert _GENERATIONS == {}
+
+    def test_a_scope_holding_no_operations_says_so_and_names_the_create(self, monkeypatch):
+        # '0 already valid, 0 suppressed' describes an exclusion that never happened - the scope is
+        # simply empty, and the remedy is a create, not a flag.
+        _GENERATIONS.clear()
+        cam = self._install(monkeypatch, [SharedSetup("Empty")], 13)
+        out = _payload(gen.handler(target="Empty"))
+        assert out["launched"] is False and out["skipped"] is True
+        assert out["reason"] == "no operations in scope - there is nothing to generate."
+        assert "cam_create_operation" in out["hint"]
+        assert "already valid" not in out["reason"] and "suppressed" not in out["reason"]
+        assert cam.generate_calls == []
+
+    def test_an_all_suppressed_scope_names_the_suppression_not_skip_valid(self, monkeypatch):
+        # skip_valid excluded nothing here, so pointing at it would be a remedy that changes
+        # nothing - the exclusion that emptied the scope is what the hint names.
+        _GENERATIONS.clear()
+        ops = [SharedOp("Parked", operation_state=2, suppressed=True)]
+        self._install(monkeypatch, [SharedSetup("Roughing", ops=ops)], 13)
+        out = _payload(gen.handler(target="Roughing", skip_valid=False))
+        assert out["launched"] is False and "0 already valid, 1 suppressed" in out["reason"]
+        assert "cam_edit_operation(suppressed=false)" in out["hint"]
+
+    def test_skip_valid_false_counts_the_valid_op_and_never_the_suppressed_one(self, monkeypatch):
+        # the boundary of the skip: state 0 joins the count only while skip_valid is off, and the
+        # suppressed operation stays out either way - it has no toolpath to build.
+        _GENERATIONS.clear()
+        self._install(monkeypatch, [SharedSetup("S", ops=self._ops())], 13)
+        out = _payload(gen.handler(target="", skip_valid=False))
+        assert out["operations_to_generate"] == 4
+        _GENERATIONS.clear()
+
+    def test_a_setup_target_counts_every_unsuppressed_op_whatever_skip_valid_says(self, monkeypatch):
+        # generateToolpath takes no skip_valid flag - it regenerates the whole target - so a count
+        # narrowed by that flag would under-report what the platform is about to rebuild.
+        _GENERATIONS.clear()
+        ops = [SharedOp("Todo1", operation_state=1), SharedOp("Done", operation_state=0),
+               SharedOp("Parked", operation_state=2, suppressed=True)]
+        self._install(monkeypatch, [SharedSetup("Roughing", ops=ops)], 13)
+        out = _payload(gen.handler(target="Roughing", skip_valid=True))
+        assert out["operations_to_generate"] == 2
+        _GENERATIONS.clear()
+
+
+# ── the entitlement pre-flight ─────────────────────────────────────────────────────────────────────
+#
+# Measured: a whole-document generate holding two operations whose strategy reads
+# isGenerationAllowed false regenerated NOTHING while three healthy out-of-date ops sat in the same
+# scope, and targeting one of those healthy ops alone generated it in 2.6 s. So the launch reads the
+# entitlement first, excludes the operations reading false, and launches the rest one at a time.
+
+def _entitlement(table):
+    """A ``_cam_common.strategy_generation_allowed`` stand-in: strategy name -> True / False / None.
+    A name absent from the table reads None - the flag that would not read, which blocks nothing."""
+    return lambda name: table.get(name)
+
+
+class TestEntitlementPreflight:
+    def _install(self, monkeypatch, setups, table, machining_times=None):
+        import adsk.cam
+        monkeypatch.setattr(adsk.cam.Operation, "cast", staticmethod(lambda x: x))
+        cam = _FakeCAM(setups, machining_times=machining_times)
+        monkeypatch.setattr(gen._cam_common, "get_cam", lambda **_:(cam, None))
+        monkeypatch.setattr(gen._cam_common, "strategy_generation_allowed", _entitlement(table))
+        return cam
+
+    def _launched(self, cam):
+        return [tgt.name for kind, tgt in cam.generate_calls if kind == "target"]
+
+    def test_a_blocked_op_is_excluded_and_the_healthy_ones_still_launch(self, monkeypatch):
+        # THE BITE: the whole-document sweep is what regenerated nothing, so it must not be the call
+        # made here - each operation that did not read false is launched on its own.
+        _GENERATIONS.clear()
+        setup = SharedSetup("S", ops=[SharedOp("Cham", operation_state=1, strategy="chamfer"),
+                                      SharedOp("Face1", operation_state=1, strategy="face"),
+                                      SharedOp("Face2", operation_state=1, strategy="face")])
+        cam = self._install(monkeypatch, [setup], {"chamfer": False, "face": True})
+        out = _payload(gen.handler(target=""))
+        assert out["launched"] is True
+        assert [kind for kind, _ in cam.generate_calls] == ["target", "target"]
+        assert self._launched(cam) == ["Face1", "Face2"]
+        assert out["entitlement_blocked"] == [{"name": "Cham", "strategy": "chamfer"}]
+        # the split arm names what it launched too, and the excluded one is not in that list
+        assert out["launched_operations"] == [{"operation": "Face1", "reason": "out_of_date"},
+                                              {"operation": "Face2", "reason": "out_of_date"}]
+        assert out["launch_reasons"] == {"out_of_date": 2}
+        assert out["operations_to_generate"] == 2
+        assert "isGenerationAllowed false" in out["note"] and "Cham" in out["note"]
+        assert "Manufacturing Extension" in out["note"]      # the remedy cam_create_operation uses
+        assert "cam_get_status" in out["note"]               # this launch claims no completion either
+
+    def test_flat_refresh_split_keeps_valid_milling_out_of_launch(self, monkeypatch):
+        laser = SharedOp("Laser", operation_state=0, has_toolpath=True,
+                         strategy="profile2d")
+        mill = SharedOp("Mill", operation_state=0, has_toolpath=True,
+                        strategy="face")
+        blocked = SharedOp("Cham", operation_state=1, strategy="chamfer")
+        setups = [SharedSetup("Sheet", ops=[laser]), SharedSetup("MillSetup", ops=[mill]),
+                  SharedSetup("Blocked", ops=[blocked])]
+        cam = self._install(monkeypatch, setups,
+                            {"profile2d": True, "face": True, "chamfer": False})
+        def refresh(setup):
+            if setup.name == "Sheet":
+                laser._operation_state = 1
+                return 1, None
+            return 0, None
+        monkeypatch.setattr(gen._cam_common, "refresh_flat_setup_models", refresh)
+        out = _payload(gen.handler(skip_valid=True))
+        assert self._launched(cam) == ["Laser"]
+        assert out["operations_to_generate"] == 1
+        assert out["flat_models_refreshed"] == 1
+        assert out["entitlement_blocked"] == [{"name": "Cham", "strategy": "chamfer"}]
+
+    def test_the_split_launch_covers_a_nonfinite_op_skip_valid_would_pass_over(self, monkeypatch):
+        # The per-operation walk's OWN gate: this arm launches each operation itself, so skip_valid
+        # narrows here - and an op reading IsValid with a saturated machining time is the one the
+        # readiness verdict sends the caller to redo, not one already valid.
+        _GENERATIONS.clear()
+        setup = SharedSetup("S", ops=[SharedOp("Cham", operation_state=1, strategy="chamfer"),
+                                      SharedOp("Groove1", operation_state=0, strategy="groove"),
+                                      SharedOp("Cut", operation_state=0, strategy="face")])
+        cam = self._install(monkeypatch, [setup], {"chamfer": False, "groove": True, "face": True},
+                            machining_times={"Groove1": 9223372036854.775, "Cut": 9.241742})
+        out = _payload(gen.handler(target="", skip_valid=True))
+        assert self._launched(cam) == ["Groove1"]          # 'Cut' really is already valid
+        assert out["launched_operations"] == [{"operation": "Groove1", "reason": "nonfinite"}]
+        assert out["launch_reasons"] == {"nonfinite": 1}
+        assert out["operations_to_generate"] == 1
+        _GENERATIONS.clear()
+
+    def test_one_handle_covers_every_future_the_split_launch_made(self, monkeypatch):
+        # the futures must all stay REFERENCED: Fusion abandons an in-progress generation whose
+        # Future is garbage-collected, so the registry entry holds them, not just the first.
+        _GENERATIONS.clear()
+        setup = SharedSetup("S", ops=[SharedOp("Cham", operation_state=1, strategy="chamfer"),
+                                      SharedOp("Face1", operation_state=1, strategy="face"),
+                                      SharedOp("Face2", operation_state=1, strategy="face")])
+        self._install(monkeypatch, [setup], {"chamfer": False, "face": True})
+        out = _payload(gen.handler(target=""))
+        entry = _GENERATIONS[out["handle"]]
+        assert len(entry["futures"]) == 2
+        assert entry["future"] is entry["futures"][0]
+        _GENERATIONS.clear()
+
+    def test_every_op_blocked_refuses_and_launches_nothing(self, monkeypatch):
+        setup = SharedSetup("S", ops=[SharedOp("Cham", operation_state=1, strategy="chamfer"),
+                                      SharedOp("Walls", operation_state=1, strategy="inclined_walls")])
+        cam = self._install(monkeypatch, [setup],
+                            {"chamfer": False, "inclined_walls": False})
+        res = gen.handler(target="")
+        assert res["isError"] is True
+        assert "Cham" in res["message"] and "Walls" in res["message"]
+        assert "Manufacturing Extension" in res["message"]
+        assert cam.generate_calls == []
+
+    def test_a_blocked_operation_target_is_refused_by_name(self, monkeypatch):
+        setup = SharedSetup("S", ops=[SharedOp("Cham", operation_state=1, strategy="chamfer")])
+        cam = self._install(monkeypatch, [setup], {"chamfer": False})
+        res = gen.handler(target="Cham", skip_valid=False)
+        assert res["isError"] is True and "isGenerationAllowed false" in res["message"]
+        assert cam.generate_calls == []
+
+    def test_an_unreadable_flag_excludes_nothing_and_is_disclosed(self, monkeypatch):
+        # an unread flag is no entitlement verdict, so the plain document sweep still runs - and the
+        # payload says the pre-flight was not made rather than staying silent about it.
+        _GENERATIONS.clear()
+        setup = SharedSetup("S", ops=[SharedOp("Odd", operation_state=1, strategy="mystery")])
+        cam = self._install(monkeypatch, [setup], {})
+        out = _payload(gen.handler(target=""))
+        assert cam.generate_calls == [("all", True)]
+        assert "entitlement_blocked" not in out
+        assert out["entitlement_unread"] == 1 and "did not read" in out["note"]
+        _GENERATIONS.clear()
+
+    def test_the_split_launch_skips_the_valid_and_the_suppressed_ones(self, monkeypatch):
+        _GENERATIONS.clear()
+        ops = [SharedOp("Cham", operation_state=1, strategy="chamfer"),
+               SharedOp("Done", operation_state=0, strategy="face"),
+               SharedOp("Parked", operation_state=2, suppressed=True, strategy="face"),
+               SharedOp("Todo", operation_state=1, strategy="face")]
+        cam = self._install(monkeypatch, [SharedSetup("S", ops=ops)],
+                            {"chamfer": False, "face": True})
+        out = _payload(gen.handler(target="", skip_valid=True))
+        assert self._launched(cam) == ["Todo"]
+        assert out["operations_to_generate"] == 1
+        _GENERATIONS.clear()
+
+    def test_skip_valid_false_regenerates_the_valid_op_but_never_the_suppressed_one(self, monkeypatch):
+        # the boundary of the skip test: state 0 is skipped only while skip_valid is set, and a
+        # suppressed op is skipped either way (measured: generateAllToolpaths skips it too).
+        _GENERATIONS.clear()
+        ops = [SharedOp("Cham", operation_state=1, strategy="chamfer"),
+               SharedOp("Done", operation_state=0, strategy="face"),
+               SharedOp("Parked", operation_state=2, suppressed=True, strategy="face"),
+               SharedOp("Todo", operation_state=1, strategy="face")]
+        cam = self._install(monkeypatch, [SharedSetup("S", ops=ops)],
+                            {"chamfer": False, "face": True})
+        _payload(gen.handler(target="", skip_valid=False))
+        assert self._launched(cam) == ["Done", "Todo"]
+        _GENERATIONS.clear()
+
+    def test_the_blocked_arms_skip_is_built_by_the_one_shared_builder(self, monkeypatch):
+        # Two arms returning a hand-built skip drift: this one carries the entitlement rows and the
+        # note ON TOP of the shared reason/hint, never a second wording of them.
+        _GENERATIONS.clear()
+        ops = [SharedOp("Cham", operation_state=1, strategy="chamfer"),
+               SharedOp("Done", operation_state=0, strategy="face")]
+        cam = self._install(monkeypatch, [SharedSetup("S", ops=ops)],
+                            {"chamfer": False, "face": True})
+        out = _payload(gen.handler(target="", skip_valid=True))
+        shared = gen._nothing_to_launch("all setups", 0, 1)
+        assert out["reason"] == shared["reason"] and out["hint"] == shared["hint"]
+        assert out["entitlement_blocked"] == [{"name": "Cham", "strategy": "chamfer"}]
+        assert "isGenerationAllowed false" in out["note"]
+        assert cam.generate_calls == []
+
+    def test_blocked_beside_only_valid_ops_launches_nothing_and_says_why(self, monkeypatch):
+        ops = [SharedOp("Cham", operation_state=1, strategy="chamfer"),
+               SharedOp("Done", operation_state=0, strategy="face")]
+        cam = self._install(monkeypatch, [SharedSetup("S", ops=ops)],
+                            {"chamfer": False, "face": True})
+        out = _payload(gen.handler(target="", skip_valid=True))
+        assert out["launched"] is False and cam.generate_calls == []
+        assert "1 already valid" in out["reason"] and "0 suppressed" in out["reason"]
+        assert out["entitlement_blocked"][0]["name"] == "Cham"
+
+    def test_a_launch_that_raises_is_named_beside_the_ones_that_started(self, monkeypatch):
+        # partial success is reported as partial: the two that started keep their handle, and the
+        # one the platform refused is named rather than swallowed into the count.
+        _GENERATIONS.clear()
+        ops = [SharedOp("Cham", operation_state=1, strategy="chamfer"),
+               SharedOp("Bad", operation_state=1, strategy="face"),
+               SharedOp("Good", operation_state=1, strategy="face")]
+        cam = self._install(monkeypatch, [SharedSetup("S", ops=ops)],
+                            {"chamfer": False, "face": True})
+        real = cam.generateToolpath
+
+        def _launch(tgt):
+            if tgt.name == "Bad":
+                raise RuntimeError("3 : Toolpath requires tool to be selected.")
+            return real(tgt)
+        cam.generateToolpath = _launch
+        out = _payload(gen.handler(target=""))
+        assert out["launched"] is True and out["operations_to_generate"] == 1
+        assert out["launch_failures"][0]["name"] == "Bad"
+        assert "tool to be selected" in out["launch_failures"][0]["error"]
+        _GENERATIONS.clear()
+
+    def test_every_remaining_launch_failing_is_an_error_not_a_launched_payload(self, monkeypatch):
+        ops = [SharedOp("Cham", operation_state=1, strategy="chamfer"),
+               SharedOp("Bad", operation_state=1, strategy="face")]
+        cam = self._install(monkeypatch, [SharedSetup("S", ops=ops)],
+                            {"chamfer": False, "face": True})
+        cam.generateToolpath = lambda tgt: None      # returns no future: nothing is running
+        res = gen.handler(target="")
+        assert res["isError"] is True and "Bad" in res["message"]
+
+    def test_a_clean_scope_still_takes_the_plain_launch(self, monkeypatch):
+        # no blocked op means no behaviour change: the document sweep and the scoped launch stay
+        # the single measured calls they were.
+        _GENERATIONS.clear()
+        setup = SharedSetup("S", ops=[SharedOp("Face1", operation_state=1, strategy="face")])
+        cam = self._install(monkeypatch, [setup], {"face": True})
+        out = _payload(gen.handler(target=""))
+        assert cam.generate_calls == [("all", True)]
+        assert "entitlement_blocked" not in out and "entitlement_unread" not in out
+        _GENERATIONS.clear()
+
+    def test_the_scoped_readiness_names_the_blocked_op_instead_of_a_regenerate(self, monkeypatch):
+        # the poll's own half of the row: 'run cam_generate to finish the rest' is circular advice
+        # over an operation cam_generate excludes, so the verdict names it.
+        ops = [SharedOp("Cham", operation_state=1, strategy="chamfer"),
+               SharedOp("Face1", operation_state=0, strategy="face")]
+        self._install(monkeypatch, [SharedSetup("S", ops=ops)], {"chamfer": False, "face": True})
+        out = _payload(st.handler(target="S"))
+        readiness = out["live_states"]["readiness"]
+        assert "Cham" in readiness and "isGenerationAllowed false" in readiness
+        assert "run cam_generate to finish the rest" not in readiness
+
+    def test_an_incomplete_future_overrides_a_stale_idle_tally(self, monkeypatch):
+        # The owned Future is the authoritative running signal while incomplete, even when the
+        # current live tally is idle and still carries an older blocked-entitlement verdict.
+        _GENERATIONS.clear()
+        _GENERATIONS["gen1"] = {
+            "future": SimpleNamespace(isGenerationCompleted=False, numberOfOperations=2,
+                                      numberOfCompleted=0),
+            "target": "all setups", "started_at": 0.0, "total": 2,
+            "doc_name": "Doc", "doc_urn": "urn:doc", "doc_key": "urn:doc"}
+        monkeypatch.setattr(st, "_active_identity", lambda: ("Doc", "urn:doc"))
+        monkeypatch.setattr(st, "document_key", lambda: "urn:doc")
+        monkeypatch.setattr(gen._cam_common, "live_readiness",
+                            lambda: ({"valid": 0, "out_of_date": 2, "generating": 0, "total": 2,
+                                      "readiness": "0 of 2 active ops valid; 1 of them read "
+                                                   "isGenerationAllowed false"}, None))
+        out = _payload(st.handler(handle="gen1"))
+        readiness = ("Generation Future for handle 'gen1' is incomplete; poll "
+                     "cam_get_status(handle='gen1') before launching generation again.")
+        assert out["completed"] is False
+        assert out["live_states"]["out_of_date"] == 2
+        assert out["live_states"]["generating"] == 0
+        assert out["readiness"] == readiness
+        # the nested tally keeps its own verdict beside the top-level poll directive
+        assert out["live_states"]["readiness"] == ("0 of 2 active ops valid; 1 of them read "
+                                                   "isGenerationAllowed false")
+        assert "handle 'gen1' is still incomplete" in out["note"]
+        _GENERATIONS.clear()
+
+
+def test_flat_refresh_bypasses_valid_skip_and_discloses_it(monkeypatch):
+    op = SharedOp("Laser", operation_state=0, has_toolpath=True, valid=True)
+    setup = SharedSetup("Sheet", ops=[op])
+    cam = _FakeCAM([setup])
+    monkeypatch.setattr(gen._cam_common, "get_cam", lambda **_: (cam, None))
+    def refresh(_):
+        op._operation_state = 1
+        return 1, None
+    monkeypatch.setattr(gen._cam_common, "refresh_flat_setup_models", refresh)
+    out = _payload(gen.handler(target="Laser", skip_valid=True))
+    assert out["launched"] is True
+    assert out["flat_models_refreshed"] == 1
+    assert out["skip_valid_applied"] is False
+    assert cam.generate_calls == [("target", op)]
+
+
+def test_document_flat_refresh_keeps_skip_valid_for_other_setups(monkeypatch):
+    laser = SharedOp("Laser", operation_state=0, has_toolpath=True, valid=True)
+    mill = SharedOp("Face", operation_state=0, has_toolpath=True, valid=True)
+    sheet, ordinary = SharedSetup("Sheet", ops=[laser]), SharedSetup("Mill", ops=[mill])
+    cam = _FakeCAM([sheet, ordinary])
+    monkeypatch.setattr(gen._cam_common, "get_cam", lambda **_: (cam, None))
+    def refresh(setup):
+        if setup.name == "Sheet":
+            laser._operation_state = 1
+            return 1, None
+        return 0, None
+    monkeypatch.setattr(gen._cam_common, "refresh_flat_setup_models", refresh)
+    out = _payload(gen.handler(skip_valid=True))
+    assert out["flat_models_refreshed"] == 1
+    assert cam.generate_calls == [("all", True)]
+    assert out["operations_to_generate"] == 1
+    assert "skip_valid_applied" not in out

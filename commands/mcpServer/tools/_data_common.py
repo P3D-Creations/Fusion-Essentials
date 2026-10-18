@@ -2,25 +2,31 @@
 # Dual-licensed under the MIT and Apache-2.0 licenses; see LICENSE-MIT and LICENSE-APACHE.
 
 """Shared helpers for the cloud data-model tools: hub/project/folder resolution, path splitting,
-and URN/web-URL identifier decoding. Used by data_ops.py, doc_lifecycle.py, _data_read.py,
-doc_open.py, and doc_insert_occurrence.py.
+URN/web-URL identifier decoding, the one file reference resolver (URN or name-in-a-project), and
+the upload registry data_upload_file mints a poll handle into.
 """
 
 import base64
 import re
+import time
 
 import adsk.core
 
 from ._common import safe
 
-# One-line "what to reuse from here" for the generated CLAUDE.md helper map (see tests/gen_manifest.py).
-MAP_BLURB = "cloud data-model helpers shared by data_ops, doc_lifecycle, _data_read, doc_open, doc_insert_occurrence (hub/project/folder/URN)"
+MAP_BLURB = (
+    "cloud data-model substrate: resolve_file_reference / _file_in_folder_by_name - the "
+    "URN-or-name-in-a-project and one-folder resolvers, a shared name REFUSED; "
+    "navigate_folder_path - the folder-PATH walk from a project root, creating nothing; "
+    "active_project - the active document's OWN DataProject; name_extension - the NAME holds "
+    "the true extension; absence_after_delete - the re-resolve after deleteMe")
 
 app = adsk.core.Application.get()
 
-# Every save made through this server is authored by an AI agent, not a human. Document.save/saveAs
-# has no author field, so the version description carries the attribution. _agent_description() is the
-# single chokepoint - reuse it wherever a version description is written so the marker is never lost.
+_UNREAD = object()      # a collection read that RAISED - distinct from one that came back empty
+
+# Document.save/saveAs has no author field, so the version description carries the attribution every
+# save made through this server needs. _agent_description() is the one chokepoint that writes it.
 AI_AGENT_SAVE_MARKER = "[AI agent]"
 
 
@@ -39,25 +45,92 @@ def _data():
     return d
 
 
-def _find_project(data, name=None, project_id=None):
-    """Find a project by id or (case-insensitive) name. Returns (project, available_names)."""
-    available = []
-    for p in data.dataProjects.asArray():
-        nm = None
+def absence_after_delete(find, ident, not_found):
+    """(absence_observed, why unread): `find(ident)` re-read once after deleteMe; True only on a
+    raise carrying `not_found`."""
+    try:
+        again = find(ident)
+    except Exception as e:
+        return (True, None) if not_found in str(e) else (None, f"the re-read raised: {e}")
+    return (False, None) if again else (None, "the re-read returned no record")
+
+
+def _find_project(data, name=None, project_id=None, id_input="project_id"):
+    """Find one project by id or case-insensitive exact name; a name refusal names `id_input` when one is set."""
+    try:
+        projects = list(data.dataProjects.asArray())
+    except Exception as exc:
+        raise RuntimeError(f"Project listing could not be read: {exc}") from exc
+
+    if project_id:
+        unread_ids = 0
+        for p in projects:
+            try:
+                pid = p.id
+                if not pid:
+                    unread_ids += 1
+                elif pid == project_id:
+                    return p, []
+            except Exception:
+                unread_ids += 1
+        if unread_ids:
+            raise RuntimeError(f"Project id '{project_id}' was not found in the readable entries; "
+                               f"{unread_ids} project id(s) could not be read, so its absence is "
+                               "unknown.")
+        available = []
+        for p in projects:
+            try:
+                nm = p.name
+            except Exception:
+                raise RuntimeError("Project id was not found, and the available project names "
+                                   "could not be completely read.")
+            if nm:
+                available.append(nm)
+        return None, available
+
+    available, matches, unread_names = [], [], 0
+    for p in projects:
         try:
             nm = p.name
         except Exception:
-            pass
-        if nm:
-            available.append(nm)
-        try:
-            if project_id and p.id == project_id:
-                return p, available
-            if name and nm and nm.strip().lower() == name.strip().lower():
-                return p, available
-        except Exception:
+            unread_names += 1
             continue
-    return None, available
+        if not nm:
+            unread_names += 1
+            continue
+        available.append(nm)
+        if name and nm and nm.strip().lower() == name.strip().lower():
+            matches.append(p)
+
+    if unread_names:
+        raise RuntimeError(f"Project name listing is incomplete: {unread_names} project name(s) "
+                           "could not be read, so lookup results are unknown. Retry"
+                           + (f" or use an exact {id_input}." if id_input else "."))
+    if len(matches) > 1:
+        rows = "; ".join(f"'{safe(lambda p=p: p.name)}' "
+                         f"(id {safe(lambda p=p: p.id) or 'unreadable'})" for p in matches)
+        remedy = f" Refusing to guess which; pass an exact {id_input}." if id_input else ""
+        raise ValueError(f"Project name '{name}' matches {len(matches)} projects: {rows}.{remedy}")
+    return (matches[0] if matches else None), available
+
+
+def active_project():
+    """(project, problem): the DataProject the ACTIVE document's own DataFile hands back, and the
+    read that failed when it does not - each read taken apart so the problem names one."""
+    # Data.activeProject raises InternalValidationError on this build; the document's own DataFile
+    # answers the project object itself, which is what a same-named sibling cannot be mistaken for.
+    doc = safe(lambda: app.activeDocument)
+    if doc is None:
+        return None, "there is no active document to read a project from."
+    df = safe(lambda: doc.dataFile)
+    if df is None:
+        return None, ("the active document has no cloud data file, so it is in no project yet - "
+                      "save it with doc_save_as first.")
+    proj = safe(lambda: df.parentProject)
+    if proj is None:
+        return None, ("the active document's data file did not answer a parentProject - retry, or "
+                      "address the file by its lineage urn instead.")
+    return proj, None
 
 
 def _split_path(path):
@@ -69,7 +142,10 @@ def _split_path(path):
 
 
 def _child_folder_by_name(folder, name):
-    """Return the immediate child folder matching name (case-insensitive), or None."""
+    """The immediate child folder matching name (case-insensitive), or None. First match is CORRECT
+    here: folder names are UNIQUE within a container - dataFolders.add() with a name a sibling
+    carries raises 'CB_NAE - Another object with the same name already exists in this container'.
+    A FILE name carries no such rule (_file_in_folder_by_name below refuses that)."""
     want = (name or "").strip().lower()
     try:
         for f in folder.dataFolders.asArray():
@@ -92,11 +168,36 @@ def _resolve_folder_path(root, segments):
     return cur, None
 
 
-def _ensure_folder_path(root, segments):
-    """Walk a folder path from `root`, creating any missing segments (mkdir -p).
-    Returns (deepest_folder, created_names_list) or raises on failure."""
+def navigate_folder_path(root, path):
+    """Walk a raw folder PATH string from `root`, creating nothing: (folder, cleaned path, None) on
+    success, else (None, None, {'segment', 'at', 'available'}) for the caller to word its own
+    refusal from. available=None and available=[] are DIFFERENT answers - None is an enumeration
+    that RAISED (the segment may be there), [] a folder that is genuinely childless."""
+    cur, cur_path = root, ""
+    for seg in _split_path(path):
+        nxt = _child_folder_by_name(cur, seg)
+        if nxt is None:
+            # _child_folder_by_name answers None for BOTH 'no such child' and 'the enumeration
+            # raised', so the sibling read is retaken here with a sentinel to tell them apart.
+            folders = safe(lambda: cur.dataFolders.asArray(), _UNREAD)
+            names = (None if folders is _UNREAD
+                     else [n for n in (safe(lambda f=f: f.name) for f in folders) if n])
+            return None, None, {"segment": seg, "at": cur_path or "(project root)",
+                                "available": names}
+        # The folder's OWN name, not the segment as typed - the match is case-insensitive.
+        cur_path = f"{cur_path}/{safe(lambda n=nxt: n.name) or seg}" if cur_path else (
+            safe(lambda n=nxt: n.name) or seg)
+        cur = nxt
+    return cur, cur_path, None
+
+
+def _ensure_folder_path(root, segments, created_out=None):
+    """Walk a folder path from `root`, creating any missing segments (mkdir -p): (deepest_folder,
+    created_names) or raises. Pass `created_out` (a list the caller owns) to receive each name AS it
+    is created - the return value is lost when a later segment raises, and the folders already made
+    are real mutations the caller has to disclose."""
     cur = root
-    created = []
+    created = created_out if created_out is not None else []
     for seg in segments:
         nxt = _child_folder_by_name(cur, seg)
         if not nxt:
@@ -106,6 +207,103 @@ def _ensure_folder_path(root, segments):
             created.append(seg)
         cur = nxt
     return cur, created
+
+
+def _retained_parents(auto_created):
+    """The clause an ERROR appends when mkdir -p already created folders before the call failed -
+    real, kept mutations the error is the only place the caller hears about (auto_created_parents
+    ships on the ok path only)."""
+    if not auto_created:
+        return ""
+    return (" This call had already created the folder(s) "
+            + ", ".join(f"'{n}'" for n in auto_created)
+            + " on the way there, and they were NOT removed - delete them with data_delete_folder "
+              "if they were not wanted.")
+
+
+# How many child/parent reference rows a DataFile disclosure spells out.
+_MAX_XREFS = 64
+
+# The registry that makes an upload POLLABLE: it keeps the live DataFileFuture referenced, so a
+# data_get_upload_status call after the upload handler returns can still read the state. An entry
+# is popped once its terminal state has been reported once.
+_UPLOADS = {}
+_UPLOAD_HANDLE_SEQ = [0]
+
+_UPLOAD_STATE = {0: "processing", 1: "finished", 2: "failed"}
+
+
+def _files_in_folder_by_name(folder, name):
+    """Return (readable exact-name children, incomplete-census problem or None)."""
+    want = (name or "").strip().lower()
+    out = []
+    try:
+        files = folder.dataFiles.asArray()
+        iterator = iter(files)
+    except Exception as exc:
+        where = _folder_path_string(folder) or "(project root)"
+        return out, (f"Could not completely read files in '{where}': its child-file listing failed "
+                     f"({str(exc)[:160]}).")
+
+    unread_names = 0
+    while True:
+        try:
+            f = next(iterator)
+        except StopIteration:
+            break
+        except Exception as exc:
+            where = _folder_path_string(folder) or "(project root)"
+            known = f" Known matching lineage URNs: {_same_name_rows(out)}." if out else ""
+            return out, (f"Could not completely read files in '{where}': iterating its child-file "
+                         f"listing failed ({str(exc)[:160]}).{known}")
+        try:
+            raw_name = f.name
+        except Exception:
+            unread_names += 1
+            continue
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            unread_names += 1
+            continue
+        if raw_name.strip().lower() == want:
+            out.append(f)
+    if unread_names:
+        where = _folder_path_string(folder) or "(project root)"
+        known = f" Known matching lineage URNs: {_same_name_rows(out)}." if out else ""
+        return out, (f"Could not completely read files in '{where}': {unread_names} child file "
+                     f"name(s) were unreadable.{known}")
+    return out, None
+
+
+def _same_name_rows(matches):
+    """Every candidate's lineage URN, one row per file, an id that will not READ named as such - the
+    rendering every same-name disclosure lists its candidates with. One row per file, always: a
+    dropped row shows N files under fewer URNs, which reads as though two of them shared one."""
+    return "; ".join(safe(lambda f=f: f.id) or "(id unreadable)" for f in matches)
+
+
+def _same_name_refusal(folder, name, matches):
+    """The refusal for a folder already holding SEVERAL files of one name: the count, the folder,
+    and every candidate's lineage URN - the thing that IS an identity here. Each caller ENDS it with
+    the remedy its own inputs offer."""
+    rows = _same_name_rows(matches)
+    return (f"'{name}' names {len(matches)} files in "
+            f"'{_folder_path_string(folder) or '(project root)'}' - refusing to guess which. A "
+            f"folder can hold several files of one name, and the lineage URN is what tells them "
+            f"apart: {rows}.")
+
+
+def _file_in_folder_by_name(folder, name):
+    """The ONE immediate child DataFile of `folder` carrying `name`: (file, None) for exactly one
+    match, (None, None) when nothing carries it, (None, sentence) when several do - never one of
+    several, since those are different lineages. The caller appends its own remedy."""
+    matches, problem = _files_in_folder_by_name(folder, name)
+    if problem:
+        return None, problem
+    if len(matches) == 1:
+        return matches[0], None
+    if matches:
+        return None, _same_name_refusal(folder, name, matches)
+    return None, None
 
 
 def _folder_path_string(folder):
@@ -140,12 +338,9 @@ def _b64url_decode(segment):
 
 
 def _urn_candidates(raw):
-    """List URN candidates to try for a raw identifier (a URN, or a Fusion web URL).
-
-    For a web URL, the lineage URN is one of the path segments, base64url-encoded
-    (e.g. '.../data/<folderURN_b64>/<fileURN_b64>'). Each segment is decoded and any that
-    decode to a 'urn:adsk...' string are kept. The raw value itself is always tried first.
-    """
+    """The URN candidates to try for a raw identifier, the raw value first. In a Fusion web URL the
+    lineage URN is a base64url-encoded path segment, so each segment is decoded and kept when it
+    decodes to a 'urn:adsk...' string."""
     raw = (raw or "").strip()
     seen = []
 
@@ -180,3 +375,138 @@ def _resolve_data_file(raw):
         if df:
             return df, cand, candidates
     return None, None, candidates
+
+
+# DataFile.download handles only non-Fusion data and FAILS for these: a design leaves through
+# design_export, a drawing through drawing_export.
+FUSION_NATIVE_EXTENSIONS = frozenset({"f3d", "f2d", "f3z"})
+
+# How many sibling names an ambiguity/miss error lists before it says "and N more".
+_NAME_HINT_LIMIT = 12
+
+
+def name_extension(name):
+    """The extension a DataFile's NAME carries, lowercased ('' when it carries none). The name is the
+    trustworthy source: DataFile.fileExtension reads WRONG for a non-CAD upload (an uploaded .txt
+    read 'sql' while its name stayed 'probe_note.txt')."""
+    base = (name or "").strip()
+    return base.rsplit(".", 1)[-1].lower() if "." in base else ""
+
+
+def _looks_like_identifier(raw):
+    """True when `raw` is a URN or a Fusion web URL rather than a file NAME. PREFIX-only: a file NAME
+    may legally start with 'http' ('httpd-mount.f3d') or carry '://' anywhere in it, and routing such
+    a name down the URN path loses the project-scoped name lookup it needed - the miss then reads as
+    'no cloud file resolves from ...' instead of listing the project's names."""
+    low = (raw or "").strip().lower()
+    return low.startswith("urn:") or low.startswith("http://") or low.startswith("https://")
+
+
+def _name_hint(names):
+    """A bounded, readable rendering of the names available at the point of a miss."""
+    kept = [n for n in names if n][:_NAME_HINT_LIMIT]
+    if not kept:
+        return "(none)"
+    more = len(names) - len(kept)
+    return ", ".join(kept) + (f", and {more} more" if more > 0 else "")
+
+
+def resolve_file_reference(raw, project="", project_id="", folder="", id_input="project_id"):
+    """Resolve ONE DataFile from `raw` - a lineage URN / Fusion web URL, or a file NAME scoped to a
+    project (optionally a folder path in it): (data_file, meta, err), exactly one of data_file/err
+    set. A NAME is not unique across a project's folders, so a name matching several files is
+    REFUSED with each candidate's folder path and URN; `id_input` is the caller's project-id input."""
+    from . import _data_read              # deferred: _data_read imports this module
+
+    ident = (raw or "").strip()
+    if not ident:
+        return None, None, ("Provide 'file' - a lineage URN (or Fusion web URL), or a file NAME plus "
+                            "the 'project' it lives in.")
+
+    if _looks_like_identifier(ident):
+        df, resolved, tried = _resolve_data_file(ident)
+        if not df:
+            return None, None, (f"No cloud file resolves from '{ident}'. Tried: {', '.join(tried)}. "
+                                "Get a lineage URN from data_get(project=<name>) ('id' on each file).")
+        return df, {"matched_by": "urn", "urn": resolved,
+                    "folder_path": _folder_path_string(safe(lambda: df.parentFolder))}, None
+
+    if not (project or project_id):
+        return None, None, (f"'{ident}' is a file NAME, which is only unique within a project - pass "
+                            "'project'" + (f" (or '{id_input}')" if id_input else "")
+                            + " to scope it, or pass the file's lineage URN as 'file' "
+                            "(data_get(project=<name>) lists it).")
+
+    data = safe(lambda: app.data)
+    if not data:
+        return None, None, "Data not available (not signed in?)."
+    try:
+        proj, available = _find_project(data, name=project or None,
+                                        project_id=project_id or None, id_input=id_input)
+    except Exception as exc:
+        return None, None, (f"{exc} Get the file's lineage URN with "
+                            "data_get(project_id=<id>), then pass it as 'file'.")
+    if not proj:
+        return None, None, (f"Project not found: {project_id or project}. Available: "
+                            f"{', '.join(available) or '(none)'}")
+    root = safe(lambda: proj.rootFolder)
+    if root is None:
+        return None, None, f"Could not access the root folder of project '{safe(lambda: proj.name)}'."
+
+    start, start_path, miss = navigate_folder_path(root, folder)
+    if miss:
+        # An UNREAD sibling list makes 'not found' an overclaim - the segment may be sitting in a
+        # folder listing that never opened, so the refusal says which of the two happened.
+        why = (" - the subfolders of that folder could not be READ, so whether the segment is "
+               "there is unknown" if miss["available"] is None else "")
+        return None, None, (f"Folder '{folder}' not resolved in project "
+                            f"'{safe(lambda: proj.name)}' (missing segment '{miss['segment']}' in "
+                            f"'{miss['at']}'{why}). See data_get(project=<name>, "
+                            "include=['folders']).")
+
+    # ONE traversal: the same capped walk data_get's file listing uses (_data_read._walk_folder) -
+    # this resolver only differs in its leaf op, matching a name over the summaries it collects.
+    files, truncated = [], {"value": False}
+    _data_read._walk_folder(start, files, truncated, depth=0, folder_path=start_path,
+                            deadline=time.monotonic() + _data_read._TIME_BUDGET_S)
+
+    want = ident.lower()
+    matches = [f for f in files if (f.get("name") or "").strip().lower() == want]
+    scope = f"project '{safe(lambda: proj.name)}'" + (f", folder '{start_path}'" if start_path else "")
+    unread_names = [f for f in files if not f.get("name")]
+    incomplete = bool(truncated.get("value") or truncated.get("unread_count") or unread_names)
+    if incomplete:
+        details = []
+        if truncated.get("value"):
+            details.append("the file listing reached its cap or time budget")
+        if truncated.get("unread_count"):
+            unread_paths = ", ".join(truncated.get("unread", []))
+            details.append(f"{truncated['unread_count']} folder(s) could not be read"
+                           + (f" ({unread_paths})" if unread_paths else ""))
+        if unread_names:
+            paths = ", ".join(dict.fromkeys(f.get("folder_path") or "(unknown folder)"
+                                             for f in unread_names))
+            details.append(f"{len(unread_names)} file name(s) could not be read in {paths}")
+        seen = "; ".join(f"{f.get('folder_path')} (id {f.get('id')})" for f in matches)
+        return None, None, (f"Cannot resolve '{ident}' in {scope}: the name census is incomplete "
+                            f"because {', '.join(details)}."
+                            + (f" Matching files read so far: {seen}." if seen else "")
+                            + " Pass the file's lineage id, or scope a complete folder.")
+
+    if not matches:
+        return None, None, (f"No file named '{ident}' in {scope}. Files there: "
+                            f"{_name_hint([f.get('name') for f in files])}.")
+    if len(matches) > 1:
+        rows = "; ".join(f"{m.get('folder_path')} (id {m.get('id')})" for m in matches)
+        return None, None, (f"'{ident}' names {len(matches)} files in {scope} - refusing to guess "
+                            f"which: {rows}. Pass one of those ids as 'file', or scope with "
+                            "'folder'.")
+
+    hit = matches[0]
+    df, resolved, tried = _resolve_data_file(hit.get("id") or "")
+    if not df:
+        return None, None, (f"'{ident}' resolved to id {hit.get('id')} in {scope}, but that id does "
+                            f"not open as a cloud file. Tried: {', '.join(tried)}.")
+    return df, {"matched_by": "name", "urn": resolved, "folder_path": hit.get("folder_path"),
+                "scope_truncated": bool(truncated.get("value")),
+                "folders_unreadable": truncated.get("unread_count", 0)}, None

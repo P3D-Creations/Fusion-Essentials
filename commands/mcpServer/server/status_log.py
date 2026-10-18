@@ -226,37 +226,11 @@ def port_conflict(port: int, detail: str = '') -> None:
     """The bind failed because something else holds the port; our server is NOT running.
 
     MAIN THREAD ONLY. Deliberately says NOT RUNNING - the whole point of the line is that the user
-    can otherwise mistake a conflict for a working server (an agent talking to Autodesk's built-in
-    server sees a different, smaller tool surface and no Fusion-Essentials tools).
+    can otherwise mistake a conflict for a working server. Who holds the port is named separately,
+    in the dialog entry._report_listener shows once it has asked.
     """
     tail = f' - {detail}' if detail else ''
     _write(f'PORT CONFLICT - port {port} already in use - Fusion-Essentials MCP is NOT running{tail}')
-
-
-def port_busy_self(port: int, same_process: bool = True) -> None:
-    """The port is held by a Fusion-Essentials server, not a foreign one. MAIN THREAD ONLY.
-
-    Says NOT RUNNING like port_conflict, because the outcome for the user is the same - but names
-    the real holder, so the repair is "stop and start the add-in again" (or close the other Fusion),
-    not "go turn off a Fusion preference" that has nothing to do with it.
-    """
-    who = ("this session's previous Fusion-Essentials server (still closing)" if same_process
-           else "a Fusion-Essentials server in another Fusion process")
-    repair = ('stop the add-in, wait a moment, start it again' if same_process
-              else 'close the other Fusion session, or run the server in only one of them')
-    _write(f'PORT BUSY - port {port} held by {who} - Fusion-Essentials MCP is NOT running - {repair}')
-
-
-def port_busy_unknown(port: int) -> None:
-    """The port is held by something that does not answer /health at all. MAIN THREAD ONLY."""
-    _write(f'PORT BUSY - port {port} held by a process that does not answer /health - '
-           f'Fusion-Essentials MCP is NOT running - check what owns the port '
-           f'(lsof -nP -iTCP:{port} -sTCP:LISTEN)')
-
-
-def shadowed(port: int, answered_by: str = 'a different MCP server') -> None:
-    """We bound the port, but the /health probe was answered by someone else. MAIN THREAD ONLY."""
-    _write(f'SHADOWED - bound port {port} but /health was answered by {answered_by}')
 
 
 def start_failed(message: str) -> None:

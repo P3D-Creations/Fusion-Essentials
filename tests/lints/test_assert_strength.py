@@ -3,16 +3,15 @@
 
 """Lint: every test must be able to fail for the RIGHT reason.
 
-A test whose only assertion is a bare isError flag check passes even when the tool fails for a
-completely different reason than the one under test - a typo'd argument produces isError=True as
-readily as the guard being exercised does. Such a test must also pin the error MESSAGE (or another
-payload fact). A test with no assertion at all (and no pytest.raises) cannot fail, period.
-"""
+A test whose only assertion is a bare isError flag check must also pin the error MESSAGE or another
+payload fact; a test with no assertion at all (and no pytest.raises) cannot fail, so it fails here."""
 
 import ast
 from pathlib import Path
 
-TESTS = Path(__file__).parent
+import _corpus
+
+TESTS = Path(__file__).parents[1]
 
 # test-id -> one-line audited reason a bare flag check is genuinely sufficient. Shrink-only.
 _EXEMPT = {}
@@ -44,7 +43,7 @@ def _asserts_by_call(fn):
         if isinstance(node, ast.Call):
             f = node.func
             name = f.attr if isinstance(f, ast.Attribute) else getattr(f, "id", "")
-            if name in ("raises", "fail") or name.startswith("assert"):
+            if name in ("raises", "fail") or name.startswith("assert_"):
                 return True
     return False
 
@@ -63,8 +62,7 @@ class TestAssertStrength:
     def test_no_test_relies_on_a_bare_iserror_flag_alone(self):
         offenders = []
         for path in sorted(TESTS.rglob("test_*.py")):
-            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-            for prefix, fn in _test_functions(tree):
+            for prefix, fn in _test_functions(_corpus.tree(path)):
                 test_id = f"{path.name}::{prefix}{fn.name}"
                 if test_id in _EXEMPT:
                     continue

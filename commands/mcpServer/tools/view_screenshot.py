@@ -1,26 +1,21 @@
 # Copyright (c) Fusion-Essentials contributors
 # Dual-licensed under the MIT and Apache-2.0 licenses; see LICENSE-MIT and LICENSE-APACHE.
-#
 # Adapted from Autodesk's Fusion MCP add-in sample (MIT-licensed).
 
-"""MCP building block: capture the Fusion viewport so the agent can visually review results.
-
-Returns the image as an MCP image content block (base64 PNG). Optionally reorients the camera first
-(top/front/iso/etc.) and fits the view; the camera is set to exact world-axis vectors because
-assigning camera.viewOrientation is unreliable.
-"""
+"""Capture the Fusion viewport as an MCP image content block, optionally reorienting the camera
+first and writing the PNG to local disk."""
 
 import base64
-import os
-import tempfile
 
 import adsk.core
 
 from ..mcp_primitives.tool import Tool
-from ..mcp_primitives.item import Item
+from ..mcp_primitives.item import Item, Verification
 from ..mcp_primitives.registry import register
-from ._common import error, safe
+from ._common import ok, error, safe
 from . import _common
+from . import _drawing_common
+from . import _export
 from . import _inputs
 from . import _view_common
 
@@ -32,77 +27,63 @@ _VIEWS = ("current",) + tuple(_view_common.VIEW_DIRECTIONS)
 
 _MAX_DIM = 4096
 
-_FIT_TO = _inputs.OccurrenceRef("fit_to",
-        description="Occurrence to frame the camera on (isolates it for the shot, then restores).")
+# The pixel size a caller who names none gets. The handler signature and its non-numeric fallback
+# both read these, so they cannot state different numbers.
+_WIDTH_DEFAULT = 800
+_HEIGHT_DEFAULT = 600
+
+# The capture is a PNG whatever the path says - this is the extension _export.prepare_out_path
+# appends, so no file lands with PNG bytes under another format's name.
+_PNG_EXT = ".png"
+
+# A TargetRef, not an OccurrenceRef: a single-body root design places no occurrence at all, so a
+# body handle/name is the only way to frame its part.
+_FIT_TO = _inputs.TargetRef("fit_to", allow=("occurrence", "body", "mesh"),
+        description="Isolates it for the shot (a body: its siblings hidden), then restores the view.")
 
 
-def _ortho_camera_vectors(view):
-    """Return (look_dir, up) unit world vectors for a named view, or None for 'current'/unknown.
-
-    Sets camera eye/target/up EXPLICITLY so the resulting view is exactly world-axis aligned - needed
-    for the non-square 'right'/'top' orthographic views to render as a true (undistorted) read."""
-    look = _view_common.look_direction(view)
-    if look is None:
-        return None
-    return look, _view_common.up_vector(view)
-
-
-def _is_ortho_face(view):
-    """True if 'view' is one of the 6 true orthographic faces (force an orthographic camera)."""
-    return _view_common.is_ortho_face(view)
-
-
-def _keep_visible(o_path, target_path):
-    """Keep an occurrence visible during a fit-to isolate if it IS the target, an ANCESTOR of it, or a
-    DESCENDANT of it. Hiding an ancestor hides the nested target (BLANK image); hiding a descendant
-    drops part of the target's own subtree. Nesting is by fullPathName ('Frame:1+Pedestal:1', '+' per
-    level). Comparison is by PATH, never Python `is` - the API mints a fresh occurrence proxy on each
-    access, so `o is target` is never true across two walks and would hide the target itself."""
-    if not o_path or not target_path:
-        return False
-    return (o_path == target_path
-            or target_path.startswith(o_path + "+")     # o is an ancestor of the target
-            or o_path.startswith(target_path + "+"))     # o is a descendant of the target
+# The ancestor/descendant path test the fit_to isolate walk in _view_common runs.
+_keep_visible = _view_common.keep_visible
 
 
 def _isolate_for_fit(name):
-    """Temporarily hide every occurrence that is NOT the named one, its ancestors, or its descendants,
-    so vp.fit() frames just the named one. Returns (restore_callable, error_or_None) - error is set (and
-    restore is None) when the occurrence didn't resolve (including an ambiguous name, which names the
-    candidates). Best-effort + non-destructive."""
-    design = _common.design()
-    root = safe(lambda: design.rootComponent) if design else None
-    if not root:
-        return None, f"fit_to: no active design to resolve '{name}' against."
-    # Resolve via the shared OccurrenceRef kind (fullPathName-preferring, ambiguity-refusing) so an
-    # ambiguous name doesn't silently frame the wrong instance.
-    target, err = _FIT_TO.resolve(name)
-    if target is None:
-        return None, err
-    target_path = safe(lambda: target.fullPathName)
-    occs = safe(lambda: list(root.allOccurrences)) or []
-    prev = []
-    for o in occs:
-        if _keep_visible(safe(lambda o=o: o.fullPathName), target_path):
-            continue
-        was = safe(lambda o=o: o.isLightBulbOn)
-        if was:
-            prev.append(o)
-            safe(lambda o=o: setattr(o, "isLightBulbOn", False))
+    """Hide everything but 'fit_to' (an occurrence's ancestors and descendants stay lit) so vp.fit()
+    frames just it - the shared walk, bound to this tool's own input kind so its errors say
+    'fit_to'."""
+    return _view_common.isolate_for_fit(name, _FIT_TO)
 
-    def restore():
-        for o in prev:
-            safe(lambda o=o: setattr(o, "isLightBulbOn", True))
-    return restore, None
+
+def _restore_message(restore_fit_to):
+    """The fit_to restore, plus the sentences naming what it left changed (None when nothing)."""
+    return _view_common.restore_message(restore_fit_to, "fit_to", "for this shot")
+
+
+def _restore_camera(vp, saved_camera):
+    """Glide the user's camera back - every exit that may have moved it runs this, so a swallowed
+    restore never leaves the document changed by a READ tool. Returns the sentence naming the
+    failure, or None."""
+    if saved_camera is None:
+        return None
+    try:
+        read_back, smooth_error = _view_common.restore_camera(
+            vp, saved_camera, smooth=_view_common.SCREENSHOT_GLIDE)
+    except Exception as e:
+        return (f"The camera could NOT be put back where it was before this shot: {e}. The "
+                "viewport is left at the capture camera - view_set(orient) re-aims it.")
+    if not _view_common.camera_restored(read_back, saved_camera):
+        return ("The camera could NOT be put back where it was before this shot: the read-back "
+                "camera framing does not match the saved camera. The viewport is left at the capture "
+                "camera - view_set(orient) re-aims it.")
+    if smooth_error:
+        return f"isSmoothTransition could not be reset restoring the camera: {smooth_error}."
+    return None
 
 
 def _active_component_note(design):
-    """If a NON-root component is activated, Fusion renders everything outside it as dimmed/translucent
-    'ghosts'. Return a one-line warning naming the activated occurrence so the agent reads the
-    washed-out image as activation scope, not a lighting problem. Root detection is
-    design.activeOccurrence - null exactly when the root is active (API doc). An identity comparison
-    of activeComponent against rootComponent can never be true (each property access mints a NEW
-    proxy object), which made this warning fire at root."""
+    """A one-line warning naming the activated occurrence when a NON-root component is active, or
+    None - Fusion renders everything outside it dimmed."""
+    # design.activeOccurrence is null exactly when the root is active; comparing activeComponent
+    # against rootComponent can never be true, since each property access mints a new proxy.
     occ = safe(lambda: design.activeOccurrence) if design else None
     if occ is None:
         return None
@@ -111,8 +92,27 @@ def _active_component_note(design):
             "image (activation scope, not a lighting issue). Activate the root to see all parts solid.")
 
 
-def handler(view: str = "current", width: int = 800, height: int = 600,
-            zoom: float = 1.0, fit_to: str = "") -> dict:
+def _write_png(b64, path):
+    """Decode the captured base64 PNG onto 'path' and read the landed file back for a non-zero
+    size. Returns (size_bytes, error)."""
+    try:
+        raw = base64.b64decode(b64)
+    except Exception as e:
+        return 0, f"The captured image could not be decoded to write '{path}': {e}"
+    try:
+        with open(path, "wb") as fh:
+            fh.write(raw)
+    except Exception as e:
+        return 0, f"Could not write the screenshot to '{path}': {e}"
+    size, verr = _export.verify_written(path)
+    if verr:
+        return 0, f"The viewport was captured but {verr}. Treating this as a failure."
+    return size, None
+
+
+def handler(view: str = "current", width: int = _WIDTH_DEFAULT, height: int = _HEIGHT_DEFAULT,
+            zoom: float = 1.0, fit_to: str = "", fit: bool = False, transparent_background=None,
+            anti_aliased=None, file_path: str = "") -> dict:
     """See TOOL_DESCRIPTION."""
     view = (view or "current").strip().lower()
     if view not in _VIEWS:
@@ -122,122 +122,175 @@ def handler(view: str = "current", width: int = 800, height: int = 600,
         width = max(1, min(int(width), _MAX_DIM))
         height = max(1, min(int(height), _MAX_DIM))
     except Exception:
-        width, height = 800, 600
+        width, height = _WIDTH_DEFAULT, _HEIGHT_DEFAULT
 
     vp = app.activeViewport
     if not vp:
+        if _drawing_common.active_drawing() is not None:
+            return error("No viewport is available for this drawing. Export it with "
+                         "drawing_export(format='pdf', file_path=...) to inspect its sheets.")
         return error("No active viewport (is a document open?).")
 
-    # 'fit_to' frames the camera on ONE occurrence (best-effort: temporarily isolate it so fit()
-    # tightens onto it, then restore visibility). Returns the original visibility so a read tool
-    # leaves no permanent change.
+    # The output path is prepared BEFORE the camera moves, so an unusable destination refuses
+    # without having reoriented the user's view for a picture that is not going to land.
+    out_path, perr = _export.prepare_out_path(file_path, _PNG_EXT)
+    if perr:
+        return error(perr)
+
+    # 'fit_to' frames the camera on ONE subject: the occurrence is isolated (a body's siblings are
+    # hidden) so fit() tightens onto it; the restore puts the visibility back, and a modified flag
+    # the isolate set stays set.
     saved_camera = None
     restore_fit_to = None
     want_fit = (fit_to or "").strip()
     if want_fit:
-        restore_fit_to, fit_err = _isolate_for_fit(want_fit)
+        restore_fit_to, _fit_target, fit_err = _isolate_for_fit(want_fit)
         if restore_fit_to is None:
-            return error(fit_err or f"fit_to: no occurrence matched '{want_fit}'. "
-                         "Use design_get(include=['tree']) to list.")
+            return error(fit_err or f"fit_to: nothing matched '{_common.short_ref(want_fit)}'. "
+                         "Use design_get(include=['tree']) for occurrences, find_geometry for a body.")
 
     # Reorient the camera if a specific view was requested, saving the user's current
     # camera so we can restore it afterward (a read tool shouldn't permanently change
     # the user's view as a side effect).
-    if view != "current" or want_fit or (zoom and zoom != 1.0):
+    zoom_warning = None
+    camera_snapshot_warning = None
+    standoff_note = None
+    smooth_warning = None
+    # A named view frames the visible geometry (aimed at the current distance it framed a 50 mm
+    # part as a blank shot); 'current' keeps the user's framing unless 'fit' asks, and a fit_to
+    # subject always needs the fit that frames it.
+    want_fit_view = bool(fit) or bool(want_fit) or view != "current"
+    if view != "current" or want_fit_view or (zoom and zoom != 1.0):
+        # Captured OUTSIDE the try: a failure inside can already have moved the camera, and the
+        # failure exit below can only put it back if the snapshot was taken first.
+        saved_camera = safe(lambda: vp.camera)
+        if saved_camera is None:
+            camera_snapshot_warning = (
+                "The camera could not be captured before this shot, so the viewport is LEFT at "
+                "the capture view (no restore was possible) - view_set(orient) re-aims it.")
         try:
-            saved_camera = vp.camera          # snapshot of the user's current view
-            cam = vp.camera
             if view != "current":
-                # Every named view resolves in the shared table (_VIEWS is built from it). Set the
-                # camera EXPLICITLY to exact world-axis vectors so the view is GUARANTEED square to
-                # world (not a rotate-toward that leaves a tilt). target keeps the current focus;
-                # eye is placed along the exact look direction.
-                look, up = _ortho_camera_vectors(view)
-                tgt = cam.target
-                dist = safe(lambda: cam.eye.distanceTo(cam.target), 100.0) or 100.0
-                cam.eye = adsk.core.Point3D.create(
-                    tgt.x - look[0] * dist, tgt.y - look[1] * dist, tgt.z - look[2] * dist)
-                cam.upVector = adsk.core.Vector3D.create(*up)
-                if _is_ortho_face(view):
-                    cam.cameraType = adsk.core.CameraTypes.OrthographicCameraType
-            vp.camera = cam                   # assigning back applies the change
-            vp.fit()
-            # zoom: scale the camera-to-target distance after fitting (>1 zooms OUT, <1 zooms IN).
+                # Every named view resolves in the shared table (_VIEWS is built from it). The
+                # orient answers the standoff it FELL BACK to, or None when the camera's own
+                # eye-target distance was the one it placed the eye at.
+                fallback_cm, smooth_error = _view_common.apply_named_view(
+                    vp, view, fit=want_fit_view, smooth=_view_common.SCREENSHOT_GLIDE)
+                if smooth_error:
+                    smooth_warning = f"isSmoothTransition could not be set: {smooth_error}."
+                if fallback_cm is not None:
+                    cm = f"{fallback_cm:g}"
+                    standoff_note = (
+                        f"standoff_fallback_cm={cm}: the camera's eye-target distance did not read "
+                        f"as a positive number, so the eye was placed {cm} cm from the target along "
+                        "the view direction before the fit.")
+            elif want_fit_view:
+                vp.fit()
+            # zoom: scale how much the view shows after fitting (>1 zooms OUT, <1 zooms IN).
             z = float(zoom or 1.0)
             if z and z != 1.0 and z > 0:
                 cam = vp.camera
                 try:
-                    cam.viewExtents = cam.viewExtents * z   # smaller extents = zoomed in
-                    vp.camera = cam
-                except Exception:
-                    pass
+                    if not _view_common.scale_view(cam, z):
+                        raise RuntimeError("neither the camera's extents nor its eye took it")
+                    requested = _view_common.camera_frame(cam)
+                    landed, zoom_smooth_error = _view_common.apply_camera(
+                        vp, cam, fit=False, smooth=_view_common.SCREENSHOT_GLIDE)
+                    if not _view_common.camera_restored(landed, requested):
+                        raise RuntimeError("the read-back camera framing does not match the requested zoom")
+                    if zoom_smooth_error and not smooth_warning:
+                        smooth_warning = f"isSmoothTransition could not be set: {zoom_smooth_error}."
+                except Exception as e:
+                    # A dropped zoom is a request the image does not honour - say so rather than
+                    # returning a fitted shot as if the zoom had applied.
+                    zoom_warning = (f"zoom={z} could NOT be applied ({e}) - the image shows the "
+                                    "camera framing that read back.")
         except Exception as e:
-            if restore_fit_to:
-                restore_fit_to()
-            return error(f"Failed to set view '{view}': {e}")
+            # The orient failed AFTER the camera may already have moved and AFTER fit_to hid the
+            # other occurrences, so this exit owes both restores: the camera goes back here or
+            # nowhere, and a bulb the restore could not put back is named here or nowhere.
+            cam_msg = _restore_camera(vp, saved_camera)
+            stuck_msg = _restore_message(restore_fit_to)
+            return error(" ".join(m for m in (f"Failed to set view '{view}': {e}",
+                                              cam_msg, stuck_msg) if m))
 
-    temp_path = None
     try:
-        fd, temp_path = tempfile.mkstemp(prefix="fe_mcp_shot", suffix=".png")
-        os.close(fd)
-        # Force the viewport to render the visibility/camera changes before the grab - otherwise the
-        # capture can race an un-refreshed frame (an isolate that hasn't drawn yet reads as blank).
-        safe(lambda: vp.refresh())
-        did = vp.saveAsImageFile(temp_path, width, height)
-        if not did or not os.path.exists(temp_path):
-            return error("Viewport capture failed (saveAsImageFile returned false).")
-        with open(temp_path, "rb") as f:
-            b64 = base64.b64encode(f.read()).decode("ascii")
-        content = []
-        note = _active_component_note(_common.design())
-        if note:
-            content.append({"type": "text", "text": note})
-        content.append({"type": "image", "data": b64, "mimeType": "image/png"})
-        return {"content": content, "isError": False}
+        b64, cerr = _view_common.capture_png_b64(
+            vp, width, height, transparent_background=transparent_background,
+            anti_aliased=anti_aliased)
+        result = error(cerr) if cerr else None
+        if result is None:
+            content = []
+            note = _active_component_note(_common.design())
+            if note:
+                content.append({"type": "text", "text": note})
+            written = None
+            if out_path:
+                # A requested file that did not land is a FAILURE, not an ok carrying the inline
+                # image: the caller asked for a file to hand on (drawing_insert_image takes a local
+                # path), and a false ok would send it looking for one that is not there.
+                size, werr = _write_png(b64, out_path)
+                if werr:
+                    result = error(werr)
+                else:
+                    written = (f"PNG also written to disk: file_path={out_path} "
+                               f"size_bytes={size}. drawing_insert_image places it on a drawing "
+                               "sheet.")
+            if result is None:
+                if written:
+                    content.append({"type": "text", "text": written})
+                content.append({"type": "image", "data": b64, "mimeType": "image/png"})
+                result = ok(content=content)
     except Exception as e:
-        return error(f"Screenshot error: {e}")
-    finally:
-        # Restore the user's original camera if we changed it.
-        if saved_camera is not None:
-            try:
-                vp.camera = saved_camera
-            except Exception:
-                pass
-        # Restore visibility if fit_to isolated something.
-        if restore_fit_to:
-            try:
-                restore_fit_to()
-            except Exception:
-                pass
-        if temp_path and os.path.exists(temp_path):
-            try:
-                os.unlink(temp_path)
-            except Exception:
-                pass
+        result = error(f"Screenshot error: {e}")
+
+    # Restore the user's original camera if we changed it, and the visibility fit_to isolated -
+    # each failure is NAMED, never swallowed.
+    cam_msg = _restore_camera(vp, saved_camera)
+    stuck_msg = _restore_message(restore_fit_to)
+    # The standoff rides only a shot that produced an image: a failed capture placed an eye but
+    # returned no picture to describe. view_screenshot_multi records the same way.
+    placed = standoff_note if not result.get("isError") else None
+    smooth = smooth_warning if not result.get("isError") else None
+    extra = " ".join(m for m in (placed, smooth, zoom_warning, camera_snapshot_warning,
+                                 cam_msg, stuck_msg) if m)
+    if extra:
+        if result.get("isError"):
+            return error(result.get("message", "") + " " + extra)
+        result["content"].insert(0, {"type": "text", "text": extra})
+    return result
 
 
 TOOL_DESCRIPTION = (
-    "Capture a screenshot of the current Fusion viewport and return it as an image "
-    "so you can visually inspect the model and verify your work. Optionally set "
-    "'view' to reorient the camera (default 'current' = leave as-is). "
-    "'width'/'height' set the pixel size (default 800x600, max 4096). 'zoom' scales the view after "
-    "fitting (>1 zooms OUT, <1 zooms IN; default 1). 'fit_to' frames the camera on ONE occurrence "
-    "by name (best-effort: it isolates that occurrence for the shot, then restores visibility). "
-    "Take a screenshot before editing to understand the model, and after to confirm changes."
+    "Capture the current Fusion viewport as an image; 'file_path' also writes the PNG to disk, and "
+    "the image still returns inline. view_screenshot_multi captures several views at once."
 )
 
 tool = (
     Tool.create_simple(name="view_screenshot", description=TOOL_DESCRIPTION)
-    .add_input_property(*_inputs.Choice("view", list(_VIEWS), default="current",
-            description="Camera orientation.").as_property())
-    .add_input_property("width", {"type": "integer", "description": "Width in px (1-4096, default 800)."})
-    .add_input_property("height", {"type": "integer", "description": "Height in px (1-4096, default 600)."})
-    .add_input_property("zoom", {"type": "number", "description": "Zoom factor after fitting (>1 out, <1 in; default 1)."})
+    .add_input_property(*_inputs.Choice("view", list(_VIEWS), default="current").as_property())
+    .add_input_property("width", {"type": "integer"})
+    .add_input_property("height", {"type": "integer"})
+    .add_input_property("zoom", {"type": "number",
+            "description": "Applied after the frame: >1 out, <1 in."})
+    .add_input_property("fit", {"type": "boolean",
+            "description": "Frame the visible geometry for view='current' (a named view always does)."})
     .add_input_property(*_FIT_TO.as_property())
+    .add_input_property("transparent_background", {"type": "boolean"})
+    .add_input_property("anti_aliased", {"type": "boolean"})
+    .add_input_property("file_path", {"type": "string",
+            "description": "Also write the PNG to this local path."})
     .strict_schema()
 )
 
-item = Item.create_tool_item(tool=tool, write="read", handler=handler, run_on_main_thread=True)
+# write="write": 'file_path' writes a caller-named PNG to local disk and an existing file at that
+# path is overwritten without a refusal, so this tool cannot sit in the auto-approve read bucket -
+# the name keeps its Acquire verb (see test_tool_naming.py's write-verb exemption).
+item = Item.create_tool_item(
+    tool=tool, write="write", handler=handler, run_on_main_thread=True,
+    verification=Verification(
+        kind="inline", rung="value",
+        evidence_test="tests/unit/test_view_screenshot.py::TestFilePathWrite"
+                      "::test_a_zero_byte_write_is_a_failure_not_an_ok_carrying_the_image"))
 
 
 def register_tool():

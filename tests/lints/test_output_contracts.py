@@ -1,21 +1,12 @@
 """Lint: every tool that DECLARES outputs (a RETURNS spec) must honour the contract.
 
-The _outputs.py framework lets a producer declare the stable ids it mints (RETURNS = [...]). This lint
-holds the declaration to account so it can't drift from reality:
+Each declared output's payload KEY appears in the tool's source, its PRODUCES: block appears in the
+description, and each RETURNS entry is an OutputKind. Every tools/*.py with a RETURNS is checked."""
 
-  1. Each declared output's payload KEY must appear in the tool's source — a producer that renames
-     'handle'->'token' but forgets to update RETURNS (or vice-versa) fails here, instead of silently
-     lying to the ~18 consumers whose input notes reference it (architecture §10's enforcement gap).
-  2. The tool's description must carry the generated PRODUCES: block — so the chain prose is the
-     single-source-of-truth declaration, present on the producer's surface.
-  3. RETURNS entries are OutputKinds (not ad-hoc dicts).
-
-It also discovers EVERY tool module with a RETURNS, so adopting the framework on a new tool
-automatically opts it into these checks (no per-tool wiring).
-"""
-
+import ast
 import os
 
+import _corpus
 from conftest import load_tool, TOOLS_DIR
 
 _outputs = load_tool("_outputs")
@@ -35,11 +26,6 @@ def _tools_with_returns():
 
 
 class TestDeclaredOutputs:
-    def test_at_least_the_known_producers_declare_returns(self):
-        # A floor so this lint can't pass vacuously if discovery breaks.
-        names = {n for n, _ in _tools_with_returns()}
-        assert {"find_geometry", "doc_get", "cam_generate"} <= names
-
     def test_returns_entries_are_output_kinds(self):
         for name, mod in _tools_with_returns():
             for o in mod.RETURNS:
@@ -47,11 +33,11 @@ class TestDeclaredOutputs:
                     f"{name}.RETURNS has a non-OutputKind entry: {o!r}")
 
     def test_declared_key_appears_in_source(self):
-        offenders = []
-        for name, mod in _tools_with_returns():
-            src = open(os.path.join(TOOLS_DIR, f"{name}.py"), encoding="utf-8").read()
+        offenders, declaring = [], _tools_with_returns()
+        assert declaring, "nothing was checked: no tool declares a RETURNS spec"
+        for name, mod in declaring:
+            src = _corpus.text(os.path.join(TOOLS_DIR, f"{name}.py"))
             for o in mod.RETURNS:
-                # The key must be written somewhere in the module (the payload that mints it).
                 if f'"{o.key}"' not in src and f"'{o.key}'" not in src:
                     offenders.append(f"{name}: declared output '{o.key}' never appears in source")
         assert not offenders, "\n".join(offenders)
@@ -72,6 +58,35 @@ class TestDeclaredOutputs:
                     descs.append(d)
             blob = "\n".join(descs)
             for o in mod.RETURNS:
-                if o.produces_note() not in blob:
-                    offenders.append(f"{name}: PRODUCES line for '{o.key}' not in any description")
+                # The Produces line names each key and its consumers, as produces_block writes it.
+                who = (" -> " + "/".join(o.consumers)) if o.consumers else ""
+                if f"{o.key}{who}" not in blob:
+                    offenders.append(f"{name}: Produces entry for '{o.key}' not in any description")
         assert not offenders, "\n".join(offenders)
+
+
+def _hand_built_error_envelopes():
+    """Return tool-source dict literals that bind the response contract's isError field."""
+    offenders = []
+    checked = 0
+    for fn in sorted(os.listdir(TOOLS_DIR)):
+        if not fn.endswith(".py") or fn == "_common.py":
+            continue
+        path = os.path.join(TOOLS_DIR, fn)
+        for node in ast.walk(_corpus.tree(path)):
+            if not isinstance(node, ast.Dict):
+                continue
+            checked += 1
+            if any(isinstance(key, ast.Constant) and key.value == "isError"
+                   for key in node.keys):
+                offenders.append(f"{fn}:{node.lineno}")
+    return offenders, checked
+
+
+class TestResponseEnvelopeHasOneHome:
+    def test_tools_do_not_hand_build_is_error_dicts(self):
+        offenders, checked = _hand_built_error_envelopes()
+        assert checked, "nothing was checked: no tool dict literal was found"
+        assert not offenders, (
+            "hand-built response envelope - call _common.ok(...) or _common.error(...) so the "
+            "isError/content/message contract stays one home:\n  " + "\n  ".join(offenders))

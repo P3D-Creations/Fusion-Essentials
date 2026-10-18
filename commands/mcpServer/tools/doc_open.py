@@ -7,13 +7,16 @@ rejects a configured design); the is_cam_template flag guards the crash-prone AP
 multi-reference CAM template.
 """
 
+import time
+
 import adsk.core
 
 from ..mcp_primitives.tool import Tool
-from ..mcp_primitives.item import Item
+from ..mcp_primitives.item import Item, Verification
 from ..mcp_primitives.registry import register
-from ._common import ok, error, safe
+from ._common import counted, ok, error, safe, read_flag
 from ._data_common import _b64url_decode, _urn_candidates, _resolve_data_file
+from . import _write_guard
 
 app = adsk.core.Application.get()
 
@@ -44,6 +47,32 @@ def _open_document(data_file):
     return None, None, "openUsingContext returned no document"
 
 
+def _still_open(document):
+    """Whether the prior active document remains in the session after an open."""
+    if safe(lambda: bool(app.activeDocument == document)) is True:
+        return True
+    documents = safe(lambda: app.documents)
+    count = counted(lambda: documents.count) if documents is not None else None
+    if count is None:
+        return None
+    if count == 0:
+        return False if safe(lambda: document.isValid) is False else None
+    unreadable = False
+    for index in range(count):
+        candidate = safe(lambda index=index: documents.item(index))
+        if candidate is None:
+            unreadable = True
+            continue
+        same = safe(lambda candidate=candidate: bool(candidate == document))
+        if same is True:
+            return True
+        if same is None:
+            unreadable = True
+    if unreadable:
+        return None
+    return False if safe(lambda: document.isValid) is False else None
+
+
 def handler(file_id: str = "", is_cam_template: bool = False,
             force_api_open: bool = False) -> dict:
     """See TOOL_DESCRIPTION."""
@@ -59,6 +88,7 @@ def handler(file_id: str = "", is_cam_template: bool = False,
         return ok({
         "opened": False,
         "refused_api_open": True,
+        "acted_on": None,
         "file_id": raw,
         "note": "This is declared a multi-reference CAM template. Opening it (or even resolving "
         "its references) via the API crashes Fusion, so the API open is refused. Open "
@@ -66,10 +96,9 @@ def handler(file_id: str = "", is_cam_template: bool = False,
         "workspace_orient before continuing. This is the only stable path for these docs.",
         })
 
-    # DECLARE-INTENT default: with no intent declared, REFUSE rather than silently take the API path.
-    # The API path resolves the file (findFileById + openUsingContext) - and on a multi-ref CAM
-    # template that resolution/open is the crash. Since CAM-ness can't be auto-detected, a bare call
-    # is treated as unsafe-by-default: the caller must say which path they mean.
+    # DECLARE-INTENT default: on a multi-ref CAM template the API resolve/open (findFileById +
+    # openUsingContext) is the crash on Fusion 2705.1.4, and CAM-ness cannot be auto-detected.
+    # Re-probe on the next major: force_api_open=true on a COPY of one template, scratch session.
     if not force_api_open:
         return error(
     "doc_open needs you to DECLARE INTENT. "
@@ -85,54 +114,122 @@ def handler(file_id: str = "", is_cam_template: bool = False,
     "design_get(include=['tree']) / cam_get(include=['references']) (it may not exist or you may "
     "lack access).")
 
-    is_configured = bool(safe(lambda: data_file.isConfiguredDesign, False))
-
+    # An assembly's open pulls its whole reference family in, so the cost is counted rather than
+    # guessed at: the open documents before and after, and the seconds the call itself took.
+    open_before = counted(lambda: app.documents.count)
+    previous = safe(lambda: app.activeDocument)
+    previous_record = ({"name": safe(lambda: previous.name),
+                        "document_handle": _write_guard.document_handle(previous),
+                        "is_modified": read_flag(lambda: previous.isModified)}
+                       if previous is not None else None)
+    started = time.monotonic()
     doc, method, err = _open_document(data_file)
+    elapsed = round(time.monotonic() - started, 1)
     if not doc:
         return error(f"Failed to open '{safe(lambda: data_file.name) or raw}': {err}")
+    open_after = counted(lambda: app.documents.count)
+    loaded = (open_after - open_before
+              if open_before is not None and open_after is not None else None)
+    previous_still_open = _still_open(previous) if previous is not None else None
+    previous_closed = (not previous_still_open if previous_still_open is not None else None)
+
+    # The identity and the configured flag are the OPENED document's own, never the request's.
+    asked_id, opened_id = safe(lambda: data_file.id), safe(lambda: doc.dataFile.id)
+    # Compared only as two lineage urns: a version urn on either side is not that file's identity.
+    comparable = all(isinstance(i, str) and ":dm.lineage:" in i for i in (asked_id, opened_id))
+    if comparable and asked_id != opened_id:
+        asked_name = safe(lambda: data_file.name)
+        asked_project = safe(lambda: data_file.parentProject.name)
+        where = (f" The file asked for reads name '{asked_name}' in project '{asked_project}'."
+                 if asked_name and asked_project else "")
+        displaced = (f" Opening also closed the prior active document "
+                     f"'{previous_record['name']}' ({previous_record['document_handle']}); that "
+                     "handle expired. Call doc_get for the current session."
+                     if previous_closed is True else "")
+        return error(
+            f"The document that opened is '{safe(lambda: doc.name)}' ({opened_id}), not the file "
+            f"asked for ({asked_id}).{where} It stays open; discard it with doc_close(name="
+            f"'{_write_guard.document_handle(doc) or safe(lambda: doc.name)}', save_changes=false)."
+            f"{displaced}")
+    is_configured = read_flag(lambda: doc.dataFile.isConfiguredDesign)
 
     info = {
     "opened": True,
     "document_name": safe(lambda: doc.name),
-    "is_active": safe(lambda: app.activeDocument is doc),
+    # EQUALITY, never identity: Document wrappers are not identity-stable (measured live -
+    # `is` reads False for the active document itself); `==` compares the underlying handle.
+    "is_active": read_flag(lambda: app.activeDocument == doc),
     "is_configured_design": is_configured,
     "open_method": method,
     "resolved_id": resolved,
+    "document_id": opened_id or None,
+    # This document's OWN direct references, the same read workspace_orient publishes - null when
+    # the collection did not read. MEASURED: an assembly reading 9 here loaded 27 documents, so
+    # this is not the count the open walked; doc_get's open_count is that one.
+    "referenced_documents": counted(lambda: doc.documentReferences.count),
+    # What the open actually COST: the seconds it ran, and how many more documents are open now
+    # than were before it. null where either census did not read - never a coerced 0.
+    "open_seconds": elapsed,
+    "documents_loaded": loaded,
+    "previous_active_closed": previous_closed,
+    "closed_previous_active": previous_record if previous_closed is True else None,
     "note": None,
     }
+    # Publish the opened handle, and name it as acted_on only after active-document equality confirms it.
+    info["document_handle"] = _write_guard.document_handle(doc)
+    info["acted_on"] = ({
+        "name": info["document_name"],
+        "document_id": safe(lambda: doc.dataFile.id),
+        "document_handle": info["document_handle"],
+    } if info["is_active"] is True else None)
     if resolved and resolved != raw:
         # Be transparent that we normalized a URL/alternate form to a URN.
         info["input"] = raw
 
     if is_configured:
         info["configured_design_note"] = (
-    "This is a Configured Design. It is now open at its active configuration; read its "
-    "configurations from the open design's configurationTopTable, and switch the active "
-    "one with ConfigurationRow.activate()."
+    "This is a Configured Design. It is open at its active configuration. Call "
+    "design_get(include=['configurations']), then design_configure(action='activate', "
+    "name=...) to switch."
         )
 
-    # Opening a cloud document is asynchronous: the open call can return before the design is
-    # fully loaded and active. We deliberately do NOT sleep/poll here - this handler runs on
-    # Fusion's main (UI) thread, the same thread that loads the document, so blocking would
-    # stall the load AND freeze the UI. Report status honestly and tell the agent how to confirm.
+    # Opening a cloud document is asynchronous, and this handler runs on the same main thread that
+    # loads it - blocking here would stall the load AND freeze the UI, so the status is reported as
+    # read and the caller is told how to confirm.
+    parts = []
+    if not comparable:
+        parts.append("The opened document's own id was not compared with the file asked for (a "
+                     "lineage urn did not read); resolved_id is the request. Confirm with doc_get.")
+    if loaded is not None and loaded > 1:
+        parts.append(f"The session open count grew by {loaded} in {elapsed}s - "
+                     "'referenced_documents' counts only the DIRECT ones, so it is not that number. "
+                     "doc_get reports the session census as open_count.")
+    if previous_closed is True:
+        parts.append("Opening this file closed the prior active document "
+                     f"'{previous_record['name']}' ({previous_record['document_handle']}); that "
+                     "handle expired. documents_loaded is the net change in open count. Call "
+                     "doc_get for the current session before restoring another document.")
+    elif previous is not None and previous_closed is None:
+        parts.append("Whether the prior active document remains open could not be read. "
+                     "Call doc_get before restoring it.")
     if info["is_active"] is False:
-        info["note"] = (
+        parts.append(
         "Document is still loading (open is asynchronous). Call workspace_orient after a "
         "moment to confirm it has become the active document before operating on it."
         )
+    elif info["is_active"] is None:
+        parts.append(
+        "The active-document check was unreadable, so activation is unconfirmed. Call doc_get or "
+        "workspace_orient before operating on the opened document."
+        )
+    if parts:
+        info["note"] = " ".join(parts)
 
     return ok(info)
 
 
 TOOL_DESCRIPTION = (
-    "Open a Fusion document by data-model id. 'file_id' = a lineage id (latest version), a versionId "
-    "(that version), a fusionWebURL/source_url (decoded automatically), or a source_id from "
-    "design_get(include=['tree']) / cam_get(include=['references']). Switches the active document; handles configured designs. "
-    "Async - call workspace_orient afterward to confirm it's active. REQUIRED declare-intent flag (a "
-    "missing one has crashed Fusion): pass force_api_open=true for a NORMAL document, OR "
-    "is_cam_template=true for a multi-reference CAM/Manufacture template (which the tool then REFUSES "
-    "to API-open - open those in the Fusion UI, the only stable path). With neither flag it refuses "
-    "and opens nothing. If both, is_cam_template wins."
+    "Open a saved cloud document by its data-model id; it becomes the active document."
 )
 
 tool = (
@@ -140,15 +237,28 @@ tool = (
         name="doc_open",
         description=TOOL_DESCRIPTION,
         input_param_name="file_id",
-        input_param_description="A DataFile lineage/versioned URN, or a Fusion web URL (fusionWebURL/source_url).",
+        input_param_description="A lineage or versioned URN, or a Fusion web URL.",
     )
     .add_input_property("force_api_open", {"type": "boolean",
-            "description": "Declare a NORMAL document: open it via the API (resolve + openUsingContext). REQUIRED for a normal open - without it (and without is_cam_template) the tool refuses, so a forgotten flag can't silently take the crash-prone API path. Default false."})
+            "description": "Required true for a NORMAL doc, unless is_cam_template is."})
     .add_input_property("is_cam_template", {"type": "boolean",
-            "description": "Declare this is a freshly-copied multi-reference CAM template. The tool then REFUSES the API open (which crashes Fusion for these docs) and instructs a manual UI open. Wins over force_api_open. Default false."})
+            "description": "Required true for a CAM template, unless force_api_open is."})
+    .strict_schema()
 )
 
-item = Item.create_tool_item(tool=tool, write="write", handler=handler, run_on_main_thread=True)
+# enforce_timeout=False: the open is a blocking, uninterruptible main-thread call that COMMITS - a
+# large assembly's ran past the server's cap and the document was open regardless, so the timeout
+# only replaced this payload with a false failure.
+item = Item.create_tool_item(
+    tool=tool, write="write", handler=handler, run_on_main_thread=True,
+    enforce_timeout=False,
+    # is_active compares app.activeDocument against the document THIS call opened, and the poller
+    # names the active document again once the async load has caught up.
+    verification=Verification(
+        kind="deferred", poller="workspace_orient",
+        evidence_test="tests/unit/test_doc_open.py::TestAsyncLoadHandoff"
+                      "::test_a_document_not_yet_active_claims_no_load_and_names_the_poller",
+        rung="value"))
 
 
 def register_tool():

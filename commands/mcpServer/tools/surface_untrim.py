@@ -12,7 +12,7 @@ import adsk.core
 import adsk.fusion
 
 from ..mcp_primitives.tool import Tool
-from ..mcp_primitives.item import Item
+from ..mcp_primitives.item import Item, Verification
 from ..mcp_primitives.registry import register
 from ._common import error, ok, safe, scale, target_component
 from . import _common
@@ -36,9 +36,7 @@ _LOOP_TYPES = {
     "internal": "InternalLoopsUntrimType",
 }
 
-_FACES = _inputs.GeometryHandleList(
-    "faces", require="face", required=True,
-    description="The trimmed OPEN-surface faces to restore (loops with no connected face are removed).")
+_FACES = _inputs.GeometryHandleList("faces", require="face", required=True)
 
 
 def _sum_area(faces):
@@ -55,9 +53,9 @@ def untrim_handler(faces=None, loop_type="all", extension=None, units="mm") -> d
     if k is None:
         return error(f"Unknown units '{units}'. Use mm, cm, or in.")
 
-    design = _common.design()
-    if not design:
-        return error("No active design. Create or open a document first (see doc_new).")
+    design, design_refusal = _common.require_design()
+    if design_refusal is not None:
+        return design_refusal
     comp = target_component(design)
 
     face_ents, ferr = _FACES.resolve(faces)
@@ -98,18 +96,13 @@ def untrim_handler(faces=None, loop_type="all", extension=None, units="mm") -> d
         return error(f"Untrim failed: {e}. (Only loops with no connected face, on an OPEN surface, "
                      "can be untrimmed.)")
     if not feature:
-        return error("Untrim returned no feature - the selected loops could not be removed.")
+        return error(_common.no_feature_error(design, "Untrim",
+                                              "The selected loops could not be removed."))
 
     # Read the RESULT faces back. The untrimmed face is a NEW, larger face, so total created-face area
     # vs the input area is the honest signal the extent actually grew (removing an internal hole fills
     # it; removing an external loop extends to the natural boundary - both increase area).
-    created = []
-    ff = safe(lambda: feature.faces)
-    n = int(safe(lambda: ff.count, 0) or 0) if ff else 0
-    for i in range(n):
-        fc = safe(lambda i=i: ff.item(i))
-        if fc is not None:
-            created.append(fc)
+    created = list(_common.iter_collection(safe(lambda: feature.faces)))
     area_after = _sum_area(created)
 
     result_bodies = [safe(lambda b=b: b.name) for b in _common.result_bodies(feature)]
@@ -141,11 +134,7 @@ def untrim_handler(faces=None, loop_type="all", extension=None, units="mm") -> d
 
 
 _DESC = (
-"Untrim surface faces - restore a trimmed face to its underlying (natural) extent, or remove an "
-"internal hole loop. 'faces' are find_geometry face handles on OPEN surface bodies (a solid face is "
-"rejected). 'loop_type': all | external | internal (which boundary loops to remove); 'extension' "
-"optionally extends past the natural boundary (all/external only). Only loops with no connected face "
-"can be untrimmed. Reports 'area_after' vs 'area_before' as the read-back that the extent actually grew.\n"
+"Restore trimmed faces to their natural extent, or remove an internal hole loop.\n"
 + _outputs.produces_block(RETURNS)
 )
 
@@ -155,13 +144,17 @@ surface_untrim_tool = (
     .add_input_property(*_inputs.Choice("loop_type", ["all", "external", "internal"], default="all",
         description="Which boundary loops to remove.").as_property())
     .add_input_property("extension", {"type": "number",
-        "description": "Extend past the natural boundary in 'units' (all/external only; 0 = no extension)."})
+        "description": "In 'units'; past the natural boundary."})
     .add_input_property(*_inputs.UNITS.as_property())
     .add_required_input("faces")
     .strict_schema()
 )
 surface_untrim_item = Item.create_tool_item(
-    tool=surface_untrim_tool, write="write", handler=untrim_handler, run_on_main_thread=True)
+    tool=surface_untrim_tool, write="write", handler=untrim_handler, run_on_main_thread=True,
+    verification=Verification(
+        kind="effect",
+        rung="geometry",
+        evidence_test="tests/unit/test_surface_untrim.py::test_no_growth_reported_honestly"))
 
 
 def register_tool():

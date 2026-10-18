@@ -213,7 +213,7 @@ def _build_section(children, module_id, settings):
         setting_type = setting_metadata.get("type")
         label = str(setting_metadata.get("label", setting_key))
         name = label
-        if layout.needs_wrap(label) and setting_type in ("button", "checkbox", "dropdown", "text"):
+        if layout.needs_wrap(label) and setting_type in ("button", "checkbox", "dropdown", "text", "number"):
             block = children.addTextBoxCommandInput(
                 f'lbl_{len(_input_map)}', '', label, layout.wrap_rows(label), True)
             block.isFullWidth = True
@@ -231,6 +231,15 @@ def _build_section(children, module_id, settings):
             # A free-text value (e.g. the MCP server's bearer token): shown so the user can copy it
             # into a client config, and editable so they can paste their own.
             control = children.addStringValueInput(input_id, name, str(setting_metadata.get("default", "")))
+        elif setting_type == "number":
+            # A whole number (e.g. the MCP server port). The range comes from the setting's own
+            # "min"/"max" when it declares them; the module still validates what it reads.
+            value = setting_metadata.get("default", 0)
+            value = value if type(value) is int else 0
+            low = int(setting_metadata.get("min", 0))
+            high = int(setting_metadata.get("max", 65535))
+            control = children.addIntegerSpinnerCommandInput(input_id, name, low, high, 1,
+                                                             min(max(value, low), high))
         else:
             _input_map.pop(input_id, None)
             continue
@@ -256,6 +265,8 @@ def input_changed_handler(args: adsk.core.InputChangedEventArgs):
                 module_settings[setting_key]["default"] = selected_item.name
         elif isinstance(changed_input, adsk.core.StringValueCommandInput):
             module_settings[setting_key]["default"] = changed_input.value
+        elif isinstance(changed_input, adsk.core.IntegerSpinnerCommandInput):
+            module_settings[setting_key]["default"] = int(changed_input.value)
         elif isinstance(changed_input, adsk.core.BoolValueCommandInput):
             module_settings[setting_key]["default"] = changed_input.value
 

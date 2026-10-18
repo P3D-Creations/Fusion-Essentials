@@ -13,12 +13,17 @@ import adsk.fusion
 from ..mcp_primitives.tool import Tool
 from ..mcp_primitives.item import Item
 from ..mcp_primitives.registry import register
-from ._common import ok, error, safe
+from ._common import apply_rename, ok, error, safe
 from . import _common
 from . import _inputs
 from . import _outputs
-from ._joints import (AXES as _AXES, apply_motion, build_joint_geometry as _joint_geometry_for,
-                      is_joint_origin as _is_joint_origin)
+from . import _assert
+from ._assembly_common import _move_delta, _occ_origin
+from ._joints import (AXES as _AXES, FLIP_HINT, OFFSET_PARAM_NOTE, apply_motion,
+                      build_joint_geometry as _joint_geometry_for,
+                      is_joint_origin as _is_joint_origin, motion_param_names,
+                      normals_oppose as _normals_oppose, pending_move_guard,
+                      planar_outward_normal as _planar_outward_normal)
 
 app = adsk.core.Application.get()
 
@@ -26,22 +31,26 @@ app = adsk.core.Application.get()
 # the joint's own state - no separate assembly_get needed to know if it computed).
 RETURNS = [
     _outputs.ReturnsName("joint_name", of="joint", consumers=["joint_edit", "joint_motion_link"]),
-    _outputs.ReturnsValue("healthy", "whether the joint actually COMPUTES (added != working)"),
+    _outputs.ReturnsValue("healthy", "whether the joint actually COMPUTES (added != working); null "
+                                     "only when neither the joint nor its timeline item answered a "
+                                     "state"),
 ]
 
 _MOTIONS = {"rigid", "revolute", "slider", "cylindrical", "ball"}
 
+# The motions that consume NO axis input. Rigid has no motion to aim; a ball joint's
+# setAsBallJointMotion takes no selectable axis at all - pitch is Z and yaw is X - so it reads
+# neither the axis keyword nor a custom entity. Reporting an axis for either would be a false claim.
+_NO_AXIS_MOTIONS = {"rigid", "ball"}
 
-# The two handle inputs are typed GeometryHandle kinds (require='any' - a joint can land on a face,
-# edge, vertex, or construction/sketch point; _joint_geometry_for does the per-kind validation). Using
-# the kind means resolution + the stale-handle error + the contract note are the shared, single-source
-# path, not hand-rolled here.
-_HANDLE_ONE = _inputs.GeometryHandle(
-    "handle_one", require="any", required=True,
-    description="The FIRST part's geometry to joint at (whichever part is FREE moves).")
-_HANDLE_TWO = _inputs.GeometryHandle(
-    "handle_two", require="any", required=True,
-    description="The SECOND part's geometry to joint at.")
+_AXIS = _inputs.Choice("axis", ["auto", "x", "y", "z"], default="auto",
+                       description="ball uses none.")
+
+
+# require='any': a joint can land on a face, edge, vertex, or construction/sketch point, and
+# _joint_geometry_for does the per-kind validation.
+_HANDLE_ONE = _inputs.GeometryHandle("handle_one", require="any", required=True)
+_HANDLE_TWO = _inputs.GeometryHandle("handle_two", require="any", required=True)
 
 
 def _joint_input_for(entity):
@@ -53,42 +62,9 @@ def _joint_input_for(entity):
     return _joint_geometry_for(entity)
 
 
-def _occ_origin(occ):
-    """The moving occurrence's origin as (x,y,z) cm, from its transform. Parent-relative, which for a
-    root-level part is world; the DISTANCE it moves is frame-invariant either way. None if unreadable."""
-    m = safe(lambda: occ.transform)
-    t = safe(lambda: m.translation) if m is not None else None
-    if t is None:
-        return None
-    return (safe(lambda: t.x, 0.0) or 0.0, safe(lambda: t.y, 0.0) or 0.0, safe(lambda: t.z, 0.0) or 0.0)
-
-
-# Above this the reposition is reported as moved_by. 0.005 cm = 0.05 mm - below it the move is joint
-# solver noise, not a teleport worth flagging.
-_MOVE_TOL_CM = 0.005
-
-
-def _move_delta(before, after):
-    """{distance_mm, direction} if the moving occurrence shifted more than _MOVE_TOL_CM, else None.
-    joint_at aligns the two picked KEYPOINTS (a planar face's CENTROID, an edge's MIDPOINT), so pairing
-    a small feature with a large one repositions the moving part by the keypoint gap - real joint
-    behavior, but it must not be silent (a 10mm face on a 60mm face moved a part ~75mm, live)."""
-    if before is None or after is None:
-        return None
-    dx, dy, dz = after[0] - before[0], after[1] - before[1], after[2] - before[2]
-    dist = (dx * dx + dy * dy + dz * dz) ** 0.5
-    if dist <= _MOVE_TOL_CM:
-        return None
-    inv = 1.0 / dist
-    return {"distance_mm": round(dist * 10.0, 3),
-            "direction": [round(dx * inv, 4), round(dy * inv, 4), round(dz * inv, 4)]}
-
-
 def _axis_entity(entity):
-    """If 'entity' is a cylinder/cone face (or a circular edge), return it as an entity that can
-    define the joint's rotation/slide axis (its own axis). Else None. A pin's joint must rotate about
-    the PIN'S axis, not a world axis the caller guessed - passing a world axis that doesn't match the
-    geometry over-constrains the assembly ('Compute Failed')."""
+    """A cylinder/cone face or circular edge, which can define the joint's rotation/slide axis
+    from its own axis; else None."""
     if isinstance(entity, adsk.fusion.BRepFace):
         st = safe(lambda: entity.geometry.surfaceType)
         if st in (adsk.core.SurfaceTypes.CylinderSurfaceType, adsk.core.SurfaceTypes.ConeSurfaceType):
@@ -99,28 +75,75 @@ def _axis_entity(entity):
     return None
 
 
-def handler(handle_one: str = "", handle_two: str = "", motion: str = "revolute",
-            axis: str = "auto", name: str = "") -> dict:
-    """Joint two parts at two geometry handles (from find_geometry).
+# healthState value -> the state's own name, for the states that are NOT a compute failure. The
+# members are read off adsk.fusion.FeatureHealthStates by NAME, never a hand-typed int.
+_NON_FAILURE_STATES = (("healthy", "HealthyFeatureHealthState"),
+                       ("suppressed", "SuppressedFeatureHealthState"),
+                       ("rolled_back", "RolledBackFeatureHealthState"))
 
-    handle_one / handle_two: the entity-token handles to joint AT (e.g. a rod bore face and a crank
-    pin face). motion: rigid | revolute | slider | cylindrical | ball. axis: 'auto' (default -
-    derive the rotation/slide axis FROM the geometry's own axis, e.g. a cylinder face's axis; this
-    is what you want for a pin so it moves about the PIN, not a world axis) or x | y | z to force a
-    world axis. name: optional joint name. The joint lands at the real geometry; keypoint/proxy/axis
-    rules are handled internally. WRITES.
-    """
+
+def _non_failure_state(joint):
+    """The NAME of the non-failure health state the joint reports, read off the joint first and
+    then its timeline item; None when neither answers a state this build carries a member for."""
+    states = safe(lambda: adsk.fusion.FeatureHealthStates)
+    if states is None:
+        return None
+    for src in (joint, safe(lambda: joint.timelineObject)):
+        hs = safe(lambda src=src: src.healthState) if src is not None else None
+        if hs is None:
+            continue
+        for name, member in _NON_FAILURE_STATES:
+            if hs == safe(lambda m=member: getattr(states, m)):
+                return name
+    return None
+
+
+def _health_verdict(joint):
+    """(healthy, state_name, message) for the created joint, over _assert.compute_state: False on
+    an ERROR or WARNING state with the classifier's condensed text, True on a state that is no
+    failure, None when NEITHER the joint nor its timeline item answered a state at all."""
+    state, failure = _assert.compute_state(joint)
+    if state == "broken":
+        label, msg = failure
+        return False, label, msg
+    if state == "unknown":
+        return None, None, None
+    return True, _non_failure_state(joint), None
+
+
+def _axis_note(mot, ax_name, use_custom):
+    """The note sentence for what the motion axis ACTUALLY is: '' for a motion taking no axis, the
+    geometry's own axis when the custom-direction path ran, else the joint FRAME's axis."""
+    if mot in _NO_AXIS_MOTIONS:
+        return ""
+    if use_custom:
+        return " axis='auto' derived the motion axis from the geometry itself."
+    frame_ax = ax_name if ax_name in _AXES else "z"
+    return (f" The motion axis is the joint geometry FRAME's {frame_ax} axis, NOT world {frame_ax} "
+            "(they coincide only when that frame is world-aligned) - for a true world axis follow "
+            "with joint_edit(world_axis=x/y/z).")
+
+
+def handler(handle_one: str = "", handle_two: str = "", motion: str = "revolute",
+            axis: str = "auto", name: str = "", flip: bool = False) -> dict:
+    """Joint two parts at two geometry handles from find_geometry. 'auto' axis derives the motion
+    axis from the geometry itself; x/y/z are FRAME-relative, and joint_edit(world_axis=) re-points
+    a joint to a true world axis. WRITES."""
     mot = (motion or "revolute").strip().lower()
     if mot not in _MOTIONS:
         return error(f"Unknown motion '{motion}'. Use: {', '.join(sorted(_MOTIONS))}.")
 
-    ax_name = (axis or "auto").strip().lower()
-    if ax_name not in ("auto",) and ax_name not in _AXES:
-        return error(f"Unknown axis '{axis}'. Valid: auto, x, y, z.")
+    ax_name, ax_err = _AXIS.resolve(axis)
+    if ax_err:
+        return error(ax_err)
 
-    design = _common.design()
-    if not design:
-        return error("No active design.")
+    design, design_refusal = _common.require_design()
+    if design_refusal is not None:
+        return design_refusal
+
+    pending = pending_move_guard(design)
+    if pending:
+        return pending
 
     # Resolve each handle via the shared GeometryHandle kind (require='any' - joints accept faces, edges,
     # vertices, construction/sketch points; the per-kind validation happens in _joint_geometry_for). This
@@ -139,11 +162,20 @@ def handler(handle_one: str = "", handle_two: str = "", motion: str = "revolute"
     if err2:
         return error(f"handle_two: {err2}")
 
+    # Sample the two outward normals BEFORE the joint moves anything - the flush face-to-face pick
+    # (normals opposing) is detected from the pre-joint pose.
+    normals_oppose = _normals_oppose(_planar_outward_normal(e1), _planar_outward_normal(e2))
+
     root = design.rootComponent
     try:
         ji = root.joints.createInput(g1, g2)
     except Exception as e:
         return error(f"Could not create joint input from the two geometries: {e}")
+    if flip:
+        try:
+            ji.isFlipped = True
+        except Exception as e:
+            return error(f"Could not apply flip: {e}")
 
     # axis='auto' (default): derive the motion axis from the geometry itself (a cylinder face / round
     # edge), so a pin rotates about the PIN's axis - not a guessed world axis that would over-constrain
@@ -152,9 +184,13 @@ def handler(handle_one: str = "", handle_two: str = "", motion: str = "revolute"
     use_custom = (ax_name == "auto") and (axis_ent is not None)
     did, merr = apply_motion(ji, mot, _AXES.get(ax_name, 2), axis_ent if use_custom else None)
     if merr or not did:
-        return error(f"Could not set {mot} motion: {merr or 'rejected'}. "
-    "(For a world axis pass axis=x/y/z; 'auto' needs a cylinder face / round edge "
-    "to derive the axis from.)")
+        # The axis advice only applies to a motion that HAS an axis - offering it on a ball/rigid
+        # failure would contradict the input's own "ball uses none" and send the caller chasing a
+        # knob this motion never read.
+        hint = ("" if mot in _NO_AXIS_MOTIONS else
+                " (For a frame-relative axis pass axis=x/y/z; 'auto' needs a cylinder face / round "
+                "edge to derive the axis from.)")
+        return error(f"Could not set {mot} motion: {merr or 'rejected'}.{hint}")
 
     # capture BOTH occurrences' origins BEFORE add() - the joint repositions parts to align the picked
     # keypoints, and that move must be reported, not silent (see _move_delta). Either side can be the
@@ -171,40 +207,80 @@ def handler(handle_one: str = "", handle_two: str = "", motion: str = "revolute"
     if not joint:
         return error("Joint creation returned nothing.")
 
-    nm = (name or "").strip()
-    if nm:
-        safe(lambda: setattr(joint, "name", nm))
+    joint_name_final, rename_warning = apply_rename(joint, name)
 
     # report the joint's resulting occurrences so the caller can verify the wiring
     o1 = safe(lambda: joint.occurrenceOne.name)
     o2 = safe(lambda: joint.occurrenceTwo.name)
     # CHECK HEALTH at the source: a joint can be ADDED yet fail to COMPUTE (over-constrained) - the
     # 'Compute Failed' the user sees first. Surface it here so the caller doesn't trust a broken joint.
-    hs = safe(lambda: joint.healthState)
-    healthy = (hs is None) or (hs == 0)
+    healthy, health_state, failure_message = _health_verdict(joint)
     out = {
     "jointed": True,
-    "joint_name": safe(lambda: joint.name),
+    "joint_name": joint_name_final,
     "motion": mot,
-    "axis": ("auto(geometry)" if use_custom else ax_name) if mot != "rigid" else None,
+    "axis": None if mot in _NO_AXIS_MOTIONS else ("auto(geometry)" if use_custom else ax_name),
     "healthy": healthy,
+    "health_state": health_state,
+    "flipped": bool(flip),
     "geometry_one": l1,
     "geometry_two": l2,
     "occurrence_one": o1,
     "occurrence_two": o2,
-    "note": "Joint created AT the geometry. axis='auto' derived the motion axis from the "
-    "geometry itself. Verify with assembly_get (is_healthy + positions).",
+    "note": "Joint created AT the geometry." + _axis_note(mot, ax_name, use_custom)
+    + " Verify with assembly_get (is_healthy + positions).",
     }
-    if not healthy:
-        msg = (safe(lambda: joint.errorOrWarningMessage) or "").split("Compute Failed")[0].strip()
-        out["health_warning"] = ("This joint FAILED TO COMPUTE (likely over-constrained): "
-                                 + (msg[:200] or "conflicts with assembly relationships"))
+    if rename_warning:
+        out["rename_warning"] = rename_warning
+    mp = motion_param_names(joint)
+    if mp:
+        out["model_parameters"] = mp
+        out["note"] += OFFSET_PARAM_NOTE
+    # The flush face-to-face pick without flip: the joint aligns the two geometry frames Z-onto-Z
+    # (each planar face's frame Z = its OUTWARD normal), so opposing normals force a 180-deg rotation
+    # of the free part - live-verified, typically embedding it in the other part. Say so.
+    if normals_oppose and not flip:
+        out["flip_hint"] = FLIP_HINT
+    if healthy is False:
+        # _assert's condensation: Fusion's errorOrWarningMessage repeats its sentence joined by
+        # 'Compute Failed' plus the joint's name, and a raw slice of that blob lands mid-word.
+        msg = _assert.compute_failure_message(failure_message, 200)
+        removal = (f"design_delete_feature(feature={joint_name_final!r})" if joint_name_final else
+                   "design_delete_feature(feature=...) after assembly_get names it")
+        return error(f"Joint {joint_name_final!r} WAS CREATED but FAILED TO COMPUTE "
+                     f"(health state: {health_state}): {msg or 'conflicts with assembly relationships'}. "
+                     f"It REMAINS in the timeline; remove it with {removal}, or fix its inputs with "
+                     "joint_edit. Read assembly_get before relying on its positions; a part locked "
+                     "by assembly_ground(ground_to_parent=true) can conflict with a joint that moves it.")
+    elif healthy is None:
+        # NEITHER the joint nor its timeline item answered a state - not a failure and not a clean
+        # compute; claiming either would be a verdict this read never took.
+        out["health_warning"] = ("Neither this joint nor its timeline item answered a health state, "
+                                 "so whether it computes is UNVERIFIED here - 'healthy' is null. "
+                                 "Re-read it with assembly_get (is_healthy / broken_joints).")
+    elif health_state in ("suppressed", "rolled_back"):
+        # A state that is not a compute failure but is not an active compute either: published by
+        # NAME, with no claim about what the joint does or does not position.
+        out["note"] += (f" This joint's health state reads '{health_state}' - not a compute failure. "
+                        "Read what it positions with assembly_get.")
+    elif health_state is None:
+        # A state ANSWERED that no name in this tool's table matches. 'healthy' reports what was
+        # read - not a compute failure - and no state name is claimed for it.
+        out["note"] += (" This joint's compute state answered a value this tool has no name for - "
+                        "it is not a compute failure, so 'healthy' is true and 'health_state' is "
+                        "null. Read what it positions with assembly_get.")
 
     # Report how far a part was repositioned to align the keypoints. The move is legitimate joint
     # behavior (keypoints align at a face CENTROID / edge MIDPOINT) - flagging it just ends the silence
     # that let a mismatched-size pair teleport a part unnoticed. Whichever occurrence moved more wins.
-    candidates = [(o1, _move_delta(before_one, _occ_origin(occ_one))),
-                  (o2, _move_delta(before_two, _occ_origin(occ_two)))]
+    after_one, after_two = _occ_origin(occ_one), _occ_origin(occ_two)
+    if any(occ is not None and (before is None or after is None)
+           for occ, before, after in ((occ_one, before_one, after_one),
+                                      (occ_two, before_two, after_two))):
+        out["movement_warning"] = ("Occurrence translation was not read on both sides; moved_by "
+                                   "is incomplete. Re-read positions with assembly_get.")
+    candidates = [(o1, _move_delta(before_one, after_one)),
+                  (o2, _move_delta(before_two, after_two))]
     moved_name, moved = max(((n, m) for n, m in candidates if m),
                             key=lambda nm: nm[1]["distance_mm"], default=(None, None))
     if moved:
@@ -218,16 +294,10 @@ def handler(handle_one: str = "", handle_two: str = "", motion: str = "revolute"
 
 
 TOOL_DESCRIPTION = (
-                                 "Joint two parts AT specific geometry (an offset pin/bore center), not collapsed to part "
-                                 "origins like an ':origin' snap. handle_one/handle_two are find_geometry handles (not "
-                                 "names/snap-strings; re-find if stale after a model edit). The joint ALIGNS the picked "
-                                 "keypoints (face CENTROID, edge MIDPOINT) and MOVES whichever occurrence is FREE "
-                                 "(grounding wins; 'moved_by' names the actual mover). A placed part gets REPOSITIONED "
-                                 "(restore offsets with joint_edit). motion: "
-                                 "revolute/slider/cylindrical/ball/rigid. axis: "
-                                 "'auto' (from the geometry) unless forcing a world x/y/z. If it can't solve in the current pose "
-                                 "the joint is still added with healthy=false - the returned 'healthy' flag is authoritative.\n"
-                                 + _outputs.produces_block(RETURNS)
+    "Joint two parts at two find_geometry handles - the FREE occurrence is the one moved. "
+    "'healthy' is null when no compute state answered. joint_create takes names or snap-strings "
+    "instead.\n"
+    + _outputs.produces_block(RETURNS)
 )
 
 joint_at_tool = (
@@ -236,12 +306,15 @@ joint_at_tool = (
     .add_input_property(*_HANDLE_TWO.as_property())
     .add_input_property(*_inputs.joint_motion(
         "motion", options=("rigid", "revolute", "slider", "cylindrical", "ball"),
-        default="revolute", description="Joint motion type (planar/pin_slot not supported here).").as_property())
-    .add_input_property("axis", {"type": "string", "description": "auto (default - derive axis from the geometry, e.g. a cylinder face's axis) | x | y | z (force a world axis). WARNING: forcing an axis ROTATES the free occurrence to align - it can swing a positioned part out of place. Prefer auto."})
-    .add_input_property("name", {"type": "string", "description": "Optional joint name."})
+        default="revolute", description="").as_property())
+    .add_input_property(*_AXIS.as_property())
+    .add_input_property("flip", {"type": "boolean"})
+    .add_input_property("name", {"type": "string"})
     .strict_schema()
 )
-joint_at_item = Item.create_tool_item(tool=joint_at_tool, write="write", handler=handler, run_on_main_thread=True)
+joint_at_item = Item.create_tool_item(tool=joint_at_tool, write="write", handler=handler,
+                                      run_on_main_thread=True,
+                                      postconditions=[_assert.ChildGeometryMoved()])
 
 
 def register_tool():

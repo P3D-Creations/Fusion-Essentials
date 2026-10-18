@@ -43,6 +43,7 @@ htmlcov/
 .coverage
 .coverage.*
 .cov_tmp.*
+tests/.coverage_report.json
 .cache
 nosetests.xml
 coverage.xml
@@ -155,20 +156,38 @@ cython_debug/
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 #.idea/
 
-# Claude Code: machine-local and session scaffolding never ship. The exemplar skill and the shared
-# settings.json (a worked example of scoping agent tool-call approvals) are deliberately tracked.
+# Claude Code: machine-local and session scaffolding never ship. Workflow skills in .agents/skills/
+# and their .claude/skills/ copies, the shared
+# settings.json (a worked example of scoping agent tool-call approvals) and the role files under
+# .agents/roles/ (how the team of agents that built the server works) and the thin client files in
+# .claude/agents/ that point at them are deliberately tracked.
 .claude/settings.local.json
+.claude/skills/fe-review-*/
 CLAUDE.local.md
+# The project rules are the AGENTS.md files. A CLAUDE.md is a local file for a client that does not
+# read AGENTS.md (CONTRIBUTING.md says when) and is never committed.
+CLAUDE.md
 
-# Plans / review scaffolding: stand-up-the-work notes, useful while work is in flight, removed once
-# it ships. Top-level /plans is the preferred home (the harness prompts for approval on every write
-# inside .claude/); plans that land under .claude/plans/ stay untracked all the same.
+# Local backlog and short-lived plans are private; keep open work in plans/backlog.md.
+# Agent scratch files and task artifacts are private.
 /plans/
 .claude/plans/
 
 # Eval run outputs: a transcript captures workspace_orient output (hub name, project URNs) - private,
 # never committed (see tests/live/evals/README.md "Privacy"). The scenarios are tracked; results are not.
 tests/live/evals/results/
+# The proctor's executor config dir: the CLI's own state files for the blind executor.
+tests/live/evals/.claude-eval/
+# The bare-wire measurement marker: while present, tools/list carries no descriptions.
+commands/mcpServer/.wire_bare
+
+# The opt-in cloud tier's operator config: it names a real hub, project and folder, which are
+# private and machine-local. Without it the cloud_tier capability probe answers false and ACT 11a-c
+# are skipped - see tests/live/cloud_config.py for the shape.
+tests/live/cloud_config.local.json
+# Portable sweep operator input and machine-scoped records are private.
+tests/live/sweep_config.local.json
+tests/live/records/
 
 # measure_api / tool_verify run archives: per-run records; the durable state they feed
 # (tests/live/CONTRACTS.md + tests/live_api_facts.py + tests/live/VERIFIED_TOOLS.md) is tracked,
@@ -181,3 +200,5 @@ tests/live/results/
 
 # macOS Finder metadata
 .DS_Store
+
+/outputs/

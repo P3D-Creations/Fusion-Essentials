@@ -9,87 +9,244 @@ Verified against the live adsk.cam API (op.parameters.itemByName(name).expressio
 live Fusion here — fakes mimic CAMParameters.
 """
 
-import json
-from conftest import load_tool
+import types
+import pytest
+
+from conftest import (FakeCAMFolder, FakeCAMParameter, FakeCAMParameters, FakeTool,
+                      _NamedCollection, load_tool, make_cam)
+from conftest import FakeSetup as SharedSetup, FakeOperation as SharedOp
 
 ce = load_tool("cam_edit_operation")
+cc = load_tool("_cam_common")           # the saturated-counter band the nonfinite reading keys on
 
 
-class FakeValue:
-    def __init__(self, v):
-        self.value = v
+class FakeParam(FakeCAMParameter):
+    """A numeric operation parameter: its evaluated .value follows the expression it stores (the
+    platform's own read, a finite 0.0 for an expression that did not evaluate - only .error exposes
+    that), and the expression 'BOOM' is the one the platform refuses outright."""
 
-
-class FakeParam:
-    def __init__(self, name, expr, warning=""):
-        self.name = name
-        self._expr = expr
-        self.warning = warning
-    @property
-    def expression(self):
-        return self._expr
-    @expression.setter
-    def expression(self, v):
-        if v == "BOOM":
+    @FakeCAMParameter.expression.setter
+    def expression(self, value):
+        if value == "BOOM":
             raise RuntimeError("invalid expression")
-        self._expr = v
-    @property
-    def error(self):
-        # Mirror the live CAMParameter contract: a broken expression is STORED (expression echoes it,
-        # value.value reads a finite 0.0) and ONLY .error reveals the failure.
-        return "Failed to evaluate expression." if "NoSuchParam" in self._expr else ""
+        FakeCAMParameter.expression.fset(self, value)
+
     @property
     def value(self):
         try:
-            return FakeValue(float(self._expr.split()[0]))
+            return types.SimpleNamespace(value=float(self._expression.split()[0]))
         except Exception:
-            return FakeValue(0.0 if "NoSuchParam" in self._expr else None)
+            return types.SimpleNamespace(value=0.0 if self.error else None)
+
+    @value.setter
+    def value(self, v):
+        pass
 
 
-class FakeParams:
-    def __init__(self, d):
-        # values are expression strings, or pre-built FakeParams (for a warning-bearing param).
-        self._d = {k: (v if isinstance(v, FakeParam) else FakeParam(k, v)) for k, v in d.items()}
-    def itemByName(self, n):
-        return self._d.get(n)
+def FakeParams(d):
+    """An operation's parameters from {name: expression} - a value that is already a parameter
+    (a warning-bearing or scenario one) is taken as it is."""
+    return FakeCAMParameters([v if isinstance(v, FakeCAMParameter) else FakeParam(k, v)
+                              for k, v in d.items()])
 
 
-class FakeOp:
-    def __init__(self, name, params):
+class FakePreset:
+    """A ToolPreset: the name/id pair Operation.toolPreset reads back."""
+    def __init__(self, name, pid=None):
         self.name = name
-        self.parameters = FakeParams(params)
-        self.strategy = "adaptive"
+        self.id = pid if pid is not None else "id-" + name
 
 
-class FakeOps:
-    def __init__(self, ops):
-        self._l = ops
+def FakeLibTool(description, number, presets=()):
+    """A library Tool: the description and the tool_number parameter its identity is read from."""
+    return FakeTool(description=description, parameters=FakeParams({"tool_number": str(number)}),
+                    presets=[FakePreset(p) for p in presets])
+
+
+class FakeOp(SharedOp):
+    # The members this fake (and its scenario subclasses) model as PROPERTIES; while the shared
+    # fake's own __init__ runs, a write to one lands on the private state instead, so a scenario
+    # setter only ever sees a write the tool under test made.
+    _AT_INIT = {"tool": "_tool", "isSuppressed": "_suppressed", "hasToolpath": "_has_toolpath"}
+    _built = False
+
+    def __init__(self, name, params, suppressed=False, has_toolpath=True,
+                 presets=None, preset=None, is_generating=False, toolpath_valid=True):
+        # An operation with no tool has no presets to point at - the default here, so the existing
+        # tests keep meeting the tool-less operation they always did.
+        super().__init__(name, parameters=FakeParams(params), strategy="adaptive",
+                         suppressed=bool(suppressed), has_toolpath=bool(has_toolpath),
+                         valid=bool(toolpath_valid),
+                         tool=FakeTool(presets=presets) if presets is not None else None)
+        self._preset = preset
+        self.isGenerating = bool(is_generating)
+        self._built = True
+
+    def __setattr__(self, key, value):
+        if not self._built and key in self._AT_INIT:
+            object.__setattr__(self, self._AT_INIT[key], value)
+            return
+        object.__setattr__(self, key, value)
+
     @property
-    def count(self):
-        return len(self._l)
-    def item(self, i):
-        return self._l[i]
+    def tool(self):
+        return self._tool
 
+    @tool.setter
+    def tool(self, value):
+        self._tool = value
 
-class FakeSetup:
-    def __init__(self, ops):
-        self.operations = FakeOps(ops)
-        self.allOperations = FakeOps(ops)
-
-
-class FakeSetups:
-    def __init__(self, setups):
-        self._l = setups
     @property
-    def count(self):
-        return len(self._l)
-    def item(self, i):
-        return self._l[i]
+    def toolPreset(self):
+        return self._preset
+
+    @toolPreset.setter
+    def toolPreset(self, value):
+        self._preset = value
+
+    @property
+    def isSuppressed(self):
+        return self._suppressed
+
+    @isSuppressed.setter
+    def isSuppressed(self, value):
+        self._suppressed = bool(value)
+        # Suppressing DISCARDS the toolpath: hasToolpath reads True before the set and False after,
+        # and clearing the flag again leaves hasToolpath False - both measured (ledger row
+        # cam-suppress-discards-toolpath) - so this fake leaves it where the suppression put it.
+        if self._suppressed:
+            self._has_toolpath = False
+
+    @property
+    def hasToolpath(self):
+        return self._has_toolpath
+
+    @hasToolpath.setter
+    def hasToolpath(self, value):
+        self._has_toolpath = bool(value)
 
 
-class FakeCAM:
-    def __init__(self, ops):
-        self.setups = FakeSetups([FakeSetup(ops)])
+class DroppedFlagOp(FakeOp):
+    """A setter the platform accepts and silently drops - the swallowed no-op the gate exists for."""
+
+    @FakeOp.isSuppressed.setter
+    def isSuppressed(self, value):
+        pass
+
+
+class RaisingSetterOp(FakeOp):
+    @FakeOp.isSuppressed.setter
+    def isSuppressed(self, value):
+        raise RuntimeError("operation is locked")
+
+
+class UnreadableAfterOp(FakeOp):
+    """isSuppressed reads until it is written, then stops answering - the UNCONFIRMED case."""
+
+    @property
+    def isSuppressed(self):
+        if self._suppressed:
+            raise RuntimeError("no longer readable")
+        return False
+
+    @isSuppressed.setter
+    def isSuppressed(self, value):
+        self._suppressed = bool(value)
+
+
+class UnreadableToolpathOp(FakeOp):
+    """isSuppressed answers; hasToolpath does not - the flag pair the note is worded from is half
+    unreadable, and neither half may be reported as a value the property held."""
+
+    @property
+    def hasToolpath(self):
+        raise RuntimeError("hasToolpath unreadable")
+
+
+class UnreadableBeforeOp(FakeOp):
+    """The PRIOR flag cannot be read; every read after the set answers normally."""
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self._reads = 0
+
+    @property
+    def isSuppressed(self):
+        self._reads += 1
+        if self._reads == 1:
+            raise RuntimeError("not readable yet")
+        return self._suppressed
+
+    @isSuppressed.setter
+    def isSuppressed(self, value):
+        self._suppressed = bool(value)
+
+
+class DroppedPresetOp(FakeOp):
+    """A toolPreset setter the platform accepts and silently drops - the operation keeps the preset
+    it already ran, which is the swallowed no-op the read-back gate exists for."""
+
+    @FakeOp.toolPreset.setter
+    def toolPreset(self, value):
+        pass
+
+
+class PresetReplacesParameterCollectionOp(FakeOp):
+    """A preset assignment replaces the native parameter collection and its values."""
+    @FakeOp.toolPreset.setter
+    def toolPreset(self, value):
+        self._preset = value
+        self.parameters = FakeParams({"tool_stepover": "9."})
+
+
+class PresetLosesParametersOp(FakeOp):
+    """A preset assignment leaves the operation parameter collection unreadable."""
+    def __init__(self, *args, **kwargs):
+        self._parameters = None
+        self._parameters_unavailable = False
+        super().__init__(*args, **kwargs)
+
+    @property
+    def parameters(self):
+        if self._parameters_unavailable:
+            raise RuntimeError("parameters unavailable after preset")
+        return self._parameters
+
+    @parameters.setter
+    def parameters(self, value):
+        self._parameters = value
+
+    @FakeOp.toolPreset.setter
+    def toolPreset(self, value):
+        self._preset = value
+        self._parameters_unavailable = True
+
+
+class NullPresetOp(FakeOp):
+    """The assignment is accepted and the property then reads NOTHING - the other swallow shape."""
+
+    @FakeOp.toolPreset.setter
+    def toolPreset(self, value):
+        self._preset = None
+
+
+class RaisingPresetSetterOp(FakeOp):
+    @FakeOp.toolPreset.setter
+    def toolPreset(self, value):
+        raise RuntimeError("operation is locked")
+
+
+def FakeSetup(ops):
+    """The setup the operations sit in - one only, since every test here addresses by name."""
+    return SharedSetup("Setup1", ops=ops)
+
+
+def FakeCAM(ops, doc_tools=()):
+    """A CAM product holding one setup of `ops`, plus the document tool library the document-scope
+    tool reference reads by index."""
+    cam = make_cam(FakeSetup(ops))
+    cam.documentToolLibrary = _NamedCollection(list(doc_tools))
+    return cam
 
 
 def _install(monkeypatch, op_name="Adaptive1", params=None):
@@ -103,9 +260,21 @@ def _install(monkeypatch, op_name="Adaptive1", params=None):
     return op
 
 
-def _payload(res):
-    assert res["isError"] is False, res
-    return json.loads(res["content"][0]["text"])
+def _install_op(monkeypatch, op, doc_tools=()):
+    """Install ONE prepared operation (a flag-behaviour variant) behind get_cam."""
+    monkeypatch.setattr(ce, "get_cam", lambda: (FakeCAM([op], doc_tools=doc_tools), None))
+    return op
+
+
+def _install_two_setups(monkeypatch, first_ops, second_ops):
+    """Two setups behind get_cam - Operation.name dedupes WITHIN a setup and takes the same name on
+    an operation in another one, so a name clash is a per-setup verdict."""
+    cam = make_cam(SharedSetup("Setup1", ops=first_ops), SharedSetup("Setup2", ops=second_ops))
+    monkeypatch.setattr(ce, "get_cam", lambda: (cam, None))
+    return cam
+
+
+from conftest import payload as _payload
 
 
 class TestEditOperation:
@@ -141,10 +310,14 @@ class TestEditOperation:
 
     def test_invalid_value_reports_and_does_not_partially_apply(self, monkeypatch):
         op = _install(monkeypatch)
-        # second param raises on set; the tool should report the failure
+        # first value raises on set; the tool reports the failure and the op is left as found -
+        # read BOTH params back: a handler that swallowed the raise and kept applying would
+        # leave tool_stepover changed.
         res = ce.handler(operation="Adaptive1",
-                         parameters={"tool_stepover": "1.0", "maximumStepdown": "BOOM"})
+                         parameters={"maximumStepdown": "BOOM", "tool_stepover": "1.0"})
         assert res["isError"] is True and "maximumStepdown" in res["message"]
+        assert op.parameters.itemByName("maximumStepdown").expression == "2.0483"
+        assert op.parameters.itemByName("tool_stepover").expression == "2."
 
     def test_no_parameters_errors(self, monkeypatch):
         _install(monkeypatch)
@@ -195,6 +368,680 @@ class TestEditOperation:
         assert c["value"] == 3000.0          # the evaluated value
 
 
+class StuckParam(FakeParam):
+    """Accepts the expression assignment and keeps the one it holds - the platform swallow."""
+    @FakeParam.expression.setter
+    def expression(self, v):
+        pass
+
+
+class QuotingParam(FakeParam):
+    """A STRING parameter: the value it is written is STORED single-quoted, so a request and its own
+    read-back differ by the wrapper alone (receipt cam-parameter-expressions)."""
+    @FakeParam.expression.setter
+    def expression(self, v):
+        s = str(v)
+        self._expression = s if len(s) >= 2 and s[0] == s[-1] == "'" else f"'{s}'"
+
+
+class UnreadableAfterParam(FakeParam):
+    """The expression reads until it is written, then stops answering - a write nothing can confirm
+    (the shape cam_edit_setup's arm calls UNCONFIRMED)."""
+
+    _written = False
+
+    @property
+    def expression(self):
+        if self._written:
+            raise RuntimeError("expression no longer readable")
+        return self._expression
+
+    @expression.setter
+    def expression(self, v):
+        self._expression = v
+        self._written = True
+
+
+class NumericNormalizingParam(FakeParam):
+    """The store keeps a number in its OWN spelling: '25' is written and '25.' comes back."""
+    @FakeParam.expression.setter
+    def expression(self, v):
+        s = str(v)
+        self._expression = s if "." in s else s + "."
+
+
+class UnitAppendingParam(FakeParam):
+    """The store re-spells what it is given, so the read-back MOVES even when the request matched
+    the expression the parameter already held."""
+    @FakeParam.expression.setter
+    def expression(self, v):
+        s = str(v)
+        self._expression = s if s.endswith(" mm") else s + " mm"
+
+
+class NeverReadableParam(FakeParam):
+    """The expression does not read on EITHER side of the set - the pair of non-answers that must
+    not compare equal into a 'nothing moved' verdict."""
+    @property
+    def expression(self):
+        raise RuntimeError("expression unreadable")
+
+    @expression.setter
+    def expression(self, v):
+        self._expression = v
+
+
+class UnreadableEditableParam(FakeParam):
+    """isEditable does not answer at all - the read that may not mint a refusal."""
+    @property
+    def isEditable(self):
+        raise RuntimeError("isEditable unreadable")
+
+    @isEditable.setter
+    def isEditable(self, value):
+        pass
+
+
+class TestStuckParameter:
+    """A parameter that takes the assignment and keeps the expression it held is a write the platform
+    dropped: the operation is left as found and the call must say so, never report edited:true over a
+    read-back that never moved."""
+
+    def test_a_stuck_parameter_is_an_error_not_a_reported_success(self, monkeypatch):
+        op = _install(monkeypatch,
+                      params={"tool_feedCutting": StuckParam("tool_feedCutting", "1000."),
+                              "tool_stepover": "2."})
+        res = ce.handler(operation="Adaptive1",
+                         parameters={"tool_stepover": "1.5", "tool_feedCutting": "3000"})
+        assert res["isError"] is True
+        assert "did not take" in res["message"]
+        # the message states what was READ, not a cause it never looked at
+        assert "'tool_feedCutting' = '3000' (it still reads '1000.')" in res["message"]
+        assert "Rolled back all 2 parameter(s)" in res["message"]
+        # all-before-any: the parameter that DID land is put back, so the op is exactly as found
+        assert op.parameters.itemByName("tool_stepover").expression == "2."
+        assert op.parameters.itemByName("tool_feedCutting").expression == "1000."
+
+    def test_the_no_take_refusal_sends_a_tool_dimension_to_the_library_entry(self, monkeypatch):
+        # MEASURED: the operation's tool IS the document-library entry - a flute count edited there
+        # read back on the operation at once. The remedy for a tool dimension the operation will
+        # not take is that edit, so the sentence has to name it.
+        _install(monkeypatch,
+                 params={"tool_fluteLength": StuckParam("tool_fluteLength", "25.")})
+        res = ce.handler(operation="Adaptive1", parameters={"tool_fluteLength": "32"})
+        assert res["isError"] is True and "did not take" in res["message"]
+        assert "document-library entry this operation runs" in res["message"]
+        assert "cam_edit_tools(action='edit', scope='document')" in res["message"]
+        assert "must reference existing parameters" not in res["message"]
+
+    def test_an_expression_that_will_not_read_back_is_UNCONFIRMED_not_edited(self, monkeypatch):
+        # A write whose read-back does not answer confirms nothing, so edited:true over it would
+        # publish a success this call never observed. It is checked BEFORE the movement gate - two
+        # unreadable reads compare equal, and "nothing moved" is a verdict neither read supports.
+        op = _install(monkeypatch,
+                      params={"tool_stepover": "2.",
+                              "tolerance": UnreadableAfterParam("tolerance", "0.01")})
+        res = ce.handler(operation="Adaptive1",
+                         parameters={"tool_stepover": "1.5", "tolerance": "0.025"})
+        assert res["isError"] is True
+        assert "UNCONFIRMED" in res["message"]
+        assert "the expression cannot be read back" in res["message"]
+        assert "'tolerance' = '0.025'" in res["message"]
+        # not reported as a dropped write, and not carrying the tool-library remedy
+        assert "did not take" not in res["message"]
+        assert "cam_edit_tools" not in res["message"]
+        assert "cam_get(include=['operations'])" in res["message"]
+        # the other row is rolled back; the unreadable one is not claimed restored
+        assert "Restored 1 of 2 parameter(s)" in res["message"]
+        assert "'tolerance' did not read back after the restore, held '0.01'" in res["message"]
+        assert res["message"].count("'tolerance'") == 2     # the request and the unread restore
+        assert "Restored and re-read: 'tool_stepover' reads '2.'." in res["message"]
+        assert op.parameters.itemByName("tool_stepover").expression == "2."
+
+    def test_two_unreadable_reads_are_UNCONFIRMED_never_a_nothing_moved_verdict(self, monkeypatch):
+        # before and after both fail to read, so they compare EQUAL - and "the assignment did not
+        # take" off two reads that never happened is a verdict invented from nothing. The
+        # unreadable check runs first precisely so this case cannot reach the movement gate.
+        _install(monkeypatch, params={"tolerance": NeverReadableParam("tolerance", "0.01")})
+        res = ce.handler(operation="Adaptive1", parameters={"tolerance": "0.025"})
+        assert res["isError"] is True
+        assert "UNCONFIRMED" in res["message"]
+        assert "did not take" not in res["message"]
+        # None == None is not a restore that was re-read
+        assert "Rolled back all" not in res["message"]
+        assert ("Restored 0 of 1 parameter(s); the restore of 1 is NOT confirmed: 'tolerance' did "
+                "not read back after the restore, held None. Read each with "
+                "cam_get(include=['parameters'], operation=<name>) before relying on it."
+                ) in res["message"]
+        # an unread row supports no claim about what the operation holds
+        assert "left holding" not in res["message"] and "come back" not in res["message"]
+
+    def test_a_request_the_parameter_already_holds_is_an_ok_no_op(self, monkeypatch):
+        # Nothing moved, but nothing was asked to move: an idempotent set is a success, disclosed
+        # in the record rather than reported as a landed change.
+        _install(monkeypatch, params={"tool_stepover": "2."})
+        out = _payload(ce.handler(operation="Adaptive1", parameters={"tool_stepover": "2."}))
+        c = out["changed"][0]
+        assert c["unchanged"] is True and c["before"] == "2." and c["after"] == "2."
+        assert "changed[].unchanged means the requested expression already matched" in out["note"]
+
+    def test_the_same_number_spelled_differently_is_an_ok_no_op(self, monkeypatch):
+        # The store may keep a number in its own spelling, so a REPEAT of a request already in
+        # force reads back as '25.' against a request of '25'. Refusing that as a dropped write
+        # would fail a call on a value the operation already holds. The two are compared as
+        # NUMBERS - which is a read of both sides, not a guess at what the platform does to text.
+        _install(monkeypatch,
+                 params={"tool_fluteLength": NumericNormalizingParam("tool_fluteLength", "25.")})
+        out = _payload(ce.handler(operation="Adaptive1", parameters={"tool_fluteLength": "25"}))
+        assert out["changed"][0]["unchanged"] is True
+        assert out["changed"][0]["after"] == "25."
+
+    def test_a_different_number_still_reaches_the_movement_gate(self, monkeypatch):
+        # The other side of the number route: it may only excuse an unmoved read-back when the two
+        # ARE the same number. A different one that did not move is still a dropped write, and the
+        # message quotes the expression the parameter still reads.
+        _install(monkeypatch,
+                 params={"tool_fluteLength": StuckParam("tool_fluteLength", "32.")})
+        res = ce.handler(operation="Adaptive1", parameters={"tool_fluteLength": "25"})
+        assert res["isError"] is True and "did not take" in res["message"]
+        assert "'tool_fluteLength' = '25' (it still reads '32.')" in res["message"]
+
+    def test_a_matching_request_whose_readback_MOVED_is_an_ordinary_edit(self, monkeypatch):
+        # 'unchanged' claims the expression reads the same, so it is set only where the read-back
+        # actually held still. A request equal to the held expression whose store re-spelled it
+        # DID move - that is a landed edit, and marking it unchanged would state a read-back this
+        # call never saw.
+        _install(monkeypatch,
+                 params={"tool_stepover": UnitAppendingParam("tool_stepover", "2.")})
+        out = _payload(ce.handler(operation="Adaptive1", parameters={"tool_stepover": "2."}))
+        c = out["changed"][0]
+        assert "unchanged" not in c
+        assert c["before"] == "2." and c["after"] == "2. mm"
+        assert "changed[].unchanged" not in out["note"]
+
+    def test_a_string_parameters_own_quoting_is_not_a_dropped_write(self, monkeypatch):
+        # The store wraps a string value in single quotes, so 'flip' read back as "'flip'" is the
+        # SAME value - compared through the shared codec, or an idempotent set reads as a stuck one.
+        _install(monkeypatch, params={"swarfSelectionMode": QuotingParam("swarfSelectionMode",
+                                                                        "'flip'")})
+        out = _payload(ce.handler(operation="Adaptive1", parameters={"swarfSelectionMode": "flip"}))
+        assert out["changed"][0]["unchanged"] is True
+        assert out["changed"][0]["after"] == "'flip'"
+
+    def test_a_string_parameter_that_really_changes_is_a_landed_edit(self, monkeypatch):
+        # The other side of the same codec: a DIFFERENT string moves the read-back and carries no
+        # 'unchanged' marker, so the idempotent branch cannot be swallowing real edits.
+        _install(monkeypatch, params={"swarfSelectionMode": QuotingParam("swarfSelectionMode",
+                                                                        "'flip'")})
+        out = _payload(ce.handler(operation="Adaptive1", parameters={"swarfSelectionMode": "keep"}))
+        c = out["changed"][0]
+        assert "unchanged" not in c and c["after"] == "'keep'"
+        assert "changed[].unchanged" not in out["note"]
+
+
+class TestParameterStateGuidance:
+    def test_a_valid_state_is_reported_without_claiming_invalidation(self, monkeypatch):
+        monkeypatch.setattr(ce, "validity_basis", lambda: "manufacture_verified")
+        _install(monkeypatch, params={"tool_feedCutting": "1200"})
+        out = _payload(ce.handler(
+            operation="Adaptive1", parameters={"tool_feedCutting": "1250"}))
+        assert "operationState reads valid in Manufacture after the edit" in out["note"]
+        assert "did not invalidate" not in out["note"]
+        assert "OUT OF DATE" not in out["note"]
+
+    def test_an_observed_stale_state_carries_conditional_generation_guidance(self, monkeypatch):
+        monkeypatch.setattr(ce, "validity_basis", lambda: "manufacture_verified")
+        op = _install(monkeypatch, params={"tool_stepover": "3."})
+        op._operation_state = 1
+        out = _payload(ce.handler(
+            operation="Adaptive1", parameters={"tool_stepover": "2."}))
+        assert "operationState now reads out_of_date" in out["note"]
+        assert "regenerate with cam_generate" in out["note"]
+
+    def test_other_observed_states_publish_their_own_next_step(self, monkeypatch):
+        monkeypatch.setattr(ce, "validity_basis", lambda: "manufacture_verified")
+        cases = [
+            (3, False, False, False, "regenerate with cam_generate"),
+            (1, True, False, False, "poll cam_get_status"),
+            (2, False, True, False, "no generation is needed while it stays parked"),
+            (1, False, False, True, "carries the fault to fix"),
+        ]
+        for state, generating, suppressed, error, expected in cases:
+            op = FakeOp("Adaptive1", {"tool_stepover": "2."},
+                        suppressed=suppressed, is_generating=generating)
+            op._operation_state = state
+            op.hasError = error
+            assert expected in ce._parameter_state_note(op, None)
+
+    def test_a_toolpath_whose_motion_is_not_a_number_is_not_reported_as_an_error(self,
+                                                                                  monkeypatch):
+        # op_primary_state answers 'nonfinite' ahead of valid, but ONLY when the facts are taken
+        # WITH the CAM product - the saturated machining counter is the reading that says so. The
+        # note is driven through the real op_state_facts here, so a cam the call forgot to pass
+        # cannot be hidden by a stubbed fact dict; without its own branch that bucket falls through
+        # to the error sentence, which names a fault the row does not carry.
+        monkeypatch.setattr(ce, "validity_basis", lambda: "manufacture_verified")
+        op = FakeOp("Adaptive1", {"tool_stepover": "2."})
+        cam = make_cam(SharedSetup("Setup1", ops=[op]),
+                       machining_times={"Adaptive1": cc._SATURATED_TIME_S})
+        note = ce._parameter_state_note(op, cam)
+        assert "NOT A NUMBER" in note and "not a number (NaN)" in note
+        assert "reads error" not in note and "carries the fault to fix" not in note
+
+    def test_the_same_operation_without_the_cam_product_reads_valid(self, monkeypatch):
+        # The nonfinite reading COSTS the CAM product: with no cam no machining time is read, so
+        # the row reads valid on every other flag. This is the pair that says the note's cam
+        # argument is load-bearing rather than decorative.
+        monkeypatch.setattr(ce, "validity_basis", lambda: "manufacture_verified")
+        op = FakeOp("Adaptive1", {"tool_stepover": "2."})
+        assert "reads valid in Manufacture" in ce._parameter_state_note(op, None)
+
+    def test_a_valid_state_outside_manufacture_is_qualified(self, monkeypatch):
+        monkeypatch.setattr(ce, "validity_basis", lambda: "unverified_design_workspace")
+        _install(monkeypatch, params={"tool_feedCutting": "1200"})
+        out = _payload(ce.handler(
+            operation="Adaptive1", parameters={"tool_feedCutting": "1250"}))
+        assert "operationState reads valid" in out["note"]
+        assert "unverified_design_workspace" in out["note"]
+        assert "Manufacture workspace" in out["note"]
+        assert "did not invalidate" not in out["note"]
+
+    def test_an_unread_state_requests_a_fresh_operation_read(self, monkeypatch):
+        op = _install(monkeypatch, params={"tool_stepover": "3."})
+        op._state_readable = False
+        out = _payload(ce.handler(
+            operation="Adaptive1", parameters={"tool_stepover": "2."}))
+        assert "operationState did not answer" in out["note"]
+        assert "cam_get(include=['operations'])" in out["note"]
+        assert "OUT OF DATE" not in out["note"]
+
+
+class TestMissingParameter:
+    """A name the operation does not carry is refused before any write. The refusal is the one place
+    a caller learns which names exist, so it names the read that lists them - and that read lists
+    the SHOWN rows only, a row behind a switch landing in the call that sets the switch."""
+
+    def test_the_refusal_names_the_read_that_lists_the_parameter_names(self, monkeypatch):
+        op = _install(monkeypatch,
+                      params={"tool_diameter": FakeParam("tool_diameter", "10.")})
+        res = ce.handler(operation="Adaptive1", parameters={"tool_dia": "12"})
+        assert res["isError"] is True
+        assert "has no parameter(s): tool_dia" in res["message"]
+        assert ce.PARAM_READ in res["message"]
+        assert op.parameters.itemByName("tool_diameter").expression == "10."
+
+    def test_the_refusal_does_not_call_that_read_the_whole_settable_set(self, monkeypatch):
+        _install(monkeypatch, params={"tool_diameter": FakeParam("tool_diameter", "10.")})
+        message = ce.handler(operation="Adaptive1", parameters={"tool_dia": "12"})["message"]
+        assert "only a name it lists can be set" not in message
+        assert "hidden_count" in message and "SAME call" in message
+
+
+class TestNotEditable:
+    """308 of a swarf operation's 375 parameters read isEditable False (measured), and assigning to
+    one changes nothing while invalidating the toolpath - so the refusal comes BEFORE any assignment,
+    names every offending parameter, and is never minted from a flag that did not answer."""
+
+    def test_a_non_editable_parameter_is_refused_and_nothing_is_assigned(self, monkeypatch):
+        op = _install(monkeypatch,
+                      params={"tool_diameter": FakeParam("tool_diameter", "10.", editable=False)})
+        res = ce.handler(operation="Adaptive1", parameters={"tool_diameter": "12"})
+        assert res["isError"] is True
+        assert "does not accept a write to: tool_diameter" in res["message"]
+        assert "isEditable reads False" in res["message"]
+        assert "Nothing was applied" in res["message"]
+        assert op.parameters.itemByName("tool_diameter").expression == "10."
+
+    def test_the_locked_tool_dimension_remedy_names_the_library_entry(self, monkeypatch):
+        # MEASURED: the operation's tool IS the document-library entry - a flute count edited there
+        # read back on the operation at once and put its toolpath out of date. A locked tool
+        # dimension is reached that way, so the remedy names that edit.
+        _install(monkeypatch,
+                 params={"tool_fluteLength": FakeParam("tool_fluteLength", "25.", editable=False)})
+        msg = ce.handler(operation="Adaptive1", parameters={"tool_fluteLength": "40"})["message"]
+        assert "document-library entry this operation runs" in msg
+        assert "cam_edit_tools(action='edit', scope='document')" in msg
+
+    def test_every_non_editable_parameter_is_named_in_one_error(self, monkeypatch):
+        _install(monkeypatch,
+                 params={"tool_diameter": FakeParam("tool_diameter", "10.", editable=False),
+                         "tool_stepover": FakeParam("tool_stepover", "2.", editable=False)})
+        res = ce.handler(operation="Adaptive1",
+                         parameters={"tool_diameter": "12", "tool_stepover": "1.5"})
+        assert res["isError"] is True
+        assert "tool_diameter, tool_stepover" in res["message"]
+
+    def test_one_locked_parameter_is_written_then_restored_and_the_refusal_says_so(self,
+                                                                                   monkeypatch):
+        # The editable row may be the SWITCH that unlocks the locked one, so it is written and the
+        # flag re-read. When it was not, every written expression goes back and is re-read - and the
+        # refusal states the write rather than claiming the operation was never touched, since
+        # putting an expression back is not putting the operation's toolpath state back.
+        op = _install(monkeypatch,
+                      params={"tool_feedCutting": "5210.23",
+                              "tool_diameter": FakeParam("tool_diameter", "10.", editable=False)})
+        res = ce.handler(operation="Adaptive1",
+                         parameters={"tool_feedCutting": "3000", "tool_diameter": "12"})
+        assert res["isError"] is True
+        assert "does not accept a write to: tool_diameter (" in res["message"]
+        assert "WROTE 1 parameter(s) on the operation and then restored each one" in res["message"]
+        assert ("every restored expression reads back what it held: 'tool_feedCutting' reads "
+                "'5210.23'. No other") in res["message"]
+        assert "No other state was read" in res["message"]        # no claim it is as it was found
+        assert op.parameters.itemByName("tool_feedCutting").expression == "5210.23"
+        assert op.parameters.itemByName("tool_diameter").expression == "10."
+
+    def test_an_unreadable_isEditable_is_not_a_refusal(self, monkeypatch):
+        # A flag that did not answer is not a False: refusing on it would invent a verdict from a
+        # read that never happened, and lock the caller out of a parameter that does take the write.
+        op = _install(monkeypatch,
+                      params={"tolerance": UnreadableEditableParam("tolerance", "0.01")})
+        out = _payload(ce.handler(operation="Adaptive1", parameters={"tolerance": "0.025"}))
+        assert out["updated_count"] == 1 and out["changed"][0]["after"] == "0.025"
+        assert op.parameters.itemByName("tolerance").expression == "0.025"
+
+
+def _preset_op(cls=FakeOp, presets=("Default preset", "Probe Alu"), preset="Default preset",
+               name="Adaptive1"):
+    """An operation carrying a tool with `presets` and currently running `preset` (by name)."""
+    objs = [FakePreset(p) for p in presets]
+    current = next((p for p in objs if p.name == preset), None)
+    return cls(name, {"tool_stepover": "2."}, presets=objs, preset=current)
+
+
+class TestPreset:
+    """The WRITE side of Operation.toolPreset: resolve a preset ON THIS OPERATION'S OWN TOOL, assign
+    it, and read the property back. Every claim in the payload is a read - the name the property
+    answers after the set, and the name it answered before."""
+
+    def test_points_the_operation_at_a_preset_and_reads_it_back(self, monkeypatch):
+        op = _install_op(monkeypatch, _preset_op())
+        out = _payload(ce.handler(operation="Adaptive1", preset="Probe Alu"))
+        assert op.toolPreset.name == "Probe Alu"
+        assert out["preset"] == "Probe Alu" and out["preset_index"] == 1
+        assert out["preset_id"] == "id-Probe Alu"
+        assert out["was_preset"] == "Default preset"
+        assert "toolPreset now reads 'Probe Alu' on 'Adaptive1'" in out["note"]
+        # the note points at the read that carries the cutting data
+        assert "cam_get(include=['tool'], operation='Adaptive1', preset='Probe Alu')" in out["note"]
+        # ...and carries the measured consequence: assigning a preset INVALIDATES a valid op's
+        # toolpath (operationState 0 -> 1, isToolpathValid True -> False), so the remedy is the
+        # one a parameter edit gets, worded the same way.
+        assert "The toolpath is now OUT OF DATE - regenerate it with cam_generate." in out["note"]
+        assert out["updated_count"] == 0 and out["changed"] == []
+
+    def test_the_match_is_case_insensitive_and_publishes_the_stored_spelling(self, monkeypatch):
+        op = _install_op(monkeypatch, _preset_op())
+        out = _payload(ce.handler(operation="Adaptive1", preset="  probe ALU "))
+        assert op.toolPreset.name == "Probe Alu"
+        # the payload names the preset as the TOOL spells it, not as the caller typed it
+        assert out["preset"] == "Probe Alu"
+
+    def test_a_missing_preset_lists_the_tools_own_presets(self, monkeypatch):
+        op = _install_op(monkeypatch, _preset_op())
+        res = ce.handler(operation="Adaptive1", preset="Steel Rough")
+        assert res["isError"] is True
+        assert "no preset named 'Steel Rough'" in res["message"]
+        assert "Default preset" in res["message"] and "Probe Alu" in res["message"]
+        assert op.toolPreset.name == "Default preset"        # nothing was assigned
+
+    def test_a_long_preset_list_is_capped_with_the_remainder_counted(self, monkeypatch):
+        # A cloned mill ships a material-by-operation matrix of presets, so the miss list is capped
+        # and the cut is DISCLOSED - a silently truncated list reads as the complete set.
+        names = [f"Preset{i}" for i in range(25)]
+        _install_op(monkeypatch, _preset_op(presets=names, preset="Preset0"))
+        res = ce.handler(operation="Adaptive1", preset="Nope")
+        assert res["isError"] is True
+        assert "Preset0" in res["message"] and "Preset7" in res["message"]
+        assert "Preset8" not in res["message"]
+        assert "(+17 more not listed)" in res["message"]
+        assert "cam_get(include=['tool'], operation='Adaptive1')" in res["message"]
+
+    def test_a_tool_with_no_presets_points_at_the_authoring_tool(self, monkeypatch):
+        _install_op(monkeypatch, _preset_op(presets=(), preset=None))
+        res = ce.handler(operation="Adaptive1", preset="Probe Alu")
+        assert res["isError"] is True
+        assert "carries no presets at all" in res["message"]
+        assert "cam_edit_tools(action='add_preset')" in res["message"]
+
+    def test_an_operation_with_no_tool_is_refused(self, monkeypatch):
+        _install_op(monkeypatch, FakeOp("Adaptive1", {"tool_stepover": "2."}))
+        res = ce.handler(operation="Adaptive1", preset="Probe Alu")
+        assert res["isError"] is True
+        assert "carries no tool" in res["message"]
+
+    def test_a_shared_preset_name_is_refused_not_picked(self, monkeypatch):
+        op = _install_op(monkeypatch,
+                         _preset_op(presets=("Alu", "Alu", "Steel"), preset="Steel"))
+        res = ce.handler(operation="Adaptive1", preset="Alu")
+        assert res["isError"] is True
+        assert "names 2 presets" in res["message"] and "0, 1" in res["message"]
+        assert "refused rather than picking one" in res["message"]
+        assert op.toolPreset.name == "Steel"
+
+    def test_a_dropped_preset_write_is_an_error_not_a_false_ok(self, monkeypatch):
+        op = _install_op(monkeypatch, _preset_op(cls=DroppedPresetOp))
+        res = ce.handler(operation="Adaptive1", preset="Probe Alu")
+        assert res["isError"] is True
+        assert "did not take" in res["message"]
+        assert "reads back 'Default preset'" in res["message"]
+        assert op.toolPreset.name == "Default preset"
+
+    def test_a_preset_that_reads_back_null_is_an_error(self, monkeypatch):
+        _install_op(monkeypatch, _preset_op(cls=NullPresetOp))
+        res = ce.handler(operation="Adaptive1", preset="Probe Alu")
+        assert res["isError"] is True
+        assert "reads back null" in res["message"] and "did not take" in res["message"]
+
+    def test_a_raising_preset_setter_is_reported(self, monkeypatch):
+        _install_op(monkeypatch, _preset_op(cls=RaisingPresetSetterOp))
+        res = ce.handler(operation="Adaptive1", preset="Probe Alu")
+        assert res["isError"] is True
+        assert "Could not set toolPreset" in res["message"]
+        assert "operation is locked" in res["message"]
+
+    def test_was_preset_is_null_when_the_operation_ran_none(self, monkeypatch):
+        # false/'' would assert the operation had been running a preset; it was running nothing.
+        _install_op(monkeypatch, _preset_op(preset=None))
+        out = _payload(ce.handler(operation="Adaptive1", preset="Probe Alu"))
+        assert out["was_preset"] is None and out["preset"] == "Probe Alu"
+
+    def test_preset_alone_needs_no_parameters(self, monkeypatch):
+        _install_op(monkeypatch, _preset_op())
+        out = _payload(ce.handler(operation="Adaptive1", preset="Probe Alu"))
+        assert out["edited"] is True and out["operation"] == "Adaptive1"
+
+    def test_the_empty_call_names_all_three_inputs(self, monkeypatch):
+        _install_op(monkeypatch, _preset_op())
+        res = ce.handler(operation="Adaptive1")
+        assert res["isError"] is True
+        for word in ("parameters", "preset", "suppressed"):
+            assert word in res["message"]
+
+    def test_parameters_preset_and_suppression_in_one_call(self, monkeypatch):
+        op = _install_op(monkeypatch, _preset_op())
+        out = _payload(ce.handler(operation="Adaptive1", parameters={"tool_stepover": "1.5"},
+                                  preset="Probe Alu", suppressed=True))
+        assert op.parameters.itemByName("tool_stepover").expression == "1.5"
+        assert op.toolPreset.name == "Probe Alu" and op.isSuppressed is True
+        assert out["updated_count"] == 1 and out["preset"] == "Probe Alu"
+        assert "Parameters set." in out["note"] and "toolPreset now reads" in out["note"]
+        assert "isSuppressed now reads True" in out["note"]
+
+    def test_a_rolled_back_parameter_never_reaches_the_preset(self, monkeypatch):
+        # The preset must not be assigned to an operation the call left exactly as it found it.
+        op = _install_op(monkeypatch, _preset_op())
+        res = ce.handler(operation="Adaptive1",
+                         parameters={"tool_stepover": "NoSuchParamXyz * 2"}, preset="Probe Alu")
+        assert res["isError"] is True and "Rolled back" in res["message"]
+        assert op.toolPreset.name == "Probe Alu"
+        assert "toolPreset already set to 'Probe Alu'" in res["message"]
+
+    def test_preset_failure_precedes_parameter_writes(self, monkeypatch):
+        # The preset arm runs first, so a failed preset leaves parameters untouched.
+        op = _install_op(monkeypatch, _preset_op(cls=DroppedPresetOp))
+        res = ce.handler(operation="Adaptive1", parameters={"tool_stepover": "1.5"},
+                         preset="Probe Alu")
+        assert res["isError"] is True and "did not take" in res["message"]
+        assert "Parameters already applied" not in res["message"]
+        assert op.parameters.itemByName("tool_stepover").expression == "2."
+
+    def test_unreadable_parameters_after_preset_are_an_error(self, monkeypatch):
+        op = _install_op(monkeypatch, _preset_op(cls=PresetLosesParametersOp))
+        res = ce.handler(operation="Adaptive1", parameters={"tool_stepover": "1.5"},
+                         preset="Probe Alu")
+        assert res["isError"] is True
+        assert "cannot be read after tool/preset assignment" in res["message"]
+        assert "no explicit parameter write was attempted" in res["message"]
+        assert "toolPreset already set to 'Probe Alu'" in res["message"]
+
+    def test_parameters_are_applied_after_preset_overwrite(self, monkeypatch):
+        # The final parameter write must win when a preset setter overwrites that row.
+        op = _install_op(monkeypatch, _preset_op(cls=PresetReplacesParameterCollectionOp))
+        out = _payload(ce.handler(operation="Adaptive1", parameters={"tool_stepover": "1.5"},
+                                  preset="Probe Alu"))
+        assert op.parameters.itemByName("tool_stepover").expression == "1.5"
+        assert out["changed"][0]["after"] == "1.5"
+        assert out["changed"][0]["before"] == "9."
+
+    def test_a_failed_suppression_names_the_preset_that_did_land(self, monkeypatch):
+        # The other half of the same disclosure: an arm that failed LAST must name every earlier
+        # arm that landed, or the caller cannot tell what state the operation is in.
+        op = _install_op(monkeypatch, _preset_op(cls=DroppedFlagOp))
+        res = ce.handler(operation="Adaptive1", parameters={"tool_stepover": "1.5"},
+                         preset="Probe Alu", suppressed=True)
+        assert res["isError"] is True and "did not take" in res["message"]
+        assert "Parameters already applied: tool_stepover" in res["message"]
+        assert "toolPreset already set to 'Probe Alu'" in res["message"]
+        assert op.toolPreset.name == "Probe Alu"
+
+
+class TestSuppression:
+    """The WRITE side of Operation.isSuppressed: set, read back, and report what the set cost.
+
+    Every claim in the payload is a read: the flag after the set, the flag before it, and
+    hasToolpath on BOTH sides - suppressing DISCARDS the toolpath rather than hiding it, so the
+    before/after pair is what makes the cost visible at the moment of use.
+    """
+
+    def test_suppressing_reports_the_flag_and_the_discarded_toolpath(self, monkeypatch):
+        op = _install_op(monkeypatch, FakeOp("Drill1", {"tool_stepover": "2."}, has_toolpath=True))
+        out = _payload(ce.handler(operation="Drill1", suppressed=True))
+        assert op.isSuppressed is True
+        assert out["is_suppressed"] is True and out["was_suppressed"] is False
+        assert out["had_toolpath"] is True and out["has_toolpath"] is False
+        assert "DISCARDED the toolpath" in out["note"]
+        # the measured consequence, not a claim about what the post does: the op carries no
+        # toolpath until it is regenerated (clearing isSuppressed does not bring it back).
+        assert "the operation carries none until it is regenerated" in out["note"]
+        assert out["updated_count"] == 0 and out["changed"] == []
+
+    def test_suppressing_an_op_with_no_toolpath_claims_no_discard(self, monkeypatch):
+        # The DISCARD sentence carries the measured consequence, so it may only appear where THIS
+        # call read the transition: hasToolpath True before and False after. An op that held no
+        # toolpath to begin with lost nothing, and the note must say what it read instead.
+        op = _install_op(monkeypatch,
+                         FakeOp("Drill1", {"tool_stepover": "2."}, has_toolpath=False))
+        out = _payload(ce.handler(operation="Drill1", suppressed=True))
+        assert op.isSuppressed is True
+        assert out["had_toolpath"] is False and out["has_toolpath"] is False
+        assert "DISCARDED" not in out["note"]
+        assert "hasToolpath read False before the set and False after" in out["note"]
+
+    def test_an_unreadable_toolpath_read_reaches_the_note_as_unreadable(self, monkeypatch):
+        # null on both sides: neither the discard claim nor a fabricated False may be published.
+        _install_op(monkeypatch, UnreadableToolpathOp("Drill1", {"tool_stepover": "2."}))
+        out = _payload(ce.handler(operation="Drill1", suppressed=True))
+        assert out["had_toolpath"] is None and out["has_toolpath"] is None
+        assert "DISCARDED" not in out["note"]
+        assert "hasToolpath read unreadable before the set and unreadable after" in out["note"]
+
+    def test_unsuppressing_reports_the_toolpath_this_call_read(self, monkeypatch):
+        # The note never claims the toolpath came back: it reports the hasToolpath THIS call read.
+        op = _install_op(monkeypatch,
+                         FakeOp("Drill1", {"tool_stepover": "2."}, suppressed=True,
+                                has_toolpath=False))
+        out = _payload(ce.handler(operation="Drill1", suppressed=False))
+        assert op.isSuppressed is False
+        assert out["is_suppressed"] is False and out["was_suppressed"] is True
+        assert out["has_toolpath"] is False
+        assert "the operation carries no toolpath" in out["note"]
+        assert "DISCARDED" not in out["note"]
+
+    def test_unsuppressing_an_op_that_still_reads_a_toolpath_says_so(self, monkeypatch):
+        # The other side of the unsuppress branch: the note reports the read, and the regenerate
+        # remedy belongs only to the op whose hasToolpath read False.
+        _install_op(monkeypatch,
+                    FakeOp("Drill1", {"tool_stepover": "2."}, suppressed=True, has_toolpath=True))
+        out = _payload(ce.handler(operation="Drill1", suppressed=False))
+        assert out["is_suppressed"] is False and out["has_toolpath"] is True
+        assert "hasToolpath reads True." in out["note"]
+        assert "carries no toolpath" not in out["note"]
+
+    def test_a_dropped_flag_write_is_an_error_not_a_false_ok(self, monkeypatch):
+        _install_op(monkeypatch, DroppedFlagOp("Drill1", {"tool_stepover": "2."}))
+        res = ce.handler(operation="Drill1", suppressed=True)
+        assert res["isError"] is True
+        assert "did not take" in res["message"] and "Drill1" in res["message"]
+
+    def test_an_unreadable_flag_after_the_set_is_unconfirmed(self, monkeypatch):
+        _install_op(monkeypatch, UnreadableAfterOp("Drill1", {"tool_stepover": "2."}))
+        res = ce.handler(operation="Drill1", suppressed=True)
+        assert res["isError"] is True
+        assert "UNCONFIRMED" in res["message"]
+
+    def test_a_raising_setter_is_reported(self, monkeypatch):
+        _install_op(monkeypatch, RaisingSetterOp("Drill1", {"tool_stepover": "2."}))
+        res = ce.handler(operation="Drill1", suppressed=True)
+        assert res["isError"] is True
+        assert "Could not set isSuppressed" in res["message"]
+        assert "operation is locked" in res["message"]
+
+    def test_an_unreadable_PRIOR_flag_publishes_null_not_false(self, monkeypatch):
+        # was_suppressed=false would assert the operation had been active; the read did not answer.
+        _install_op(monkeypatch, UnreadableBeforeOp("Drill1", {"tool_stepover": "2."}))
+        out = _payload(ce.handler(operation="Drill1", suppressed=True))
+        assert out["is_suppressed"] is True
+        assert out["was_suppressed"] is None
+
+    def test_suppressed_alone_needs_no_parameters(self, monkeypatch):
+        _install_op(monkeypatch, FakeOp("Drill1", {"tool_stepover": "2."}))
+        out = _payload(ce.handler(operation="Drill1", suppressed=True))
+        assert out["edited"] is True and out["operation"] == "Drill1"
+
+    def test_neither_parameters_nor_suppressed_is_refused(self, monkeypatch):
+        _install(monkeypatch)
+        res = ce.handler(operation="Adaptive1")
+        assert res["isError"] is True
+        assert "parameters" in res["message"] and "suppressed" in res["message"]
+
+    def test_parameters_and_suppression_in_one_call(self, monkeypatch):
+        op = _install_op(monkeypatch, FakeOp("Drill1", {"tool_stepover": "2."}))
+        out = _payload(ce.handler(operation="Drill1", parameters={"tool_stepover": "1.5"},
+                                  suppressed=True))
+        assert op.parameters.itemByName("tool_stepover").expression == "1.5"
+        assert out["updated_count"] == 1 and out["is_suppressed"] is True
+        assert "Parameters set." in out["note"] and "isSuppressed now reads True" in out["note"]
+
+    def test_a_rolled_back_parameter_never_reaches_the_suppression(self, monkeypatch):
+        # The flag must not be flipped on an operation the call left exactly as it found it.
+        op = _install_op(monkeypatch, FakeOp("Drill1", {"tool_stepover": "2."}))
+        res = ce.handler(operation="Drill1",
+                         parameters={"tool_stepover": "NoSuchParamXyz * 2"}, suppressed=True)
+        assert res["isError"] is True and "Rolled back" in res["message"]
+        assert op.isSuppressed is False
+        assert op.hasToolpath is True
+
+    def test_a_failed_suppression_names_the_parameters_already_applied(self, monkeypatch):
+        # Partial success is stated, never swallowed: the params landed, the flag did not.
+        op = _install_op(monkeypatch, DroppedFlagOp("Drill1", {"tool_stepover": "2."}))
+        res = ce.handler(operation="Drill1", parameters={"tool_stepover": "1.5"}, suppressed=True)
+        assert res["isError"] is True
+        assert "did not take" in res["message"]
+        assert "Parameters already applied: tool_stepover" in res["message"]
+        assert op.parameters.itemByName("tool_stepover").expression == "1.5"
+
+
 class TestParseParameters:
     def test_string_without_equals_errors(self, monkeypatch):
         _install(monkeypatch)
@@ -218,43 +1065,1348 @@ class TestParseParameters:
 
 
 class TestFindOperation:
-    def test_falls_back_to_allOperations_when_operations_missing(self, monkeypatch):
-        # A setup that exposes only allOperations (operations is None) must still resolve.
-        op = FakeOp("OnlyAll", {"tool_stepover": "2."})
-        setup = FakeSetup([op])
-        setup.operations = None                 # force the `or allOperations` fallback
-        cam = FakeCAM([])
-        cam.setups = FakeSetups([setup])
-        monkeypatch.setattr(ce, "get_cam", lambda: (cam, None))
-        out = _payload(ce.handler(operation="OnlyAll", parameters={"tool_stepover": "1"}))
-        assert out["operation"] == "OnlyAll"
-        assert op.parameters.itemByName("tool_stepover").expression == "1"
-
     def test_unknown_operation_lists_available_names(self, monkeypatch):
         _install(monkeypatch, op_name="RealOp")
         res = ce.handler(operation="Ghost", parameters={"tool_stepover": "1"})
         assert res["isError"] is True
         assert "RealOp" in res["message"]      # available names surfaced
 
+    def test_duplicate_op_name_across_setups_is_refused(self, monkeypatch):
+        # "Drill1" exists in TWO setups - editing by that name must REFUSE with both setup paths,
+        # never silently edit whichever setup's op the walk met first.
+        cam = make_cam(SharedSetup("Setup1", ops=[SharedOp("Drill1")]),
+                       SharedSetup("Setup2", ops=[SharedOp("Drill1")]))
+        monkeypatch.setattr(ce, "get_cam", lambda: (cam, None))
+        res = ce.handler(operation="Drill1", parameters={"tool_stepover": "1"})
+        assert res["isError"] is True and "ambiguous" in res["message"].lower()
+        assert "Setup1 / Drill1" in res["message"] and "Setup2 / Drill1" in res["message"]
+
     def test_operation_nested_in_a_folder_resolves(self, monkeypatch):
         # a folder-nested operation must resolve too - .operations only lists what's directly in
         # the setup, so the lookup must recurse into .folders (and .patterns) to reach it.
         nested_op = FakeOp("Drill1", {"tool_stepover": "2."})
-
-        class FakeFolder:
-            def __init__(self, name, ops):
-                self.name = name
-                self.operations = FakeOps(ops)
-                self.folders = FakeOps([])
-                self.patterns = FakeOps([])
-
-        folder = FakeFolder("Holes", [nested_op])
-        setup = FakeSetup([])
-        setup.folders = FakeOps([folder])
-        setup.patterns = FakeOps([])
-        cam = FakeCAM([])
-        cam.setups = FakeSetups([setup])
+        folder = FakeCAMFolder("Holes", ops=[nested_op])
+        cam = make_cam(SharedSetup("Setup1", folders=[folder]))
         monkeypatch.setattr(ce, "get_cam", lambda: (cam, None))
         out = _payload(ce.handler(operation="Drill1", parameters={"tool_stepover": "1"}))
         assert out["operation"] == "Drill1"
         assert nested_op.parameters.itemByName("tool_stepover").expression == "1"
+
+
+class DroppedToolOp(FakeOp):
+    """A tool setter the platform accepts and silently drops - the swallowed no-op the read-back
+    gate exists for."""
+
+    @FakeOp.tool.setter
+    def tool(self, value):
+        pass
+
+
+def NumberlessLibTool(description):
+    """A library tool carrying no tool_number parameter at all - _read_tool_number answers None."""
+    return FakeTool(description=description)
+
+
+def _PrefixedTool(tool, number):
+    """The operation's own COPY of a library tool: its description carries the '#<number> - ' prefix
+    measured live, which the library tool's own description does not."""
+    copy = FakeTool(description=f"#{number} - {tool.description}", parameters=tool.parameters)
+    copy.presets = tool.presets
+    return copy
+
+
+class PrefixingToolOp(FakeOp):
+    """Assigning a library tool stores that prefixed copy, so Operation.tool never reads back the
+    library description verbatim."""
+
+    @FakeOp.tool.setter
+    def tool(self, value):
+        self._tool = _PrefixedTool(value, 1)
+
+
+def TextNumberLibTool(description, number_text):
+    """A library tool whose tool_number hands its evaluated value back as TEXT rather than a number -
+    the read has to answer an int or None, never the string."""
+    number = FakeCAMParameter("tool_number", number_text, value=number_text)
+    return FakeTool(description=description, parameters=FakeCAMParameters([number]))
+
+
+class _DescriptionlessTool(FakeTool):
+    """A library tool whose description does not read - the identity comparison cannot be made, and
+    no value may be printed for it."""
+
+    @property
+    def description(self):
+        raise RuntimeError("description unreadable")
+
+    @description.setter
+    def description(self, value):
+        pass
+
+
+def DescriptionlessLibTool(number):
+    return _DescriptionlessTool(parameters=FakeParams({"tool_number": str(number)}))
+
+
+class ThirdToolOp(FakeOp):
+    """The assignment lands, but on a tool that is neither the one requested nor the one already
+    carried - a write that TOOK, which must not be reported as one that did not."""
+
+    @FakeOp.tool.setter
+    def tool(self, value):
+        self._tool = FakeLibTool("#9 - 20mm Face Mill", 9)
+
+
+class PresetReloadingToolOp(FakeOp):
+    """A tool assignment that RELOADS the tool's preset over the operation's feed parameters
+    (measured), and stores a tool whose description matches the one already carried - so the moved
+    feed is the only reading that separates the re-assignment from a dropped write."""
+
+    _PRESET = {"tool_feedCutting": "1000.", "tool_spindleSpeed": "5000."}
+
+    @FakeOp.tool.setter
+    def tool(self, value):
+        self._tool = value
+        for pname, expr in self._PRESET.items():
+            p = self.parameters.itemByName(pname)
+            if p is not None:
+                p.expression = expr
+
+
+class AddingFeedsToolOp(FakeOp):
+    """A tool-less operation whose parameter collection gains the tool's own feed rows with the
+    assignment - the before side of those rows never read at all."""
+
+    @FakeOp.tool.setter
+    def tool(self, value):
+        self._tool = value
+        self.parameters = FakeParams({"tool_stepover": "2.", "tool_feedCutting": "1000."})
+
+
+class UnreadableFeedParam(FakeParam):
+    """A feed parameter whose expression will not read, on either side of the assignment."""
+
+    @property
+    def expression(self):
+        raise RuntimeError("expression unreadable")
+
+    @expression.setter
+    def expression(self, value):
+        pass
+
+
+class InvalidatingToolOp(FakeOp):
+    """A store that clears isToolpathValid when the tool changes. The note is worded from the two
+    reads THIS call made, never from an assumption about what the platform does to a toolpath."""
+
+    @FakeOp.tool.setter
+    def tool(self, value):
+        self._tool = value
+        self.isToolpathValid = False
+
+
+@pytest.fixture
+def selector_conflict_operation(monkeypatch):
+    """Install one operation with a held cutter and a different document-library cutter."""
+    op = FakeOp("Adaptive1", {"tool_stepover": "2."})
+    old_tool = FakeLibTool("Old Cutter", 3)
+    op.tool = old_tool
+    _install_op(monkeypatch, op, doc_tools=[FakeLibTool("New Cutter", 7)])
+    return op, old_tool
+
+
+class TestToolChange:
+    """The WRITE side of Operation.tool: resolve a library tool by the addressing
+    cam_create_operation takes, assign it, and compare what Operation.tool READS back - two fetches
+    of one tool are different objects, so the description and tool number are the comparison."""
+
+    def test_conflicting_selectors_refuse_before_any_requested_edit(self, selector_conflict_operation):
+        op, old_tool = selector_conflict_operation
+        result = ce.handler(operation="Adaptive1", tool_scope="document", tool_library_url="u",
+                            tool_index=0, parameters={"tool_stepover": "5"},
+                            suppressed=True, rename="Changed", preset="Other")
+        assert result["isError"] is True
+        assert "tool_scope='document'" in result["message"] and "tool_library_url='u'" in result["message"]
+        assert "without document scope" in result["message"]
+        assert op.tool is old_tool and op.name == "Adaptive1" and op.toolPreset is None
+        assert op.isSuppressed is False and op.hasToolpath is True
+        assert op.parameters.itemByName("tool_stepover").expression == "2."
+
+    def test_assigns_a_document_library_tool_and_reads_its_identity_back(self, monkeypatch):
+        op = FakeOp("Adaptive1", {"tool_stepover": "2."})       # a template op arriving with no tool
+        _install_op(monkeypatch, op, doc_tools=[FakeLibTool("12mm Flat Endmill", 7)])
+        out = _payload(ce.handler(operation="Adaptive1", tool_scope="document", tool_index=0))
+        assert op.tool.description == "12mm Flat Endmill"
+        assert out["tool"] == "12mm Flat Endmill" and out["tool_number"] == 7
+        assert out["tool_index"] == 0
+        # null, not '': the operation ran no tool at all, which is the case this arm exists for
+        assert out["was_tool"] is None
+        assert "Operation.tool now reads '12mm Flat Endmill' (tool number 7)" in out["note"]
+
+    def test_the_operations_own_number_prefixed_copy_is_the_tool_that_landed(self, monkeypatch):
+        # Measured live: the operation's copy of a library tool reads back with a '#<number> - '
+        # prefix the library description does not carry. A description EQUALITY against the library
+        # tool therefore always fails - it would call every successful assignment a dropped write.
+        op = PrefixingToolOp("Adaptive1", {"tool_stepover": "2."})
+        _install_op(monkeypatch, op, doc_tools=[FakeLibTool("12mm Flat Endmill", 7)])
+        out = _payload(ce.handler(operation="Adaptive1", tool_scope="document", tool_index=0))
+        assert op.tool.description == "#1 - 12mm Flat Endmill"
+        assert out["tool"] == "#1 - 12mm Flat Endmill"      # the read-back, as it reads
+        assert out["library_tool_number"] == 7               # the library tool the caller addressed
+        assert "tool_identity_checked" not in out            # the comparison was made and passed
+
+    def test_a_tool_number_that_does_not_read_is_left_out_of_the_note(self, monkeypatch):
+        # _read_tool_number answers None for an absent parameter; '(tool number None)' would read
+        # as a number the tool held.
+        op = FakeOp("Adaptive1", {"tool_stepover": "2."})
+        _install_op(monkeypatch, op, doc_tools=[NumberlessLibTool("12mm Flat Endmill")])
+        out = _payload(ce.handler(operation="Adaptive1", tool_scope="document", tool_index=0))
+        assert out["tool_number"] is None and out["library_tool_number"] is None
+        assert "None" not in out["note"] and "tool number" not in out["note"]
+        assert "Operation.tool now reads '12mm Flat Endmill' on 'Adaptive1'" in out["note"]
+
+    def test_a_dropped_tool_write_is_an_error_not_a_false_ok(self, monkeypatch):
+        op = DroppedToolOp("Adaptive1", {"tool_stepover": "2."})
+        op._tool = FakeLibTool("6mm Ball Endmill", 3)
+        _install_op(monkeypatch, op, doc_tools=[FakeLibTool("12mm Flat Endmill", 7)])
+        res = ce.handler(operation="Adaptive1", tool_scope="document", tool_index=0)
+        assert res["isError"] is True and "did not take" in res["message"]
+        assert "still reads the tool it already carried, '6mm Ball Endmill'" in res["message"]
+        # the verdict is the DESCRIPTION not naming the library tool; a number is never the reason
+        assert "number" not in res["message"]
+        assert op.tool.description == "6mm Ball Endmill"
+
+    def test_a_kept_tool_whose_description_ENDS_WITH_the_requested_one_is_still_dropped(self, monkeypatch):
+        # The operation's copy differs from the library description by the '#<n> - ' prefix and
+        # nothing else, so the comparison is EQUALITY after that strip. A suffix test would confirm
+        # a dropped write here: '#1 - 16mm Flat Endmill' ends with '6mm Flat Endmill'.
+        op = DroppedToolOp("Adaptive1", {"tool_stepover": "2."})
+        op._tool = FakeLibTool("#1 - 16mm Flat Endmill", 1)
+        _install_op(monkeypatch, op, doc_tools=[FakeLibTool("6mm Flat Endmill", 2)])
+        res = ce.handler(operation="Adaptive1", tool_scope="document", tool_index=0)
+        assert res["isError"] is True and "did not take" in res["message"]
+        assert "still reads the tool it already carried, '#1 - 16mm Flat Endmill'" in res["message"]
+        assert op.tool.description == "#1 - 16mm Flat Endmill"
+
+    def test_a_library_description_that_ALREADY_carries_the_prefix_is_not_a_false_refusal(self, monkeypatch):
+        # Measured: a DOCUMENT-library tool's own description already carries '#<number> - ' (the
+        # add assigns the number), while a shared sample library's does not. Stripping the prefix
+        # from the read-back ONLY made two identical strings compare unequal, and a landed
+        # assignment was refused as "does not name it".
+        # the operation's copy reads the SAME string the document library already carries
+        op = FakeOp("Face1", {"tool_stepover": "2."})
+        _install_op(monkeypatch, op,
+                    doc_tools=[FakeLibTool("#1 - 12mm flat (12mm Flat Endmill)", 1)])
+        out = _payload(ce.handler(operation="Face1", tool_scope="document", tool_index=0))
+        assert out["tool"] == "#1 - 12mm flat (12mm Flat Endmill)"
+        assert out["library_tool_number"] == 1
+        assert "tool_identity_checked" not in out          # the comparison was made and passed
+
+    def test_a_write_that_LANDED_on_another_tool_is_not_reported_as_not_taken(self, monkeypatch):
+        # The refusal fired after a real write, so 'did not take' may only be claimed where the
+        # read-back is the tool the operation ALREADY carried. A read-back that MOVED says the
+        # assignment landed - on something else - and the caller has to be told that, not the
+        # opposite.
+        op = ThirdToolOp("Adaptive1", {"tool_stepover": "2."})
+        op._tool = FakeLibTool("6mm Ball Endmill", 3)
+        _install_op(monkeypatch, op, doc_tools=[FakeLibTool("12mm Flat Endmill", 7)])
+        res = ce.handler(operation="Adaptive1", tool_scope="document", tool_index=0)
+        assert res["isError"] is True
+        assert "carries a tool this call did not ask for" in res["message"]
+        assert "did not take" not in res["message"]
+        assert "'#9 - 20mm Face Mill'" in res["message"]   # what it actually reads now
+
+    def test_a_read_back_identical_to_the_tool_already_carried_is_DISCLOSED(self, monkeypatch):
+        # The strip-both comparison passes on two tools sharing a base description, so an operation
+        # on '#2 - 12mm Flat Endmill' pointed at library '#1 - 12mm Flat Endmill' reads back
+        # unmoved. Nothing this call read separates a re-assignment from a dropped write, so it is
+        # disclosed rather than claimed as a change - and never refused, since the write may have
+        # landed. The two numbers are what a caller checks it against.
+        op = DroppedToolOp("Adaptive1", {"tool_stepover": "2."})
+        op._tool = FakeLibTool("#2 - 12mm Flat Endmill", 2)
+        _install_op(monkeypatch, op, doc_tools=[FakeLibTool("#1 - 12mm Flat Endmill", 1)])
+        out = _payload(ce.handler(operation="Adaptive1", tool_scope="document", tool_index=0))
+        assert out["tool_unchanged"] is True
+        assert out["tool_number"] == 2 and out["library_tool_number"] == 1
+        assert "cannot tell a re-assignment from a dropped write" in out["note"]
+        assert "Operation.tool reads tool number 2 and the library tool is number 1." in out["note"]
+        assert "now reads" not in out["note"]              # no change is claimed
+
+    def test_a_reloaded_feed_drops_the_cannot_tell_clause(self, monkeypatch):
+        # MEASURED: assigning the SAME tool reloaded its preset over the operation's feeds - an
+        # authored '1234 mm/min' read '1000.' after - so the read-back is unmoved while a value the
+        # write moved is on the record. That moved value IS the evidence, and the clause goes.
+        op = PresetReloadingToolOp("Adaptive1", {"tool_feedCutting": "1234 mm/min",
+                                                 "tool_spindleSpeed": "9000.",
+                                                 "tool_stepover": "2."})
+        op._tool = FakeLibTool("#1 - 12mm Flat Endmill", 1)
+        _install_op(monkeypatch, op, doc_tools=[FakeLibTool("#1 - 12mm Flat Endmill", 1)])
+        out = _payload(ce.handler(operation="Adaptive1", tool_scope="document", tool_index=0))
+        assert out["tool_unchanged"] is True
+        assert out["feeds_reset"] == [
+            {"name": "tool_feedCutting", "before": "1234 mm/min", "after": "1000."},
+            {"name": "tool_spindleSpeed", "before": "9000.", "after": "5000."}]
+        assert "the assignment reloaded the tool's preset - 2 feed/speed value(s) changed" \
+            in out["note"]
+        assert "(tool_feedCutting 1234 mm/min -> 1000.)" in out["note"]
+        assert "cannot tell a re-assignment from a dropped write" not in out["note"]
+        # the worst this arm composes: the tool lead, the reload clause and the validity pair
+        assert len(out["note"]) <= 400, len(out["note"])   # test_prose_budget.NOTE_BUDGET_CHARS
+
+    def test_an_assignment_that_moved_no_feed_keeps_the_clause(self, monkeypatch):
+        # the boundary: nothing the call read separates the re-assignment from a dropped write when
+        # the description matched AND no feed moved, so the disclosure stays.
+        op = DroppedToolOp("Adaptive1", {"tool_feedCutting": "1234 mm/min", "tool_stepover": "2."})
+        op._tool = FakeLibTool("#1 - 12mm Flat Endmill", 1)
+        _install_op(monkeypatch, op, doc_tools=[FakeLibTool("#1 - 12mm Flat Endmill", 1)])
+        out = _payload(ce.handler(operation="Adaptive1", tool_scope="document", tool_index=0))
+        assert "feeds_reset" not in out
+        assert "cannot tell a re-assignment from a dropped write" in out["note"]
+        assert "reloaded the tool's preset" not in out["note"]
+
+    def test_a_feed_that_does_not_read_is_skipped_not_printed(self, monkeypatch):
+        # a parameter whose expression raises answers on NEITHER side, so it is no comparison - and
+        # a row naming it with a null would read as a value the reload wrote.
+        op = PresetReloadingToolOp("Adaptive1", {
+            "tool_feedCutting": "1234 mm/min",
+            "tool_spindleSpeed": UnreadableFeedParam("tool_spindleSpeed", "9000."),
+            "tool_stepover": "2."})
+        op._tool = FakeLibTool("#1 - 12mm Flat Endmill", 1)
+        _install_op(monkeypatch, op, doc_tools=[FakeLibTool("#1 - 12mm Flat Endmill", 1)])
+        out = _payload(ce.handler(operation="Adaptive1", tool_scope="document", tool_index=0))
+        assert [row["name"] for row in out["feeds_reset"]] == ["tool_feedCutting"]
+        assert "tool_spindleSpeed" not in out["note"]
+
+    def test_a_feed_that_only_arrives_with_the_tool_is_no_change(self, monkeypatch):
+        # a tool-less operation carries no feed rows until the assignment brings them in. Pairing
+        # that absence with the preset's value would report a change nothing made.
+        op = AddingFeedsToolOp("Adaptive1", {"tool_stepover": "2."})
+        _install_op(monkeypatch, op, doc_tools=[FakeLibTool("12mm Flat Endmill", 7)])
+        out = _payload(ce.handler(operation="Adaptive1", tool_scope="document", tool_index=0))
+        assert op.parameters.itemByName("tool_feedCutting").expression == "1000."
+        assert "feeds_reset" not in out and "reloaded the tool's preset" not in out["note"]
+
+    def test_a_landed_tool_change_still_says_now_reads(self, monkeypatch):
+        # the other side: a read-back that MOVED is a change this call did observe
+        op = FakeOp("Adaptive1", {"tool_stepover": "2."})
+        op._tool = FakeLibTool("6mm Ball Endmill", 3)
+        _install_op(monkeypatch, op, doc_tools=[FakeLibTool("12mm Flat Endmill", 7)])
+        out = _payload(ce.handler(operation="Adaptive1", tool_scope="document", tool_index=0))
+        assert "tool_unchanged" not in out
+        assert "Operation.tool now reads '12mm Flat Endmill'" in out["note"]
+        assert "cannot tell" not in out["note"]
+
+    def test_a_tool_less_op_and_an_unreadable_description_is_not_read_as_unchanged(self, monkeypatch):
+        # The operation carried NO tool and the library description does not read, so both sides of
+        # the sameness test are null - and null == null would publish 'the SAME tool it already
+        # carried' about an operation that carried none. The prior tool having read is the guard.
+        op = FakeOp("Adaptive1", {"tool_stepover": "2."})
+        _install_op(monkeypatch, op, doc_tools=[DescriptionlessLibTool(7)])
+        out = _payload(ce.handler(operation="Adaptive1", tool_scope="document", tool_index=0))
+        assert out["was_tool"] is None and out["tool"] is None
+        assert "tool_unchanged" not in out
+        assert "SAME tool" not in out["note"] and "cannot tell" not in out["note"]
+
+    def test_an_unreadable_description_leaves_no_None_in_the_applied_clause(self, monkeypatch):
+        # The identity comparison cannot be made when a description does not read, so the call
+        # proceeds and DISCLOSES that - but a later arm's failure may not print 'None' as the tool.
+        _install_op(monkeypatch, DroppedFlagOp("Adaptive1", {"tool_stepover": "2."}),
+                    doc_tools=[DescriptionlessLibTool(7)])
+        res = ce.handler(operation="Adaptive1", tool_scope="document", tool_index=0,
+                         suppressed=True)
+        assert res["isError"] is True                       # the suppression is the arm that failed
+        assert "the cutting tool was already assigned" in res["message"]
+        assert "None" not in res["message"]
+
+    def test_a_tool_that_reads_back_null_is_an_error(self, monkeypatch):
+        op = DroppedToolOp("Adaptive1", {"tool_stepover": "2."})
+        _install_op(monkeypatch, op, doc_tools=[FakeLibTool("12mm Flat Endmill", 7)])
+        res = ce.handler(operation="Adaptive1", tool_scope="document", tool_index=0)
+        assert res["isError"] is True
+        assert "reads back null" in res["message"] and "did not take" in res["message"]
+
+    def test_a_generating_operation_is_refused_before_the_assignment(self, monkeypatch):
+        # A tool swap under a running generation is unmeasured, so the tool arm still refuses;
+        # a parameter write on the same operation lands and discloses was_generating instead.
+        # UNSETTLED: state reads 0 (a first generation) but no toolpath has landed yet - op_settled
+        # reads this as still in flight.
+        op = FakeOp("Adaptive1", {"tool_stepover": "2."}, is_generating=True, has_toolpath=False)
+        _install_op(monkeypatch, op, doc_tools=[FakeLibTool("12mm Flat Endmill", 7)])
+        res = ce.handler(operation="Adaptive1", tool_scope="document", tool_index=0)
+        assert res["isError"] is True and "GENERATING" in res["message"]
+        assert "cam_get_status" in res["message"]
+        assert op.tool is None                       # nothing was assigned
+
+    def test_a_settled_operation_with_a_stale_generating_flag_is_assigned(self, monkeypatch):
+        # The boundary: state reads 0 WITH a toolpath already landed - op_settled reads this as
+        # DONE even while isGenerating stayed true (measured: 1.1 s past the Future's completion),
+        # so the swap is not refused over a flag that outlived the work.
+        op = FakeOp("Adaptive1", {"tool_stepover": "2."}, is_generating=True, has_toolpath=True)
+        _install_op(monkeypatch, op, doc_tools=[FakeLibTool("12mm Flat Endmill", 7)])
+        out = _payload(ce.handler(operation="Adaptive1", tool_scope="document", tool_index=0))
+        assert out["tool"] == "12mm Flat Endmill"
+
+    def test_a_parameter_write_on_a_generating_operation_discloses_it(self, monkeypatch):
+        op = FakeOp("Adaptive1", {"tool_stepover": "2."}, is_generating=True)
+        _install_op(monkeypatch, op)
+        out = _payload(ce.handler(operation="Adaptive1", parameters={"tool_stepover": "3."}))
+        assert out["was_generating"] is True
+        assert "generation was in flight" in out["note"]
+
+    def test_a_non_generating_operation_carries_no_was_generating_key(self, monkeypatch):
+        op = FakeOp("Adaptive1", {"tool_stepover": "2."}, is_generating=False)
+        _install_op(monkeypatch, op, doc_tools=[FakeLibTool("12mm Flat Endmill", 7)])
+        out = _payload(ce.handler(operation="Adaptive1", tool_scope="document", tool_index=0))
+        assert "was_generating" not in out
+        assert "generation was in flight" not in out["note"]
+
+    def test_the_note_states_the_toolpath_flag_on_both_sides(self, monkeypatch):
+        op = InvalidatingToolOp("Adaptive1", {"tool_stepover": "2."}, toolpath_valid=True)
+        _install_op(monkeypatch, op, doc_tools=[FakeLibTool("12mm Flat Endmill", 7)])
+        out = _payload(ce.handler(operation="Adaptive1", tool_scope="document", tool_index=0))
+        assert out["was_toolpath_valid"] is True and out["is_toolpath_valid"] is False
+        assert "isToolpathValid read True before the assignment and False after" in out["note"]
+        assert "regenerate the toolpath with cam_generate" in out["note"]
+
+    def test_a_toolpath_flag_that_held_is_reported_not_claimed_invalid(self, monkeypatch):
+        # The note may only state what this call READ. A flag still reading True is reported as
+        # read - claiming the toolpath went out of date would be a consequence nothing observed.
+        op = FakeOp("Adaptive1", {"tool_stepover": "2."}, toolpath_valid=True)
+        _install_op(monkeypatch, op, doc_tools=[FakeLibTool("12mm Flat Endmill", 7)])
+        out = _payload(ce.handler(operation="Adaptive1", tool_scope="document", tool_index=0))
+        assert "isToolpathValid reads True." in out["note"]
+        assert "regenerate" not in out["note"].lower()
+
+    def test_a_tool_index_delivered_as_TEXT_resolves_instead_of_raising(self, monkeypatch):
+        # Live: tool_index arriving as text raised "'<' not supported between instances of 'str'
+        # and 'int'" out of the handler - an unhandled exception, not a worded refusal. The index
+        # is read to an int before any ORDER comparison touches it.
+        op = FakeOp("Adaptive1", {"tool_stepover": "2."})
+        _install_op(monkeypatch, op, doc_tools=[FakeLibTool("12mm Flat Endmill", 7)])
+        out = _payload(ce.handler(operation="Adaptive1", tool_scope="document", tool_index="0"))
+        assert out["tool"] == "12mm Flat Endmill" and out["tool_index"] == 0
+
+    def test_a_tool_index_that_is_not_a_number_is_refused_NAMING_the_value(self, monkeypatch):
+        # 'Provide tool_index ...' reads as a bug report to a caller who provided one, so a value
+        # that is present but unusable is named instead of asked for again.
+        _install_op(monkeypatch, FakeOp("Adaptive1", {"tool_stepover": "2."}),
+                    doc_tools=[FakeLibTool("12mm Flat Endmill", 7)])
+        res = ce.handler(operation="Adaptive1", tool_scope="document", tool_index="first")
+        assert res["isError"] is True
+        assert "'first'" in res["message"] and "not a whole number" in res["message"]
+        assert "Provide 'tool_index'" not in res["message"]
+
+    def test_a_boolean_tool_index_is_refused_not_read_as_an_index(self, monkeypatch):
+        # bool is an int in Python, so True would sail through a plain isinstance check and select
+        # the SECOND tool in the library - a silent wrong tool, which is the worst outcome here.
+        op = FakeOp("Adaptive1", {"tool_stepover": "2."})
+        _install_op(monkeypatch, op, doc_tools=[FakeLibTool("12mm Flat Endmill", 7),
+                                                FakeLibTool("6mm Ball Endmill", 3)])
+        res = ce.handler(operation="Adaptive1", tool_scope="document", tool_index=True)
+        assert res["isError"] is True and "not a whole number" in res["message"]
+        assert op.tool is None                              # no tool was assigned
+
+    def test_an_absent_tool_index_still_asks_for_one(self, monkeypatch):
+        # the other side of the split: nothing was provided, so the refusal asks rather than names
+        _install_op(monkeypatch, FakeOp("Adaptive1", {"tool_stepover": "2."}),
+                    doc_tools=[FakeLibTool("12mm Flat Endmill", 7)])
+        res = ce.handler(operation="Adaptive1", tool_scope="document")
+        assert res["isError"] is True and "Provide 'tool_index'" in res["message"]
+        assert "not a whole number" not in res["message"]
+
+    def test_a_tool_number_stored_as_TEXT_still_reads_as_a_number(self, monkeypatch):
+        # A library tool's tool_number parameter can hand back its value as text; the read is
+        # int-or-None, so the payload never publishes a string where a number is promised.
+        op = FakeOp("Adaptive1", {"tool_stepover": "2."})
+        _install_op(monkeypatch, op, doc_tools=[TextNumberLibTool("12mm Flat Endmill", "7")])
+        out = _payload(ce.handler(operation="Adaptive1", tool_scope="document", tool_index=0))
+        assert out["tool_number"] == 7 and out["library_tool_number"] == 7
+        assert "(tool number 7)" in out["note"]
+
+    def test_a_tool_index_with_no_library_names_both_addressings(self, monkeypatch):
+        _install_op(monkeypatch, FakeOp("Adaptive1", {"tool_stepover": "2."}))
+        res = ce.handler(operation="Adaptive1", tool_index=0)
+        assert res["isError"] is True
+        assert "tool_scope=document" in res["message"] and "tool_library_url" in res["message"]
+
+    def test_a_document_scope_with_no_index_asks_for_one(self, monkeypatch):
+        _install_op(monkeypatch, FakeOp("Adaptive1", {"tool_stepover": "2."}),
+                    doc_tools=[FakeLibTool("12mm Flat Endmill", 7)])
+        res = ce.handler(operation="Adaptive1", tool_scope="document")
+        assert res["isError"] is True and "tool_index" in res["message"]
+
+    def test_the_new_tools_preset_is_reachable_in_the_same_call(self, monkeypatch):
+        # The tool arm runs BEFORE the preset arm: a preset resolves on the operation's OWN tool,
+        # so this call fails 'carries no tool' the moment the two swap order.
+        op = FakeOp("Adaptive1", {"tool_stepover": "2."})
+        _install_op(monkeypatch, op,
+                    doc_tools=[FakeLibTool("12mm Flat Endmill", 7, presets=("Alu Rough",))])
+        out = _payload(ce.handler(operation="Adaptive1", tool_scope="document", tool_index=0,
+                                  preset="Alu Rough"))
+        assert out["tool"] == "12mm Flat Endmill" and out["preset"] == "Alu Rough"
+
+    def test_a_failed_preset_names_the_tool_that_did_land(self, monkeypatch):
+        op = DroppedPresetOp("Adaptive1", {"tool_stepover": "2."})
+        _install_op(monkeypatch, op,
+                    doc_tools=[FakeLibTool("12mm Flat Endmill", 7, presets=("Alu Rough",))])
+        res = ce.handler(operation="Adaptive1", tool_scope="document", tool_index=0,
+                         preset="Alu Rough")
+        assert res["isError"] is True
+        assert "tool already set to '12mm Flat Endmill'" in res["message"]
+
+
+def GeometryLibTool(description, number, **dims):
+    """A library Tool carrying its tool_number plus authored dimensions, each expression a length in
+    Fusion's internal cm."""
+    return FakeTool(description=description,
+                    parameters=FakeParams(dict({"tool_number": str(number)},
+                                               **{k: str(v) for k, v in dims.items()})))
+
+
+class ResizingToolOp(FakeOp):
+    """A store that hands back a tool of its own sizes rather than the object assigned - what the
+    record's dimensions have to be read off, since they are the geometry the operation will cut."""
+
+    @FakeOp.tool.setter
+    def tool(self, value):
+        self._tool = GeometryLibTool(value.description, 7, tool_diameter=1.0,
+                                     tool_shoulderDiameter=1.2)
+
+
+class TestToolChangeDimensions:
+    """What the record publishes for the tool the operation reads BACK: its own cutting geometry.
+    A description names a tool; only these say what size it is."""
+
+    def test_the_landed_tools_dimensions_are_published(self, monkeypatch):
+        op = FakeOp("Bore1", {"tool_stepover": "2."})
+        _install_op(monkeypatch, op, doc_tools=[
+            GeometryLibTool("10mm Flat Endmill", 7, tool_diameter=1.0, tool_fluteLength=3.5,
+                            tool_shoulderDiameter=1.0)])
+        out = _payload(ce.handler(operation="Bore1", tool_scope="document", tool_index=0))
+        assert out["tool_dimensions"]["diameter"] == 10.0
+        assert out["tool_dimensions"]["shoulder_diameter"] == 10.0
+        assert out["tool_dimensions"]["flute_length"] == 35.0
+        assert out["tool_dimensions"]["units"] == "mm"
+        assert "cutting diameter 10.0 mm" in out["note"]
+
+    def test_the_dimensions_come_off_the_tool_READ_BACK_not_the_one_assigned(self, monkeypatch):
+        # two fetches of one tool are different objects, so the record is built from what
+        # Operation.tool answers after the write - never from the object handed to it.
+        op = ResizingToolOp("Bore1", {"tool_stepover": "2."})
+        _install_op(monkeypatch, op, doc_tools=[
+            GeometryLibTool("10mm Flat Endmill", 7, tool_diameter=0.6, tool_shoulderDiameter=0.6)])
+        out = _payload(ce.handler(operation="Bore1", tool_scope="document", tool_index=0))
+        assert out["tool_dimensions"]["diameter"] == 10.0          # the store's sizes, not 6.0
+        assert out["tool_dimensions"]["shoulder_diameter"] == 12.0
+
+    def test_a_tool_carrying_no_dimensions_publishes_nulls_not_zeros(self, monkeypatch):
+        op = FakeOp("Bore1", {"tool_stepover": "2."})
+        _install_op(monkeypatch, op, doc_tools=[FakeLibTool("10mm Flat Endmill", 7)])
+        out = _payload(ce.handler(operation="Bore1", tool_scope="document", tool_index=0))
+        dims = out["tool_dimensions"]
+        assert dims["units"] == "mm"
+        assert all(v is None for k, v in dims.items() if k != "units")
+        assert "cutting diameter" not in out["note"]
+
+
+class StubbornNameOp(FakeOp):
+    """Operation.name takes the assignment and keeps the name it holds - a rename the platform
+    declined, which an EDIT must report rather than publish the requested name over."""
+
+    @property
+    def name(self):
+        return self._name
+
+    @name.setter
+    def name(self, value):
+        if not hasattr(self, "_name"):
+            self._name = value
+
+
+class DedupingNameOp(FakeOp):
+    """Operation.name DEDUPES rather than refusing: 'Face1' with one already taken lands as
+    'Face11', with no separator (measured live)."""
+
+    @property
+    def name(self):
+        return self._name
+
+    @name.setter
+    def name(self, value):
+        self._name = str(value) if not hasattr(self, "_name") else str(value) + "1"
+
+
+class UnreadableNameOp(FakeOp):
+    """Operation.name takes the assignment and then stops answering - a rename nothing can confirm,
+    which is neither a decline nor a dedupe."""
+
+    @property
+    def name(self):
+        if self._writes > 1:
+            raise RuntimeError("name is no longer readable")
+        return self._name
+
+    @name.setter
+    def name(self, value):
+        object.__setattr__(self, "_name", value)
+        object.__setattr__(self, "_writes", getattr(self, "_writes", 0) + 1)
+
+
+class DedupingDroppedFlagOp(DedupingNameOp):
+    """The deduping rename plus a suppression setter the platform drops, so the LAST arm fails and
+    has to name the address the rename actually landed under."""
+
+    @FakeOp.isSuppressed.setter
+    def isSuppressed(self, value):
+        pass
+
+
+class TestRename:
+    """Renaming is what every other CAM tool addresses this operation by, so a name another
+    operation already carries is refused BEFORE any write, and the new name is read back."""
+
+    def test_renames_the_operation_and_publishes_both_names(self, monkeypatch):
+        op = _install_op(monkeypatch, FakeOp("Adaptive1", {"tool_stepover": "2."}))
+        out = _payload(ce.handler(operation="Adaptive1", rename="Rough Pocket"))
+        assert op.name == "Rough Pocket"
+        assert out["operation"] == "Rough Pocket" and out["was_operation"] == "Adaptive1"
+        assert out["renamed"] is True
+        assert "Operation.name now reads 'Rough Pocket' (was 'Adaptive1')." in out["note"]
+
+    def test_a_name_another_operation_carries_is_refused_before_any_write(self, monkeypatch):
+        other = FakeOp("Drill1", {"tool_stepover": "2."})
+        target = FakeOp("Face1", {"tool_stepover": "2."})
+        monkeypatch.setattr(ce, "get_cam", lambda: (FakeCAM([other, target]), None))
+        res = ce.handler(operation="Face1", rename="Drill1",
+                         parameters={"tool_stepover": "1.5"})
+        assert res["isError"] is True
+        assert "already answer to 'Drill1'" in res["message"]
+        assert "dedupes rather than refusing" in res["message"]
+        assert target.name == "Face1"
+        # the clash is a PRE-flight: the parameter in the same call was never applied
+        assert target.parameters.itemByName("tool_stepover").expression == "2."
+
+    def test_a_twin_in_ANOTHER_setup_is_renamed_and_read_back(self, monkeypatch):
+        # MEASURED: Fusion dedupes Operation.name within a setup only and ACCEPTS the same name on
+        # operations in two different setups, so a document-wide scan refuses a rename the platform
+        # takes. The landed name is the read-back, exactly as asked for.
+        other = FakeOp("Face1", {"tool_stepover": "2."})
+        target = FakeOp("Drill1", {"tool_stepover": "2."})
+        _install_two_setups(monkeypatch, [other], [target])
+        out = _payload(ce.handler(operation="Drill1", rename="Face1"))
+        assert target.name == "Face1" and other.name == "Face1"
+        assert out["operation"] == "Face1" and out["renamed"] is True
+        assert "name_deduped" not in out
+
+    def test_a_twin_in_the_SAME_setup_still_refuses_before_any_write(self, monkeypatch):
+        # The scoping is the operation's OWN setup, not "any setup": a second setup standing beside
+        # it changes nothing about the twin sharing its own.
+        other = FakeOp("Face1", {"tool_stepover": "2."})
+        target = FakeOp("Drill1", {"tool_stepover": "2."})
+        _install_two_setups(monkeypatch, [other, target],
+                            [FakeOp("Slot1", {"tool_stepover": "2."})])
+        res = ce.handler(operation="Drill1", rename="Face1",
+                         parameters={"tool_stepover": "1.5"})
+        assert res["isError"] is True
+        assert "already answer to 'Face1'" in res["message"]
+        assert "a twin in another setup is accepted" in res["message"]
+        # the refusal NAMES the scope it read, which is this operation's own setup
+        assert "in setup 'Setup1'" in res["message"]
+        assert target.name == "Drill1"
+        assert target.parameters.itemByName("tool_stepover").expression == "2."
+
+    def test_renaming_onto_the_name_it_already_reads_writes_nothing(self, monkeypatch):
+        # A rename onto the current name is a NO-OP, not a dedupe: writing it again makes the
+        # platform dedupe the operation against itself ('Face1' -> 'Face11', measured).
+        op = _install_op(monkeypatch, DedupingNameOp("Face1", {"tool_stepover": "2."}))
+        out = _payload(ce.handler(operation="Face1", rename="Face1"))
+        assert op.name == "Face1"                       # untouched, not 'Face11'
+        assert out["operation"] == "Face1" and out["renamed"] is False
+        assert out["name_unchanged"] is True
+        assert "Operation.name already reads 'Face1' - nothing was written." in out["note"]
+
+    def test_a_case_only_rename_is_not_read_as_a_clash(self, monkeypatch):
+        # The operation itself carries the name case-insensitively, so the clash check has to
+        # exclude it - or no operation could ever be re-spelled.
+        op = _install_op(monkeypatch, FakeOp("face1", {"tool_stepover": "2."}))
+        out = _payload(ce.handler(operation="face1", rename="Face1"))
+        assert op.name == "Face1"
+        assert out["operation"] == "Face1" and out["was_operation"] == "face1"
+
+    def test_a_declined_rename_is_an_error_not_a_reported_success(self, monkeypatch):
+        # DECLINED means the name did not move at all - the one case that is a failure.
+        op = _install_op(monkeypatch, StubbornNameOp("Drill1", {"tool_stepover": "2."}))
+        res = ce.handler(operation="Drill1", rename="Rough Pocket")
+        assert res["isError"] is True and "did not take" in res["message"]
+        assert "Operation.name still reads 'Drill1'" in res["message"]
+        assert op.name == "Drill1"
+
+    def test_a_deduped_name_is_published_as_the_new_address_not_a_failure(self, monkeypatch):
+        # Operation.name DEDUPES ('Face1' taken -> 'Face11', measured), so a landed name matching
+        # neither the request nor the name it held is the operation's new address. Reporting it as
+        # a failed rename would leave the caller addressing a name nothing carries.
+        op = _install_op(monkeypatch, DedupingNameOp("Drill1", {"tool_stepover": "2."}))
+        out = _payload(ce.handler(operation="Drill1", rename="Face1"))
+        assert op.name == "Face11"
+        assert out["operation"] == "Face11" and out["was_operation"] == "Drill1"
+        assert out["renamed"] is True and out["name_deduped"] is True
+        assert "Operation.name now reads 'Face11' (was 'Drill1')." in out["note"]
+        assert "Address the operation as 'Face11' from here." in out["note"]
+
+    def test_a_name_that_does_not_read_back_is_UNCONFIRMED_not_a_deduped_rename(self, monkeypatch):
+        # An unread name is neither the declined case nor the deduped one. Taking the dedupe branch
+        # would publish 'None' as the operation's new address over an isError:false payload.
+        _install_op(monkeypatch, UnreadableNameOp("Drill1", {"tool_stepover": "2."}))
+        res = ce.handler(operation="Drill1", rename="Rough Pocket")
+        assert res["isError"] is True and "UNCONFIRMED" in res["message"]
+        assert "does not read back" in res["message"]
+        assert "cam_get(include=['operations'])" in res["message"]
+        assert "None" not in res["message"]
+        assert "did not take" not in res["message"]        # not worded as the declined case
+
+    def test_a_later_arms_failure_names_the_name_it_LANDED_under(self, monkeypatch):
+        # The applied clause has to carry the deduped name: that is the address the caller needs to
+        # reach the operation after this call, and the requested one reaches nothing.
+        _install_op(monkeypatch, DedupingDroppedFlagOp("Drill1", {"tool_stepover": "2."}))
+        res = ce.handler(operation="Drill1", rename="Face1", suppressed=True)
+        assert res["isError"] is True
+        assert "already renamed to 'Face11'" in res["message"]
+
+    def test_a_failed_rename_names_the_parameters_already_applied(self, monkeypatch):
+        op = _install_op(monkeypatch, StubbornNameOp("Drill1", {"tool_stepover": "2."}))
+        res = ce.handler(operation="Drill1", rename="Rough Pocket",
+                         parameters={"tool_stepover": "1.5"})
+        assert res["isError"] is True
+        assert "Parameters already applied: tool_stepover" in res["message"]
+
+    def test_the_note_says_a_rename_generates_the_operation(self, monkeypatch):
+        # MEASURED: a 'face' op renamed with no cam_generate call went no_toolpath -> valid. A note
+        # reporting only the new name leaves the caller unaware a generation was provoked.
+        _install_op(monkeypatch, FakeOp("Adaptive1", {"tool_stepover": "2."}))
+        out = _payload(ce.handler(operation="Adaptive1", rename="Rough Pocket"))
+        assert "generates the operation where its strategy can" in out["note"]
+        assert "cam_get_status" in out["note"]
+
+    def test_a_rename_that_wrote_nothing_claims_no_generation(self, monkeypatch):
+        # A rename onto the name already read writes nothing, so nothing generated - saying it did
+        # would be a claim about a write this call never made.
+        _install_op(monkeypatch, DedupingNameOp("Face1", {"tool_stepover": "2."}))
+        out = _payload(ce.handler(operation="Face1", rename="Face1"))
+        assert "generates the operation" not in out["note"]
+
+    def test_rename_alone_needs_no_other_input(self, monkeypatch):
+        _install_op(monkeypatch, FakeOp("Drill1", {"tool_stepover": "2."}))
+        out = _payload(ce.handler(operation="Drill1", rename="Bore1"))
+        assert out["edited"] is True and out["updated_count"] == 0
+
+
+class HoleFacesParam(FakeParam):
+    """holeFaces / circularFaces - a CadObjectParameterValue whose .value.value is the face LIST,
+    not a number, which is what the hole-selection read counts."""
+
+    def __init__(self, name, faces=()):
+        super().__init__(name, "")
+        self._faces = list(faces)
+
+    @property
+    def value(self):
+        return types.SimpleNamespace(value=list(self._faces))
+
+    @value.setter
+    def value(self, v):
+        pass
+
+
+class TestHoleRenameGuard:
+    """Setting Operation.name on a hole/thread operation makes the platform generate it, so the
+    rename is refused while that operation's own face selection reads empty."""
+
+    def _op(self, strategy, params):
+        op = FakeOp("Bore1", params)
+        op.strategy = strategy
+        return op
+
+    def test_a_bore_with_no_faces_selected_is_refused_before_the_write(self, monkeypatch):
+        op = _install_op(monkeypatch, self._op(
+            "bore", {"circularFaces": HoleFacesParam("circularFaces")}))
+        res = ce.handler(operation="Bore1", rename="Bore Deep Holes")
+        assert res["isError"] is True
+        assert "'circularFaces' selection reads 0 faces" in res["message"]
+        assert "Failed to generate toolpath." in res["message"]
+        assert "cam_select_geometry(operation='Bore1', selection='holes'" in res["message"]
+        assert op.name == "Bore1"                       # refused BEFORE the write
+
+    def test_a_thread_is_gated_on_the_hole_spelling_it_carries(self, monkeypatch):
+        # MEASURED: the milling thread op picks into circularFaces - it reports "Circular Face
+        # Selections: No faces selected" - so the gate reaches it through the 'holes' spelling.
+        op = _install_op(monkeypatch, self._op(
+            "thread", {"circularFaces": HoleFacesParam("circularFaces")}))
+        res = ce.handler(operation="Bore1", rename="Thread M30")
+        assert res["isError"] is True
+        assert "'circularFaces' selection reads 0 faces" in res["message"]
+        assert "selection='holes'" in res["message"]
+        assert op.name == "Bore1"
+
+    def test_a_thread_holding_faces_renames(self, monkeypatch):
+        op = _install_op(monkeypatch, self._op(
+            "thread", {"circularFaces": HoleFacesParam("circularFaces", [object()])}))
+        out = _payload(ce.handler(operation="Bore1", rename="Thread M30"))
+        assert op.name == "Thread M30" and out["renamed"] is True
+
+    def test_renaming_a_face_less_bore_onto_its_own_name_writes_nothing(self, monkeypatch):
+        # the no-op rename never reaches Operation.name (see _rename), so there is no generation
+        # to gate - refusing it would block a call that changes nothing.
+        op = _install_op(monkeypatch, self._op(
+            "bore", {"circularFaces": HoleFacesParam("circularFaces")}))
+        out = _payload(ce.handler(operation="Bore1", rename="Bore1"))
+        assert out["name_unchanged"] is True and out["renamed"] is False
+        assert op.name == "Bore1"
+
+    def test_a_bore_whose_selection_holds_faces_renames(self, monkeypatch):
+        # THE BOUNDARY: one face is enough - the guard is about an EMPTY selection, not about bores.
+        op = _install_op(monkeypatch, self._op(
+            "bore", {"circularFaces": HoleFacesParam("circularFaces", [object()])}))
+        out = _payload(ce.handler(operation="Bore1", rename="Bore Deep Holes"))
+        assert op.name == "Bore Deep Holes" and out["renamed"] is True
+
+    def test_a_non_hole_strategy_carrying_no_hole_parameter_renames(self, monkeypatch):
+        op = _install_op(monkeypatch, self._op("adaptive", {"tool_stepover": "2."}))
+        out = _payload(ce.handler(operation="Bore1", rename="Rough Pocket"))
+        assert op.name == "Rough Pocket" and out["renamed"] is True
+
+    def test_a_drill_with_an_empty_selection_is_outside_the_guard(self, monkeypatch):
+        # The parked dialog was measured on a bore/circular/thread; drill carries the same empty
+        # holeFaces shape and is deliberately not refused, so the guard cannot creep to every
+        # hole strategy on its own.
+        op = _install_op(monkeypatch, self._op(
+            "drill", {"holeFaces": HoleFacesParam("holeFaces")}))
+        out = _payload(ce.handler(operation="Bore1", rename="Drill Holes"))
+        assert op.name == "Drill Holes" and out["renamed"] is True
+
+
+class EnumRefusingParam(FakeParam):
+    """The platform's refusal for a value outside a string parameter's enumeration - Fusion words
+    it '3 : Invalid enumeration value.'"""
+    @FakeParam.expression.setter
+    def expression(self, v):
+        raise RuntimeError("3 : Invalid enumeration value.")
+
+
+class TestQuotedStringParameter:
+    """A CAM parameter already holding a QUOTED expression stores a string, and Fusion refuses the
+    bare spelling - so a bare request is wrapped to match what the parameter reads, and the record
+    says the wrapping happened."""
+
+    def test_a_bare_value_for_a_quoted_parameter_is_written_quoted_and_marked(self, monkeypatch):
+        op = _install(monkeypatch, params={"boundaryMode": "'silhouette'"})
+        out = _payload(ce.handler(operation="Adaptive1",
+                                  parameters={"boundaryMode": "selection"}))
+        assert op.parameters.itemByName("boundaryMode").expression == "'selection'"
+        assert out["changed"][0]["quoted"] is True and out["changed"][0]["after"] == "'selection'"
+
+    def test_a_parameter_holding_an_unquoted_expression_is_written_as_sent(self, monkeypatch):
+        op = _install(monkeypatch, params={"tool_stepover": "2."})
+        out = _payload(ce.handler(operation="Adaptive1", parameters={"tool_stepover": "1.5"}))
+        assert op.parameters.itemByName("tool_stepover").expression == "1.5"
+        assert "quoted" not in out["changed"][0]
+
+    def test_a_request_already_quoted_is_not_wrapped_twice(self, monkeypatch):
+        op = _install(monkeypatch, params={"boundaryMode": "'silhouette'"})
+        out = _payload(ce.handler(operation="Adaptive1",
+                                  parameters={"boundaryMode": "'selection'"}))
+        assert op.parameters.itemByName("boundaryMode").expression == "'selection'"
+        assert "quoted" not in out["changed"][0]
+
+    def test_the_enumeration_refusal_names_the_expression_written(self, monkeypatch):
+        _install(monkeypatch,
+                 params={"boundaryMode": EnumRefusingParam("boundaryMode", "'silhouette'")})
+        res = ce.handler(operation="Adaptive1", parameters={"boundaryMode": "sillhouette"})
+        assert res["isError"] is True
+        assert "Invalid enumeration value" in res["message"]      # the platform's own text, relayed
+        assert "the expression written was 'sillhouette'" in res["message"]
+        # names the read that shows the parameter's own expression, like every sibling refusal
+        assert ce.PARAM_READ in res["message"]
+
+    def test_an_unrelated_setter_failure_carries_no_enumeration_clause(self, monkeypatch):
+        # The clause is minted from the platform's own message, so a failure that never named an
+        # enumeration must not collect the remedy for one.
+        _install(monkeypatch)
+        res = ce.handler(operation="Adaptive1", parameters={"maximumStepdown": "BOOM"})
+        assert res["isError"] is True and "ENUMERATION" not in res["message"]
+
+
+class EnumChoiceParam(FakeCAMParameter):
+    """A CHOICE parameter: it refuses a value outside its set the way Fusion does, and its value
+    answers getChoices() with that set."""
+    @FakeCAMParameter.expression.setter
+    def expression(self, v):
+        raise RuntimeError("3 : Invalid enumeration value.")
+
+
+class TestEnumerationRefusalNamesTheChoices:
+    """A refusal that only points at a read costs the caller another turn - and a guessed token
+    costs several. Where the parameter's own getChoices answers, the refusal lists what it takes."""
+
+    def test_the_refusal_lists_the_values_the_parameter_takes(self, monkeypatch):
+        _install(monkeypatch, params={"multiAxisMachiningType": EnumChoiceParam(
+            "multiAxisMachiningType", "three_axis", value="three_axis",
+            choices=["three_axis", "five_axis_simultaneous"])})
+        res = ce.handler(operation="Adaptive1",
+                         parameters={"multiAxisMachiningType": "five_axis"})
+        assert res["isError"] is True
+        assert "This parameter's own values: three_axis, five_axis_simultaneous" in res["message"]
+
+    def test_a_parameter_with_no_choice_set_still_gets_the_read_pointer(self, monkeypatch):
+        # No getChoices to read means no list to print, and the refusal falls back to the read that
+        # shows what the parameter holds rather than printing an empty set.
+        _install(monkeypatch,
+                 params={"boundaryMode": EnumRefusingParam("boundaryMode", "'silhouette'")})
+        res = ce.handler(operation="Adaptive1", parameters={"boundaryMode": "sillhouette"})
+        assert "own values:" not in res["message"]
+        assert ce.PARAM_READ in res["message"]
+
+
+class _StuckAfterFirstWrite(FakeParam):
+    """Takes one write and swallows every later one - the parameter whose RESTORE does not land, so
+    the operation is left holding the value this call wrote."""
+
+    @FakeParam.expression.setter
+    def expression(self, value):
+        if getattr(self, "_written_once", False):
+            return
+        self._written_once = True
+        FakeParam.expression.fset(self, value)
+
+
+class GatedParam(FakeParam):
+    """A parameter another one UNLOCKS: isEditable follows the gate parameter's own expression,
+    which is the shape numberOfStepovers reads behind doMultiplePasses."""
+
+    def __init__(self, name, expression="", gate=None, **kw):
+        super().__init__(name, expression, **kw)
+        self._gate = gate
+
+    @property
+    def isEditable(self):
+        return str(self._gate.expression).strip().lower() == "true"
+
+    @isEditable.setter
+    def isEditable(self, value):
+        pass
+
+
+class _RefusesRestore(FakeParam):
+    """Takes the first write and raises on the restore, as a re-locked conditional row did live."""
+
+    @FakeParam.expression.setter
+    def expression(self, value):
+        if getattr(self, "_written_once", False):
+            raise RuntimeError("3 : Invalid enumeration value.")
+        self._written_once = True
+        FakeParam.expression.fset(self, value)
+
+
+class _ModeGatedParam(FakeParam):
+    """stepover under roughingType 'adaptive': the row reads the validation error, and isEnabled
+    false when `disables`."""
+
+    def __init__(self, name, expression="", gate=None, disables=True, **kw):
+        super().__init__(name, expression, **kw)
+        self._gate, self._disables = gate, disables
+
+    def _adaptive(self):
+        return self._gate.expression == "'adaptive'"
+
+    @property
+    def error(self):
+        return "Maximum Stepover must be positive and non-zero!" if self._adaptive() else ""
+
+    @property
+    def isEnabled(self):
+        return not (self._disables and self._adaptive())
+
+    @isEnabled.setter
+    def isEnabled(self, value):
+        pass
+
+
+class TestASwitchInTheSameCall:
+    """A row whose isEditable is gated by ANOTHER parameter of the same request: the locked rows go
+    LAST and their flag is re-read once the switch has landed, so one call carrying both works."""
+
+    def _deburr(self, monkeypatch):
+        gate = FakeParam("doMultiplePasses", "false")
+        return _install(monkeypatch, params={
+            "tool_feedCutting": "5210.23", "doMultiplePasses": gate,
+            "numberOfStepovers": GatedParam("numberOfStepovers", "1", gate=gate)})
+
+    def test_the_gated_row_is_written_after_the_switch_that_unlocks_it(self, monkeypatch):
+        # The gated row is asked for FIRST, so a handler applying the request in its own order would
+        # meet the locked flag and refuse.
+        op = self._deburr(monkeypatch)
+        out = _payload(ce.handler(operation="Adaptive1",
+                                  parameters={"numberOfStepovers": "3",
+                                              "doMultiplePasses": "true"}))
+        assert op.parameters.itemByName("doMultiplePasses").expression == "true"
+        assert op.parameters.itemByName("numberOfStepovers").expression == "3"
+        rows = {c["name"]: c for c in out["changed"]}
+        assert rows["numberOfStepovers"]["unlocked_here"] is True
+        assert "unlocked_here" not in rows["doMultiplePasses"]
+        assert "another requested row made it editable first" in out["note"]
+
+    def test_longest_parameter_note_stays_within_the_wire_budget(self, monkeypatch):
+        monkeypatch.setattr(ce, "validity_basis", lambda: "unverified_design_workspace")
+        self._deburr(monkeypatch)
+        out = _payload(ce.handler(operation="Adaptive1",
+                                  parameters={"numberOfStepovers": "1",
+                                              "doMultiplePasses": "true"}))
+        assert len(out["note"]) <= 400
+        for fact in ("changed[].value is evaluated", "validity_basis=unverified_design_workspace",
+                     "changed[].unchanged", "changed[].unlocked_here"):
+            assert fact in out["note"]
+
+    def test_a_row_nothing_in_the_call_unlocks_is_written_around_and_restored(self, monkeypatch):
+        op = self._deburr(monkeypatch)
+        res = ce.handler(operation="Adaptive1",
+                         parameters={"tool_feedCutting": "3000", "numberOfStepovers": "3"})
+        assert res["isError"] is True
+        assert "does not accept a write to: numberOfStepovers" in res["message"]
+        assert "after the other 1 parameter(s) in this call were applied" in res["message"]
+        assert "WROTE 1 parameter(s) on the operation and then restored each one" in res["message"]
+        assert op.parameters.itemByName("tool_feedCutting").expression == "5210.23"
+        assert op.parameters.itemByName("numberOfStepovers").expression == "1"
+
+    def test_a_restore_that_did_not_come_back_is_named_not_claimed_restored(self, monkeypatch):
+        # THE BITE: the refusal may only claim what the RE-READ saw. A parameter that swallows the
+        # restore leaves the operation holding this call's value, and saying otherwise hands the
+        # caller a state nothing read.
+        gate = FakeParam("doMultiplePasses", "false")
+        _install(monkeypatch, params={
+            "tool_feedCutting": _StuckAfterFirstWrite("tool_feedCutting", "5210.23"),
+            "doMultiplePasses": gate,
+            "numberOfStepovers": GatedParam("numberOfStepovers", "1", gate=gate)})
+        res = ce.handler(operation="Adaptive1",
+                         parameters={"tool_feedCutting": "3000", "numberOfStepovers": "3"})
+        assert res["isError"] is True
+        assert ("restored 0 of 1; the restore of 1 is NOT confirmed: 'tool_feedCutting' reads "
+                "'3000', held '5210.23'. Read each with cam_get(include=['parameters'], "
+                "operation=<name>) before relying on it.") in res["message"]
+        # and NOT the clean-restore sentence, which would contradict the line beside it
+        assert "every restored expression reads back what it held" not in res["message"]
+
+    def test_a_restore_that_raises_is_named_and_the_later_rows_are_still_restored(self, monkeypatch):
+        op = _install(monkeypatch, params={
+            "toolAxisMode": _RefusesRestore("toolAxisMode", "'vertical'"),
+            "tolerance": FakeParam("tolerance", "0.01mm",
+                                   error="Failed to evaluate expression.")})
+        res = ce.handler(operation="Adaptive1",
+                         parameters={"toolAxisMode": "'lead_lean'", "tolerance": "0.02 mm"})
+        assert res["isError"] is True
+        assert "Restored 1 of 2 parameter(s); the restore of 1 is NOT confirmed" in res["message"]
+        assert ("'toolAxisMode' refused its prior \"'vertical'\" (3 : Invalid enumeration "
+                "value.) and reads \"'lead_lean'\"") in res["message"]
+        assert res["message"].count("Restored and re-read: 'tolerance' reads '0.01mm'.") == 1
+        assert "Rolled back all" not in res["message"]
+        assert op.parameters.itemByName("tolerance").expression == "0.01mm"
+
+    @pytest.mark.parametrize("disables", [True, False])
+    def test_a_failed_row_the_mode_write_disabled_says_set_the_mode_first(self, monkeypatch,
+                                                                          disables):
+        gate = FakeParam("roughingType", "'offset'")
+        _install(monkeypatch, params={
+            "roughingType": gate,
+            "stepover": _ModeGatedParam("stepover", "tool_diameter * 0.5", gate=gate,
+                                        disables=disables)})
+        res = ce.handler(operation="Adaptive1",
+                         parameters={"roughingType": "'adaptive'", "stepover": "1.5 mm"})
+        assert res["isError"] is True
+        assert "Maximum Stepover must be positive and non-zero!" in res["message"]
+        assert "Rolled back all 2 parameter(s)" in res["message"]
+        assert ("reads isEnabled false after the call's other writes; set the mode first"
+                in res["message"]) is disables
+
+
+_DERIVED = "(multiAxisMachiningType == 'four_axis') ? 'tilt_to_rotary_axis' : 'vertical'"
+_ENUM = "3 : Invalid enumeration value."
+_FLAT = "The specified Primary Mode option cannot be used with the current tool."
+
+
+class _ChoiceValue:
+    """A choice parameter's value object: .value is the bare evaluated text, and a write to it
+    lands as a literal expression and clears the row's error."""
+
+    def __init__(self, owner):
+        self._owner = owner
+
+    @property
+    def value(self):
+        if not self._owner.readable:
+            raise RuntimeError("value did not answer")
+        return self._owner.held
+
+    @value.setter
+    def value(self, v):
+        o = self._owner
+        o.value_writes.append(v)
+        if o.value_refusal:
+            raise RuntimeError(o.value_refusal)
+        if not o.swallows:
+            o.held, o._expression = v, f"'{v}'"
+            o.set_error("")
+
+
+class _DerivedChoiceParam(FakeCAMParameter):
+    """toolAxisMode on a flat cutter: the edit lands errored, and the derived default it held is
+    refused through .expression afterwards unless `takes_restore`."""
+
+    def __init__(self, name, expression, held, takes_restore=False, value_refusal=None,
+                 swallows=False, readable=True):
+        super().__init__(name, expression, error="")
+        self.held, self.takes_restore, self.value_refusal = held, takes_restore, value_refusal
+        self.swallows, self.readable = swallows, readable
+        self.value_writes, self.op, self._edited = [], None, False
+
+    def set_error(self, text):
+        self._error = text
+        if self.op is not None:
+            self.op.hasError = bool(text)
+
+    @property
+    def value(self):
+        return _ChoiceValue(self)
+
+    @value.setter
+    def value(self, v):
+        pass
+
+    @FakeCAMParameter.expression.setter
+    def expression(self, v):
+        if not self._edited:
+            self._edited = True
+            self._expression, self.held = v, v.strip("'")
+            self.set_error(_FLAT)
+        elif self.takes_restore:
+            self._expression, self.held = v, "vertical"
+            self.set_error("")
+        else:
+            raise RuntimeError(_ENUM)
+
+
+class TestParameterOperationError:
+    """Clean parameter reads do not permit a new operation error."""
+
+    def _flag(self, monkeypatch, op, mode):
+        p = op.parameters.itemByName("tiltTool")
+        def getter(_op):
+            if mode == "before_unread" or (mode == "after_unread" and p.expression == "true"):
+                raise RuntimeError("hasError did not answer")
+            return mode == "prior_error" or p.expression == "true"
+        monkeypatch.setattr(type(op), "hasError", property(getter), raising=False)
+
+    def test_a_new_operation_error_refuses_and_restores_clean_parameters(self, monkeypatch):
+        op = _install(monkeypatch, params={"tiltTool": FakeParam("tiltTool", "false")})
+        self._flag(monkeypatch, op, "new_error")
+        res = ce.handler(operation="Adaptive1", parameters={"tiltTool": "true"})
+        assert res["isError"] is True
+        assert "Operation.hasError changed from False to True" in res["message"]
+        assert "Operation.hasError reads False after restore" in res["message"]
+        assert op.parameters.itemByName("tiltTool").expression == "false"
+        assert op.hasError is False
+
+    def test_an_existing_operation_error_does_not_block_a_parameter_edit(self, monkeypatch):
+        op = _install(monkeypatch, params={"tiltTool": FakeParam("tiltTool", "false")})
+        self._flag(monkeypatch, op, "prior_error")
+        out = _payload(ce.handler(operation="Adaptive1", parameters={"tiltTool": "true"}))
+        assert out["updated_count"] == 1 and op.hasError is True
+        assert op.parameters.itemByName("tiltTool").expression == "true"
+
+    def test_an_unread_prior_operation_flag_refuses_before_writing(self, monkeypatch):
+        op = _install(monkeypatch, params={"tiltTool": FakeParam("tiltTool", "false")})
+        self._flag(monkeypatch, op, "before_unread")
+        res = ce.handler(operation="Adaptive1", parameters={"tiltTool": "true"})
+        assert res["isError"] is True and "no write was attempted" in res["message"]
+        assert op.parameters.itemByName("tiltTool").expression == "false"
+
+    def test_an_unread_after_flag_is_unconfirmed_and_rolls_back(self, monkeypatch):
+        op = _install(monkeypatch, params={"tiltTool": FakeParam("tiltTool", "false")})
+        self._flag(monkeypatch, op, "after_unread")
+        res = ce.handler(operation="Adaptive1", parameters={"tiltTool": "true"})
+        assert res["isError"] is True and "UNCONFIRMED" in res["message"]
+        assert "Operation.hasError reads False after restore" in res["message"]
+        assert op.parameters.itemByName("tiltTool").expression == "false"
+
+    def test_a_failed_restore_does_not_claim_the_operation_is_error_free(self, monkeypatch):
+        op = _install(monkeypatch, params={"tiltTool": _StuckAfterFirstWrite("tiltTool", "false")})
+        self._flag(monkeypatch, op, "new_error")
+        res = ce.handler(operation="Adaptive1", parameters={"tiltTool": "true"})
+        assert res["isError"] is True and "NOT confirmed" in res["message"]
+        assert "Operation.hasError reads True after restore" in res["message"]
+        assert op.parameters.itemByName("tiltTool").expression == "true"
+
+    def test_parameter_rollback_preserves_and_discloses_an_applied_preset(self, monkeypatch):
+        op = _preset_op()
+        monkeypatch.setattr(op, "parameters", FakeParams({"tiltTool": FakeParam("tiltTool", "false")}))
+        _install_op(monkeypatch, op)
+        self._flag(monkeypatch, op, "new_error")
+        res = ce.handler(operation="Adaptive1", preset="Probe Alu", parameters={"tiltTool": "true"})
+        assert res["isError"] is True
+        assert "toolPreset already set to 'Probe Alu'" in res["message"]
+        assert op.toolPreset.name == "Probe Alu" and op.hasError is False
+        assert op.parameters.itemByName("tiltTool").expression == "false"
+
+
+class TestRestoreByValue:
+    """A refused edit whose prior expression Fusion will not take back: the prior VALUE is written
+    to the value object, and the reply says the value came back and the expression did not."""
+
+    def _edit(self, monkeypatch, held="vertical", **kw):
+        p = _DerivedChoiceParam("toolAxisMode", _DERIVED, held, **kw)
+        p.op = _install(monkeypatch, params={"toolAxisMode": p})
+        return p, ce.handler(operation="Adaptive1", parameters={"toolAxisMode": "'lead_lean'"})
+
+    def test_the_value_comes_back_and_the_lost_expression_is_named(self, monkeypatch):
+        p, res = self._edit(monkeypatch)
+        assert res["isError"] is True and p.value_writes == ["vertical"]
+        assert ("Restored the expression of 0 of 1 parameter(s); 1 came back by VALUE only, the "
+                "expression now a literal: 'toolAxisMode' reads value 'vertical' and expression "
+                "\"'vertical'\"; CAMParameter.expression refused its prior expression "
+                f"{_DERIVED!r} ({_ENUM}), which was NOT restored. Operation.hasError reads False."
+                ) in res["message"]
+        assert "Rolled back all" not in res["message"]
+        assert "NOT confirmed" not in res["message"]
+
+    def test_both_write_backs_refused_names_both_refusals(self, monkeypatch):
+        p, res = self._edit(monkeypatch, value_refusal="3 : value refused")
+        assert res["isError"] is True and p.value_writes == ["vertical"]
+        assert ("Restored 0 of 1 parameter(s); the restore of 1 is NOT confirmed: 'toolAxisMode' "
+                f"refused its prior {_DERIVED!r} ({_ENUM}) and reads "
+                "\"'lead_lean'\", and value.value refused the prior value 'vertical' "
+                "(3 : value refused).") in res["message"]
+
+    def test_a_swallowed_value_write_is_not_counted_as_back(self, monkeypatch):
+        _p, res = self._edit(monkeypatch, swallows=True)
+        assert "Restored 0 of 1 parameter(s); the restore of 1 is NOT confirmed" in res["message"]
+        assert ("value.value took the prior value 'vertical' and reads 'lead_lean'"
+                in res["message"])
+
+    def test_an_expression_that_restores_never_writes_the_value(self, monkeypatch):
+        p, res = self._edit(monkeypatch, takes_restore=True)
+        assert res["isError"] is True and p.value_writes == []
+        assert ("Rolled back all 1 parameter(s), each restored expression re-read: 'toolAxisMode' "
+                f"reads {ce.short_ref(_DERIVED)!r}.") in res["message"]
+        assert "Operation.hasError reads False after restore." in res["message"]
+        assert p.expression == _DERIVED
+
+    def test_an_unread_prior_value_is_never_written(self, monkeypatch):
+        p, res = self._edit(monkeypatch, readable=False)
+        assert p.value_writes == []
+        assert (f"the restore of 1 is NOT confirmed: 'toolAxisMode' "
+                f"refused its prior {_DERIVED!r} ({_ENUM}) and reads \"'lead_lean'\"."
+                ) in res["message"]
+
+    def test_an_empty_prior_value_is_a_value_and_is_written_back(self, monkeypatch):
+        p, res = self._edit(monkeypatch, held="")
+        assert p.value_writes == [""]
+        assert "1 came back by VALUE only" in res["message"]
+
+    def test_the_locked_row_refusal_does_not_claim_each_row_restored(self, monkeypatch):
+        gate = FakeParam("doMultiplePasses", "false")
+        p = _DerivedChoiceParam("toolAxisMode", _DERIVED, "vertical")
+        p.op = _install(monkeypatch, params={
+            "toolAxisMode": p, "doMultiplePasses": gate,
+            "numberOfStepovers": GatedParam("numberOfStepovers", "1", gate=gate)})
+        res = ce.handler(operation="Adaptive1",
+                         parameters={"toolAxisMode": "'lead_lean'", "numberOfStepovers": "3"})
+        assert res["isError"] is True
+        assert ("This call WROTE 1 parameter(s) on the operation. Restored the expression of 0 of "
+                "1 parameter(s); 1 came back by VALUE only") in res["message"]
+        assert "restored each one" not in res["message"]
+
+
+class TestRestoredRowsAreNamed:
+    """A refusal after a multi-row write names each row it restored with the expression re-read."""
+
+    def _locked(self, monkeypatch, written):
+        params = {n: FakeParam(n, "0deg") for n in written}
+        params["tiltToolMode"] = FakeParam("tiltToolMode", "'from_point'", editable=False)
+        _install(monkeypatch, params=params)
+        asked = {n: "10 deg" for n in written}
+        asked["tiltToolMode"] = "'automatic'"
+        return ce.handler(operation="Adaptive1", parameters=asked)["message"]
+
+    def test_the_two_rows_written_around_a_locked_one_are_named_with_their_reading(self,
+                                                                                   monkeypatch):
+        msg = self._locked(monkeypatch, ["leadAngle", "leanAngle"])
+        assert "does not accept a write to: tiltToolMode (" in msg
+        assert ("WROTE 2 parameter(s) on the operation and then restored each one - every restored "
+                "expression reads back what it held: 'leadAngle' reads '0deg', 'leanAngle' reads "
+                "'0deg'. No other state was read") in msg
+
+    @pytest.mark.parametrize("count, remainder", [(6, ""), (7, ", ... (+1 more not listed)")])
+    def test_the_named_rows_stop_at_six_and_the_rest_are_counted(self, monkeypatch, count,
+                                                                 remainder):
+        msg = self._locked(monkeypatch, [f"row{i}" for i in range(count)])
+        assert f"WROTE {count} parameter(s)" in msg
+        assert f"'row5' reads '0deg'{remainder}. No other state was read" in msg
+        assert "'row6'" not in msg
+
+    def test_a_row_that_stuck_is_kept_out_of_the_restored_names(self, monkeypatch):
+        gate = FakeParam("doMultiplePasses", "false")
+        _install(monkeypatch, params={
+            "tool_feedCutting": _StuckAfterFirstWrite("tool_feedCutting", "5210.23"),
+            "tolerance": FakeParam("tolerance", "0.01"),
+            "doMultiplePasses": gate,
+            "numberOfStepovers": GatedParam("numberOfStepovers", "1", gate=gate)})
+        msg = ce.handler(operation="Adaptive1",
+                         parameters={"tool_feedCutting": "3000", "tolerance": "0.02",
+                                     "numberOfStepovers": "3"})["message"]
+        assert ("restored 1 of 2; the restore of 1 is NOT confirmed: 'tool_feedCutting' reads "
+                "'3000', held '5210.23'. Read each with") in msg
+        assert "before relying on it. Restored and re-read: 'tolerance' reads '0.01'." in msg
+
+
+class TestAdditiveInputs:
+    """The arm's routing; what an assignment and a choice verify is tested on the helper itself."""
+
+    def _rig(self, monkeypatch, assign=None, choose=None):
+        op = _install(monkeypatch, op_name="Support1")
+        calls = []
+        monkeypatch.setattr(ce._PARTS, "resolve", lambda raw: (["occ:" + str(r) for r in raw], None))
+        monkeypatch.setattr(ce._cam_additive, "assign_parts", lambda cam, target, occs: (
+            calls.append(("parts", target.name, occs)) or assign
+            or ({"parameter": "supportTarget", "parts_before": [], "parts": ["PartA:1"]}, None)))
+        monkeypatch.setattr(ce._cam_additive, "choose_orientation", lambda cam, target, index: (
+            calls.append(("candidate", target.name, index)) or choose
+            or ({"index": index, "candidate": {}, "part": "PartA:1", "pose": [1.0] * 16}, None)))
+        return op, calls
+
+    def test_parts_are_resolved_and_assigned_and_the_read_back_is_published(self, monkeypatch):
+        _op, calls = self._rig(monkeypatch)
+        out = _payload(ce.handler(operation="Support1", parts=["PartA:1"]))
+        assert calls == [("parts", "Support1", ["occ:PartA:1"])]
+        assert out["parts"] == ["PartA:1"] and out["parameter"] == "supportTarget"
+        assert "cam_generate" in out["note"]
+
+    def test_an_assignment_the_helper_refuses_is_an_error(self, monkeypatch):
+        self._rig(monkeypatch, assign=(None, "does not read the parts asked for"))
+        res = ce.handler(operation="Support1", parts=["PartA:1"])
+        assert res["isError"] is True and "does not read the parts asked for" in res["message"]
+
+    def test_a_candidate_is_chosen_by_its_index(self, monkeypatch):
+        _op, calls = self._rig(monkeypatch)
+        out = _payload(ce.handler(operation="Support1", orientation_candidate=0))
+        assert calls == [("candidate", "Support1", 0)] and out["orientation_candidate"] == 0
+        assert out["part"] == "PartA:1" and len(out["pose"]) == 16
+
+    @pytest.mark.parametrize("extra", [{"parameters": {"tool_feedCutting": "1"}}, {"rename": "X"},
+                                       {"suppressed": True}, {"preset": "P"}])
+    def test_the_additive_inputs_do_not_ride_with_another_edit(self, monkeypatch, extra):
+        op, calls = self._rig(monkeypatch)
+        res = ce.handler(operation="Support1", parts=["PartA:1"], **extra)
+        assert res["isError"] is True and "a call of their own" in res["message"]
+        assert calls == [] and op.name == "Support1"
+
+    def test_parts_and_a_candidate_in_one_call_are_refused(self, monkeypatch):
+        _op, calls = self._rig(monkeypatch)
+        res = ce.handler(operation="Support1", parts=["PartA:1"], orientation_candidate=0)
+        assert res["isError"] is True and "separate steps" in res["message"] and calls == []

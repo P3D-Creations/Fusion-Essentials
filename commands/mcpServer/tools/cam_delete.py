@@ -1,52 +1,35 @@
 # Copyright (c) Fusion-Essentials contributors
 # Dual-licensed under the MIT and Apache-2.0 licenses; see LICENSE-MIT and LICENSE-APACHE.
 
-"""Delete a CAM entity (setup/operation/folder/pattern) by name via deleteMe(). design_delete_feature
-and design_delete_occurrence only reach the design timeline, not CAM data - this is the CAM-side
-delete. An ambiguous name is refused rather than guessed; a deleteMe()==False result is reported as
-an error, never a false success."""
+"""Delete a CAM entity (setup/operation/folder/pattern/NC program) by name via deleteMe().
+design_delete_feature and design_delete_occurrence only reach the design timeline, not CAM data -
+this is the CAM-side delete. An ambiguous name is refused rather than guessed; a deleteMe()==False
+result is reported as an error, never a false success."""
 
 import adsk.core
-import adsk.cam
 
 from ..mcp_primitives.tool import Tool
-from ..mcp_primitives.item import Item
+from ..mcp_primitives.item import Item, Verification
 from ..mcp_primitives.registry import register
 from ._common import ok, error, safe
-from ._cam_common import get_cam
+from ._cam_common import get_cam, nc_program_nodes, resolve_cam_node, walk_cam_tree
 
 app = adsk.core.Application.get()
 
-
-def _walk_parent(parent, out):
-    """Recursively collect (name, object) for a setup/folder/pattern's operations, folders, and patterns.
-    NB: `allOperations` returns ONLY operations - NOT folders/patterns (verified live) - so folders and
-    patterns must be walked explicitly via .folders / .patterns, recursing because they nest."""
-    ops = safe(lambda: parent.operations)
-    for i in range(safe(lambda: ops.count, 0) or 0):
-        o = safe(lambda i=i: ops.item(i))
-        if o is not None:
-            out.append((safe(lambda o=o: o.name), o))
-    for coll_getter in (lambda: parent.folders, lambda: parent.patterns):
-        coll = safe(coll_getter)
-        for i in range(safe(lambda: coll.count, 0) or 0):
-            c = safe(lambda i=i: coll.item(i))
-            if c is not None:
-                out.append((safe(lambda c=c: c.name), c))
-                _walk_parent(c, out)   # folders/patterns nest
+# 'base' is a browser node that is no operation - hole recognition, the additive individual
+# strategies. MEASURED: OperationBase.deleteMe() removed one. An additive CONTAINER is not offered.
+_KINDS = ("setup", "operation", "folder", "pattern", "base", "nc_program")
 
 
-def _all_named(cam):
-    """Every deletable CAM entity as (name, object): each setup plus all operations/folders/patterns
-    nested anywhere under it. (allOperations omits folders/patterns, so we walk the tree ourselves.)"""
-    out = []
-    for si in range(safe(lambda: cam.setups.count, 0) or 0):
-        s = safe(lambda si=si: cam.setups.item(si))
-        if s is None:
-            continue
-        out.append((safe(lambda s=s: s.name), s))
-        _walk_parent(s, out)
-    return out
+def _pool(cam):
+    """Every node cam_delete addresses: the setup tree plus the NC programs, which hang outside it."""
+    return walk_cam_tree(cam) + nc_program_nodes(cam)
+
+
+def _named(nodes, name):
+    """The nodes carrying `name`, case-insensitively - the census a delete is judged by shrinking."""
+    want = (name or "").strip().lower()
+    return [n for n in nodes if (n.name or "").lower() == want]
 
 
 def handler(entity: str = "") -> dict:
@@ -54,47 +37,53 @@ def handler(entity: str = "") -> dict:
     want = (entity or "").strip()
     if not want:
         return error("Provide 'entity' - the CAM item name to delete (see cam_get / "
-                     "cam_get(include=['operations']) / cam_edit_folders).")
+                     "cam_get(include=['operations']) / cam_get(include=['nc_programs'])).")
 
     cam, cerr = get_cam()
     if cerr:
         return error(cerr)
 
-    named = _all_named(cam)
-    # case-insensitive, matching _cam_common.find_setup/find_operation and the other CAM tools.
-    matches = [(n, o) for (n, o) in named if (n or "").lower() == want.lower()]
-    if not matches:
-        available = [n for (n, o) in named if n]
-        return error(f"No CAM entity named '{want}'. Available: "
-                     f"{', '.join(available)[:300] or '(none)'}.")
-    if len(matches) > 1:
-        return error(f"'{want}' is ambiguous - {len(matches)} CAM items share that name. Rename so it's "
-                     "unique, then delete.")
+    pool = _pool(cam)
+    node, rerr = resolve_cam_node(cam, want, kinds=_KINDS, label="CAM entity", nodes=pool)
+    if rerr:
+        return error(rerr)
 
-    _, obj = matches[0]
-    entity_type = safe(lambda: type(obj).__name__)
-    # human-friendly type label
-    label = {"Setup": "setup", "Operation": "operation", "CAMFolder": "folder",
-             "CAMPattern": "pattern"}.get(entity_type, entity_type)
+    # The node this walk resolved is HELD across the delete: re-resolving the address afterwards
+    # reads a SURVIVOR of the same name ('DUP#1' gone leaves 'DUP' answering) and convicts a delete
+    # that took.
+    target, name = node.obj, (node.name or want)
+    before = len(_named(pool, name))
 
-    did = safe(lambda: obj.deleteMe(), False)
+    did = safe(lambda: target.deleteMe(), False)
     if not did:
         return error(f"Fusion declined to delete '{want}' (deleteMe returned false). It may be locked, "
                      "referenced, or not deletable in its current state.")
 
+    # A deleted node's read RAISES rather than returning None - tree nodes and NC programs alike -
+    # so safe() answering None is the held node's own confirmation; the census is the second one.
+    still_named = safe(lambda: target.name)
+    after = len(_named(_pool(cam), name))
+    if still_named is not None:
+        return error(f"deleteMe returned true but the node deleted for '{want}' still reads its "
+                     f"name ('{still_named}') - the delete did not take. Re-read with cam_get.")
+    if after >= before:
+        return error(f"deleteMe returned true for '{want}' but {after} CAM item(s) still carry the "
+                     f"name '{name}', as many as before the delete - it did not take. Re-read with "
+                     "cam_get.")
+
     return ok({
         "deleted": True,
         "entity": want,
-        "entity_type": label,
-        "note": "CAM entity removed. (design_delete_* don't reach CAM - this is the CAM-side delete.)",
+        "entity_type": node.kind,
+        "remaining_with_name": after,
+        "note": f"'{want}' removed; {after} CAM item(s) still carry that name. "
+                "(design_delete_* don't reach CAM - this is the CAM-side delete.)",
     })
 
 
 TOOL_DESCRIPTION = (
-    "Delete a CAM entity - a setup / operation / folder / pattern - by name (the CAM-side delete; "
-    "design_delete_feature / _occurrence only act on the DESIGN timeline, not CAM data). 'entity' is the "
-    "item name (from cam_get / cam_edit_folders). An ambiguous name (shared across "
-    "items) is refused; a delete Fusion declines is reported as an error, not a false success. DESTRUCTIVE."
+    "Delete a CAM setup, operation, folder, pattern or NC program by name (design_delete_* do not "
+    "reach CAM data)."
 )
 
 tool = (
@@ -102,10 +91,18 @@ tool = (
         name="cam_delete",
         description=TOOL_DESCRIPTION,
         input_param_name="entity",
-        input_param_description="The CAM entity name to delete (setup / operation / folder / pattern).",
+        input_param_description=("Setup / operation / folder / pattern / NC program name, or an "
+                                 "other_nodes row from cam_get."),
     )
+    .strict_schema()
 )
-item = Item.create_tool_item(tool=tool, write="destructive", handler=handler, run_on_main_thread=True)
+item = Item.create_tool_item(
+    tool=tool, write="destructive", handler=handler, run_on_main_thread=True,
+    verification=Verification(
+        kind="inline",
+        evidence_test="tests/unit/test_cam_delete.py::TestDelete"
+                      "::test_a_lying_deleteme_true_is_caught_by_the_held_node",
+        rung="value"))
 
 
 def register_tool():

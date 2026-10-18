@@ -1,14 +1,11 @@
 # Copyright (c) Fusion-Essentials contributors
 # Dual-licensed under the MIT and Apache-2.0 licenses; see LICENSE-MIT and LICENSE-APACHE.
 
-"""MCP building block: turn a solid holder model into a CAM TOOL HOLDER profile (the headless form
-of the "Add Tool Holder" command).
+"""MCP building block: turn a solid holder model into a CAM TOOL HOLDER profile.
 
   model_compute_holder -> reduce a body of revolution to a stack of (height, lower/upper-diameter)
                     segments + holder library JSON, from three find_geometry handles (body, axis,
                     end datum). Read-only - computes + returns; does NOT write to a tool library.
-
-Core logic lives in tools/_holder.py, shared with the interactive Add Tool Holder command.
 """
 
 import adsk.core
@@ -27,20 +24,19 @@ app = adsk.core.Application.get()
 # body = a SOLID body (handle preferred - holder bodies are auto-named); axis + end_datum are raw
 # geometry handles resolved to live entities, then handed to the _holder axis/datum routines (which
 # do the per-kind validation: a cyl/cone/edge axis, a normal planar/edge/vertex datum).
-_BODY = _inputs.BodyRef("body", kind="solid", required=True,
-                        description="The solid holder body to profile.")
+_BODY = _inputs.BodyRef("body", kind="solid", required=True)
 _AXIS = _inputs.GeometryHandle("axis", require="any", required=True,
-                               description="The axis of rotation: a CYLINDRICAL/CONICAL face or a straight EDGE handle.")
+                               description="The axis of revolution.")
 _END = _inputs.GeometryHandle("end_datum", require="any", required=True,
-                              description="An end datum on the axis: a PLANAR face / edge / vertex handle NORMAL to the axis (sets z=0).")
+                              description="Sets z=0 on the axis.")
 
 
 def handler(body: str = "", axis: str = "", end_datum: str = "",
             name: str = "", product_id: str = "", product_link: str = "", vendor: str = "") -> dict:
     """See TOOL_DESCRIPTION."""
-    design = _common.design()
-    if not design:
-        return error("No active design. Open the holder model first (see doc_open).")
+    design, design_refusal = _common.require_design()
+    if design_refusal is not None:
+        return design_refusal
 
     body_ent, berr = _BODY.resolve(body)
     if berr:
@@ -95,25 +91,19 @@ def handler(body: str = "", axis: str = "", end_datum: str = "",
 
 
 TOOL_DESCRIPTION = (
-    "Turn a solid HOLDER model into a CAM tool-holder profile - the headless form of the Add Tool "
-    "Holder command. Pass three find_geometry handles: 'body' (the solid), 'axis' (a cylindrical/"
-    "conical face or straight edge = the axis of rotation), and 'end_datum' (a planar face/edge/vertex "
-    "NORMAL to the axis, fixing z=0). Returns the holder as (height, lower/upper-diameter) segments in "
-    "mm plus the full library JSON in 'holder_json'. Optional name/product_id/product_link/vendor stamp "
-    "the JSON. READ-ONLY: it computes + returns; it does NOT add the holder to a tool library (do that "
-    "yourself with the JSON - a holder in a document is a fork of library data, not a live link)."
+    "Profile a solid holder body into CAM tool-holder segments, returned with 'holder_json'."
 )
 
 tool = (
     Tool.create_simple(name="model_compute_holder", description=TOOL_DESCRIPTION)
     .add_input_property(*_BODY.as_property())
     .add_input_property(*_AXIS.as_property())
-    .add_input_property(*_END.as_property())
+    .add_input_property(*_END.as_property(brief=True))
     .add_input_property("name", {"type": "string",
-            "description": "Holder name for the JSON (default: the active document name)."})
-    .add_input_property("product_id", {"type": "string", "description": "Optional product ID metadata."})
-    .add_input_property("product_link", {"type": "string", "description": "Optional product page URL metadata."})
-    .add_input_property("vendor", {"type": "string", "description": "Optional vendor metadata."})
+            "description": "Default: the active document name."})
+    .add_input_property("product_id", {"type": "string"})
+    .add_input_property("product_link", {"type": "string"})
+    .add_input_property("vendor", {"type": "string"})
     .strict_schema()
 )
 item = Item.create_tool_item(tool=tool, write="read", handler=handler, run_on_main_thread=True)

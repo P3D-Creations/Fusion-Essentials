@@ -5,90 +5,131 @@ no-active-design guard, resolution-error propagation, and the honesty verifiers 
 yields a SINGLE body is reported as an error (no silent ok), a face split that creates no new faces is
 an error, and the resulting body count / net face-count increase are read back and reported.
 """
+import live_api_facts as _api_facts
+_HEALTHY = _api_facts.ENUMS["fusion.FeatureHealthStates"]["HealthyFeatureHealthState"]
+_ERROR = _api_facts.ENUMS["fusion.FeatureHealthStates"]["ErrorFeatureHealthState"]
 
-from conftest import (load_tool, make_design, install, MakeComp, payload,
-                      error_message, assert_no_active_design)
+import math
+from types import SimpleNamespace
+
+import adsk.fusion
+import pytest
+
+from conftest import (load_tool, make_design, install, MakeComp, BRepBody, BRepFace, BRepEdge,
+                      entity_proxy, go_stale, payload, error_message, assert_no_active_design,
+                      _NamedCollection, Circle3D, FakePoint, FakeVector3D, Line3D,
+                      FakeTimelineObject, make_timeline)
 
 sp = load_tool("model_split")
 
 
 # ── body-split fakes ────────────────────────────────────────────────────────
 
-class FakeBodies:
-    def __init__(self, names):
-        self._names = list(names)
-
-    @property
-    def count(self):
-        return len(self._names)
-
-    def item(self, i):
-        return type("B", (), {"name": self._names[i]})()
-
-
 class FakeSplitBodyFeature:
-    def __init__(self, result_names=("Body1", "Body2"), health=0):
+    def __init__(self, result_names=("Body1", "Body2"), health=_HEALTHY):
         self.name = "Split1"
-        self.bodies = FakeBodies(result_names)
+        self.bodies = _NamedCollection([BRepBody(name=n) for n in result_names])
         self.healthState = health
         self.errorOrWarningMessage = "no intersection"
 
 
 class FakeSplitBodyFeatures:
-    def __init__(self, feature=None):
+    """`returns_nothing` models the return with NO feature object in it - the measured direct-mode
+    shape, where `pieces_added` new bodies still land in `host` (a MakeComp), which is the only
+    evidence a split has when no feature comes back. The target body then goes stale - a WORST CASE
+    (a held body was measured still answering parentComponent after a direct split), pinning that
+    the handler must not DEPEND on reading identity back after the mutation."""
+    def __init__(self, feature=None, returns_nothing=False, host=None, pieces_added=0,
+                 census_unreadable=False):
         self.last = None
         self._feature = feature
+        self.returns_nothing = returns_nothing
+        self.host = host
+        self.pieces_added = pieces_added
+        self.census_unreadable = census_unreadable
 
     def createInput(self, body, tool, extend):
         self.last = (body, tool, extend)
         return type("I", (), {})()
 
     def add(self, inp):
+        if self.host is not None:
+            for i in range(self.pieces_added):
+                self.host.bRepBodies._items.append(BRepBody(name=f"Piece{i}"))
+            if self.census_unreadable:
+                # the collection stops answering AFTER the split - the after-count is unavailable
+                go_stale(self.host, attrs=("bRepBodies",))
+        if self.last is not None:
+            go_stale(self.last[0])
+        if self.returns_nothing:
+            return None
         return self._feature if self._feature is not None else FakeSplitBodyFeature()
 
 
 # ── face-split fakes ────────────────────────────────────────────────────────
 
-class FakeFaceCount:
-    def __init__(self, n):
-        self.count = n
-
-
-class FakeOwnBody:
-    def __init__(self, n):
-        self.faces = FakeFaceCount(n)
-
-
 class FakeSplitFaceFeature:
-    def __init__(self, created=2, health=0):
+    def __init__(self, created=2, health=_HEALTHY):
         self.name = "SplitFace1"
-        self.faces = FakeFaceCount(created)
+        self.faces = _NamedCollection([None] * created)
         self.healthState = health
         self.errorOrWarningMessage = ""
 
 
+class FakeSplitFaceInput:
+    def __init__(self):
+        self.direction = None
+
+    def setAlongVectorSplitType(self, direction):
+        self.direction = direction
+        return True
+
+
 class FakeSplitFaceFeatures:
-    def __init__(self, bumps=1, feature=None):
+    """`returns_nothing` models the return with NO feature object in it - the measured direct-mode
+    shape, where the new faces still land on the owning body."""
+    def __init__(self, bumps=1, feature=None, returns_nothing=False):
         self.last = None
         self._bumps = bumps        # how many faces the split adds to the owning body
         self._feature = feature
         self._body = None
+        self.returns_nothing = returns_nothing
+        self.input = None
 
     def bind_body(self, body):
         self._body = body
 
     def createInput(self, faces, tool, extend):
         self.last = (faces, tool, extend)
-        return type("I", (), {})()
+        self.input = FakeSplitFaceInput()
+        return self.input
 
     def add(self, inp):
         if self._body is not None:
-            self._body.faces.count += self._bumps      # simulate the split growing the face count
-        return self._feature if self._feature is not None else FakeSplitFaceFeature()
+            # the split grows the owning body's face count - ONCE, however many of its faces were
+            # targeted
+            self._body.faces._items.extend([None] * self._bumps)
+        if self.returns_nothing:
+            return None
+        feature = self._feature if self._feature is not None else FakeSplitFaceFeature()
+        if not hasattr(feature, "directionEntity"):
+            feature.directionEntity = inp.direction
+        if not hasattr(feature, "splitType"):
+            feature.splitType = getattr(sp.adsk.fusion.SplitFaceSplitTypes, "alongVectorSplitType", None)
+        return feature
 
 
-def _comp_with(body_feats=None, face_feats=None):
-    comp = MakeComp(name="Comp")
+def _faces_on_one_body(count, face_count=6, token="Box1"):
+    """(body, [face, ...]) for `count` faces of ONE body, each holding its OWN proxy - the measured
+    shape of face.body (see conftest entity_proxy). A fake handing every face the same object
+    cannot tell an entityToken dedupe from an id() one, which is how a per-face double-count hides."""
+    body = BRepBody(name=token, entity_token=token, face_count=face_count)
+    faces = [BRepFace(None, body=entity_proxy(body)) for _ in range(count)]
+    return body, faces
+
+
+def _comp_with(body_feats=None, face_feats=None, bodies=()):
+    comp = MakeComp(name="Comp", bodies=list(bodies))
     comp.features = type("F", (), {
         "splitBodyFeatures": body_feats if body_feats is not None else FakeSplitBodyFeatures(),
         "splitFaceFeatures": face_feats if face_feats is not None else FakeSplitFaceFeatures(),
@@ -96,17 +137,28 @@ def _comp_with(body_feats=None, face_feats=None):
     return comp
 
 
-def _wire_body(monkeypatch, feature=None, target=("body-obj", None), cutter=("plane", None)):
-    feats = FakeSplitBodyFeatures(feature)
-    install(sp, make_design(comp=_comp_with(body_feats=feats)))
+def _wire_body(monkeypatch, feature=None, target=("body-obj", None), cutter=("plane", None),
+               feats=None, design_type=None, active_bodies=()):
+    """`design_type` sets the modelling mode current_design_type reads (1 parametric, 0 direct);
+    left unset the design reports neither, which is the 'unknown' mode. `active_bodies` stocks the
+    ACTIVE component, which a census must not silently fall back onto."""
+    feats = feats if feats is not None else FakeSplitBodyFeatures(feature)
+    design = make_design(comp=_comp_with(body_feats=feats, bodies=active_bodies))
+    if design_type is not None:
+        design.designType = design_type
+    install(sp, design)
     monkeypatch.setattr(sp._TARGET, "resolve", lambda raw: target)
     monkeypatch.setattr(sp._PLANE, "resolve", lambda raw: cutter)
     monkeypatch.setattr(sp._TOOLBODY, "resolve", lambda raw: cutter)
     return feats
 
 
-def _wire_face(monkeypatch, feats, faces, cutter=("plane", None)):
-    install(sp, make_design(comp=_comp_with(face_feats=feats)))
+def _wire_face(monkeypatch, feats, faces, cutter=("plane", None), design_type=None,
+               timeline=None):
+    design = make_design(comp=_comp_with(face_feats=feats), timeline=timeline)
+    if design_type is not None:
+        design.designType = design_type
+    install(sp, design)
     monkeypatch.setattr(sp._FACES, "resolve", lambda raw: (faces, None))
     monkeypatch.setattr(sp._PLANE, "resolve", lambda raw: cutter)
     return feats
@@ -160,7 +212,7 @@ class TestSplitBody:
         assert feats.last[1] == "surf-body"        # the resolved tool body reached createInput
 
     def test_health_error_reported(self, monkeypatch):
-        _wire_body(monkeypatch, feature=FakeSplitBodyFeature(("A", "B"), health=2))
+        _wire_body(monkeypatch, feature=FakeSplitBodyFeature(("A", "B"), health=_ERROR))
         res = sp.handler(split="body", target="Body1", split_plane="xy")
         assert res["isError"] is True and "failed to compute" in res["message"]
 
@@ -171,10 +223,79 @@ class TestSplitBody:
             assert o.assert_present(out) == "", o.key
 
 
+# ── DIRECT mode: splitBodyFeatures.add returns nothing while the split LANDS (measured) ──────
+
+class TestDirectModeNoFeature:
+    def _wire(self, monkeypatch, pieces_added, design_type=0, census_unreadable=False):
+        # The target body lives in its OWN component, not the active one - measured: a direct split
+        # put the new piece in the target's parentComponent (1 -> 2) while the active root held at
+        # 3. The active component is stocked with decoys so a census that falls back to it (or
+        # re-derives the host after the mutation) fabricates a piece count loudly.
+        host = MakeComp(name="Host", bodies=[f"B{i}" for i in range(7)])
+        feats = FakeSplitBodyFeatures(returns_nothing=True, host=host, pieces_added=pieces_added,
+                                      census_unreadable=census_unreadable)
+        _wire_body(monkeypatch, feats=feats,
+                   target=(BRepBody(name="Body1", parent_component=host), None),
+                   design_type=design_type, active_bodies=[f"Other{i}" for i in range(20)])
+        return feats
+
+    def test_direct_none_counts_the_pieces_from_the_body_census(self, monkeypatch):
+        # 7 bodies -> 8: the one target became 2 pieces.
+        self._wire(monkeypatch, pieces_added=1)
+        out = payload(sp.handler(split="body", target="Body1", split_plane="xy"))
+        assert out["result_count"] == 2
+
+    def test_direct_none_publishes_no_feature_name_and_no_empty_body_list(self, monkeypatch):
+        self._wire(monkeypatch, pieces_added=1)
+        out = payload(sp.handler(split="body", target="Body1", split_plane="xy"))
+        assert "feature" not in out
+        # result_bodies is read off feature.bodies - with no feature there is nothing to list, so
+        # the key must be ABSENT, never an empty list beside result_count 2.
+        assert "result_bodies" not in out
+        assert out["no_timeline_feature"] is True
+        assert "DIRECT mode" in out["note"] and "COUNTED" in out["note"]
+
+    def test_direct_none_names_the_target_captured_before_the_split(self, monkeypatch):
+        # The proxy stops answering .name once the split ran; the payload must still name the body.
+        self._wire(monkeypatch, pieces_added=1)
+        out = payload(sp.handler(split="body", target="Body1", split_plane="xy"))
+        assert out["target"] == "Body1"
+
+    def test_declared_outputs_hold_on_the_direct_path(self, monkeypatch):
+        self._wire(monkeypatch, pieces_added=1)
+        out = payload(sp.handler(split="body", target="Body1", split_plane="xy"))
+        for o in sp.RETURNS:
+            assert o.assert_present(out) == "", o.key
+
+    def test_direct_none_with_an_unchanged_census_is_an_error(self, monkeypatch):
+        # add() handed back nothing AND the body count did not move: the cutter divided nothing.
+        self._wire(monkeypatch, pieces_added=0)
+        res = sp.handler(split="body", target="Body1", split_plane="xy")
+        assert res["isError"] is True and "did not divide 'Body1'" in res["message"]
+        # No timeline, no feature - the remedy must not send the caller to design_delete_feature.
+        assert "design_delete_feature" not in res["message"]
+        assert "undo in Fusion" in res["message"]
+
+    def test_direct_none_with_an_unreadable_census_is_an_error(self, monkeypatch):
+        # No feature AND no census: the split is UNVERIFIED, which is not a success.
+        self._wire(monkeypatch, pieces_added=1, census_unreadable=True)
+        res = sp.handler(split="body", target="Body1", split_plane="xy")
+        assert res["isError"] is True and "UNVERIFIED" in res["message"]
+
+    def test_parametric_none_stays_an_error(self, monkeypatch):
+        # Even with the census showing new bodies: a None feature in a PARAMETRIC design is
+        # unmeasured as a success, so it is refused.
+        self._wire(monkeypatch, pieces_added=1, design_type=1)
+        res = sp.handler(split="body", target="Body1", split_plane="xy")
+        assert res["isError"] is True and "returned no feature" in res["message"]
+        assert "DIRECT mode" not in res["message"]
+
+
 class TestSplitFace:
     def test_face_delta_reported(self, monkeypatch):
-        body = FakeOwnBody(6)
-        faces = [type("Fc", (), {"body": body})(), type("Fc", (), {"body": body})()]
+        # TWO faces of ONE body, each holding its own proxy (the measured shape of face.body). The
+        # owning body is counted ONCE: an id()-keyed dedupe keeps it twice and doubles the delta.
+        body, faces = _faces_on_one_body(2, face_count=6)
         feats = FakeSplitFaceFeatures(bumps=1, feature=FakeSplitFaceFeature(created=2))
         feats.bind_body(body)
         _wire_face(monkeypatch, feats, faces)
@@ -182,11 +303,22 @@ class TestSplitFace:
         assert out["split"] == "face"
         assert out["faces_targeted"] == 2
         assert out["faces_created"] == 2
-        assert out["result_count"] == 1        # 6 -> 7 net increase on the owning body
+        assert out["result_count"] == 1        # 6 -> 7 net increase on the owning body, counted once
+
+    def test_result_count_is_the_true_delta_however_many_faces_share_a_body(self, monkeypatch):
+        # result_count is the body's OWN face-count increase, however many of its faces were
+        # targeted. face.body hands back a fresh proxy per read, so the owning body is deduped by
+        # entityToken: keyed by identity it would be counted once per face and its delta summed
+        # that many times (3 faces, delta 3 -> 9).
+        body, faces = _faces_on_one_body(3, face_count=6)
+        feats = FakeSplitFaceFeatures(bumps=3, feature=FakeSplitFaceFeature(created=6))
+        feats.bind_body(body)
+        _wire_face(monkeypatch, feats, faces)
+        out = payload(sp.handler(split="face", faces=["a", "b", "c"], split_plane="xy"))
+        assert out["result_count"] == 3        # NOT 9 - one body, counted once
 
     def test_no_new_faces_is_error(self, monkeypatch):
-        body = FakeOwnBody(6)
-        faces = [type("Fc", (), {"body": body})()]
+        body, faces = _faces_on_one_body(1, face_count=6)
         feats = FakeSplitFaceFeatures(bumps=0, feature=FakeSplitFaceFeature(created=0))
         feats.bind_body(body)
         _wire_face(monkeypatch, feats, faces)
@@ -199,11 +331,289 @@ class TestSplitFace:
         msg = error_message(sp.handler(split="face", faces=[], split_plane="xy"))
         assert "'faces' is required" in msg
 
+    def test_along_vector_uses_typed_line_and_direction_then_reads_face_delta(self, monkeypatch):
+        body, faces = _faces_on_one_body(1, face_count=6)
+        feature = FakeSplitFaceFeature(created=1)
+        feature.timelineObject = FakeTimelineObject(index=1)
+        feats = FakeSplitFaceFeatures(bumps=1, feature=feature)
+        feats.bind_body(body)
+        _wire_face(monkeypatch, feats, faces, timeline=make_timeline("Seed", marker=1))
+        line = object()
+        direction = SimpleNamespace(entityToken="test:split-direction")
+        monkeypatch.setattr(sp._SPLIT_LINE, "resolve", lambda raw: (line, None))
+        monkeypatch.setattr(sp._VIEW, "resolve", lambda raw, comp: (("entity", direction), None))
+        out = payload(sp.handler(split="along_vector", faces=["face"], split_line="S/line:0",
+                                 view_direction="Axis"))
+        assert feats.last[1] is line
+        assert feats.input.direction is direction
+        assert out["split"] == "along_vector" and out["result_count"] == 1
+        assert "unverified" not in out
+
+    def test_direct_along_vector_discloses_unreadable_definition(self, monkeypatch):
+        body, faces = _faces_on_one_body(1, face_count=6)
+        feats = FakeSplitFaceFeatures(bumps=1, returns_nothing=True)
+        feats.bind_body(body)
+        _wire_face(monkeypatch, feats, faces, design_type=0)
+        monkeypatch.setattr(sp._SPLIT_LINE, "resolve", lambda raw: (object(), None))
+        direction = SimpleNamespace(entityToken="test:split-direction")
+        monkeypatch.setattr(sp._VIEW, "resolve", lambda raw, comp: (("entity", direction), None))
+        out = payload(sp.handler(split="along_vector", faces=["face"], split_line="S/line:0",
+                                 view_direction="Axis"))
+        assert out["unverified"] == ["split_type", "split_direction"]
+
+    def test_along_vector_refuses_a_different_retained_direction(self, monkeypatch):
+        body, faces = _faces_on_one_body(1, face_count=6)
+        direction = SimpleNamespace(entityToken="test:selected-direction")
+        other = SimpleNamespace(entityToken="test:other-direction")
+
+        class WrongDirectionFeature(FakeSplitFaceFeature):
+            @property
+            def directionEntity(self):
+                return other
+
+        feats = FakeSplitFaceFeatures(bumps=1, feature=WrongDirectionFeature(created=1))
+        feats._feature.timelineObject = FakeTimelineObject(index=1)
+        feats.bind_body(body)
+        _wire_face(monkeypatch, feats, faces, timeline=make_timeline("Seed", marker=1))
+        monkeypatch.setattr(sp._SPLIT_LINE, "resolve", lambda raw: (object(), None))
+        monkeypatch.setattr(sp._VIEW, "resolve", lambda raw, comp: (("entity", direction), None))
+        result = sp.handler(split="along_vector", faces=["face"], split_line="S/line:0",
+                            view_direction="Axis")
+        assert result["isError"] is True
+        assert "did not retain the selected view_direction" in result["message"]
+
+    def test_along_vector_reads_retained_definition_while_rolled_and_reports_restore_failure(
+            self, monkeypatch):
+        body, faces = _faces_on_one_body(1, face_count=6)
+        direction = SimpleNamespace(entityToken="test:split-direction")
+        timeline = make_timeline("Seed", marker=1)
+
+        class RestoreRaisingTimeline(type(timeline)):
+            @property
+            def markerPosition(self):
+                return self._read(self._marker)
+
+            @markerPosition.setter
+            def markerPosition(self, value):
+                if value == 1:
+                    raise RuntimeError("restore refused")
+                self._marker = value
+
+        timeline = RestoreRaisingTimeline(items=timeline._items, marker=1)
+
+        class RollingTimelineObject(FakeTimelineObject):
+            def rollTo(self, roll_before):
+                result = super().rollTo(roll_before)
+                if result and roll_before:
+                    timeline._marker = 0
+                return result
+
+        class RolledDefinitionFeature(FakeSplitFaceFeature):
+            def __init__(self):
+                super().__init__(created=1)
+                self.timelineObject = RollingTimelineObject(index=1)
+                self._split_type = adsk.fusion.SplitFaceSplitTypes.alongVectorSplitType
+                self._direction_entity = direction
+                self.read_markers = []
+
+            def _require_rolled(self, value):
+                self.read_markers.append(timeline.markerPosition)
+                if not self.timelineObject.isRolledBack:
+                    raise RuntimeError("Didn't roll editing feature back")
+                return value
+
+            @property
+            def splitType(self):
+                return self._require_rolled(self._split_type)
+
+            @property
+            def directionEntity(self):
+                return self._require_rolled(self._direction_entity)
+
+        feature = RolledDefinitionFeature()
+        feats = FakeSplitFaceFeatures(bumps=1, feature=feature)
+        feats.bind_body(body)
+        def add_with_feature(inp):
+            body.faces._items.append(None)
+            return feature
+        feats.add = add_with_feature
+        _wire_face(monkeypatch, feats, faces, timeline=timeline)
+        monkeypatch.setattr(sp._SPLIT_LINE, "resolve", lambda raw: (object(), None))
+        monkeypatch.setattr(sp._VIEW, "resolve", lambda raw, comp: (("entity", direction), None))
+
+        result = sp.handler(split="along_vector", faces=["face"], split_line="S/line:0",
+                            view_direction="Axis")
+        assert result["isError"] is True
+        assert "timeline marker could not be restored" in result["message"]
+        assert "SplitFace1" in result["message"] and "remove it with design_delete_feature" in result["message"]
+        assert feature.read_markers == [0, 0]
+        assert timeline.markerPosition == 0
+
+    def test_direct_none_counts_the_new_faces_and_names_no_feature(self, monkeypatch):
+        # The before/after face census on the owning body needs no feature object, so a direct
+        # design's None return still yields an honest verdict - without a fabricated feature name.
+        body, faces = _faces_on_one_body(2, face_count=6)
+        feats = FakeSplitFaceFeatures(bumps=3, returns_nothing=True)
+        feats.bind_body(body)
+        _wire_face(monkeypatch, feats, faces, design_type=0)
+        out = payload(sp.handler(split="face", faces=["a", "b"], split_plane="xy"))
+        # the direct branch has NO feature.faces fallback, so this census IS the published number
+        assert out["result_count"] == 3 and "feature" not in out
+        # faces_created is read off feature.faces - with no feature it must be ABSENT, never a 0
+        # sitting beside result_count 3.
+        assert "faces_created" not in out
+        assert out["no_timeline_feature"] is True
+        assert "DIRECT mode" in out["note"]
+        for o in sp.RETURNS:
+            assert o.assert_present(out) == "", o.key
+
+    def test_direct_none_with_an_unreadable_face_census_is_unverified_not_diagnosed(self, monkeypatch):
+        # Nothing could be read, so the cutter's behaviour is UNKNOWN - claiming "did not cross the
+        # faces" would diagnose something never measured.
+        # a deliberately bare stub: no .body attribute at all, so no owning body resolves and the
+        # face census has nothing to read. Not a fake body - the absence IS the fixture.
+        faces = [type("Fc", (), {})()]
+        feats = FakeSplitFaceFeatures(bumps=0, returns_nothing=True)
+        _wire_face(monkeypatch, feats, faces, design_type=0)
+        res = sp.handler(split="face", faces=["a"], split_plane="xy")
+        assert res["isError"] is True and "UNVERIFIED" in res["message"]
+        assert "did not cross" not in res["message"]
+
+    def test_direct_none_no_new_faces_points_at_undo_not_the_timeline(self, monkeypatch):
+        body, faces = _faces_on_one_body(1, face_count=6)
+        feats = FakeSplitFaceFeatures(bumps=0, returns_nothing=True)
+        feats.bind_body(body)
+        _wire_face(monkeypatch, feats, faces, design_type=0)
+        res = sp.handler(split="face", faces=["a"], split_plane="xy")
+        assert res["isError"] is True and "no new faces" in res["message"]
+        assert "design_delete_feature" not in res["message"]
+        assert "undo in Fusion" in res["message"]
+
     def test_faces_reach_createinput_as_collection(self, monkeypatch):
-        body = FakeOwnBody(4)
-        faces = [type("Fc", (), {"body": body})()]
+        body, faces = _faces_on_one_body(1, face_count=4)
         feats = FakeSplitFaceFeatures(bumps=1)
         feats.bind_body(body)
         _wire_face(monkeypatch, feats, faces)
         payload(sp.handler(split="face", faces=["a"], split_plane="xy"))
         assert feats.last[0].count == 1        # the ObjectCollection carries the one face
+
+
+# ── silhouette: SilhouetteSplitFeatures, faces only, a root solid and a construction axis ──────
+
+class _Axis:
+    """A construction axis owned by `component`."""
+
+    def __init__(self, component):
+        self.component = component
+        self.assemblyContext = None
+
+
+class SketchLine:
+    """A sketch line a view direction resolved to."""
+
+
+class _SilhouetteSplits:
+    """Splits adding `faces` faces, the `lines` straight edges (cm ends) and `volume` cm3 to `body`."""
+
+    def __init__(self, body):
+        self.body, self.faces, self.lines, self.volume, self.calls = body, 3, [], 0.0, []
+
+    def createInput(self, direction, body, operation):
+        self.calls.append((direction, body, operation))
+        return "input"
+
+    def add(self, _input):
+        self.body.faces._items.extend([None] * self.faces)
+        self.body.edges._items.extend(BRepEdge(Line3D(), start=FakePoint(*a), end=FakePoint(*b))
+                                      for a, b in self.lines)
+        self.body.volume += self.volume
+        return SimpleNamespace(name="SilhouetteSplit1", healthState=0, errorOrWarningMessage="")
+
+
+@pytest.fixture
+def silhouette(monkeypatch):
+    """A three-face root cylinder at x=4 cm, its root X axis, and the split collection."""
+    root = MakeComp(name="Root")
+    rim = lambda z: BRepEdge(Circle3D(FakeVector3D(0, 0, 1)), start=FakePoint(3, 0, z),
+                             end=FakePoint(3, 0, z))
+    body = BRepBody(name="Cyl", volume=6.283185307179316, face_count=3, parent_component=root,
+                    edges=[rim(0), rim(2)])
+    root.xConstructionAxis = axis = _Axis(root)
+    root.features = SimpleNamespace(silhouetteSplitFeatures=_SilhouetteSplits(body))
+    install(sp, make_design(comp=root))
+    monkeypatch.setattr(adsk.fusion, "ConstructionAxis", _Axis, raising=False)
+    monkeypatch.setattr(sp._SOLID, "resolve", lambda raw: (body, None))
+    return body, axis, root.features.silhouetteSplitFeatures
+
+
+def test_a_silhouette_split_lands_with_counts_and_the_new_straight_edges(silhouette):
+    body, axis, splits = silhouette
+    splits.lines = [((4, -1, 0), (4, -1, 2)), ((4, 1, 0), (4, 1, 2)),
+                    ((4, -1, 0), (4, 1, 0)), ((4, -1, 2), (4, 1, 2))]
+    out = payload(sp.handler(split="silhouette", target="Cyl", view_direction="x"))
+    assert splits.calls == [(axis, body, adsk.fusion.SilhouetteSplitOperations
+                             .SilhouetteSplitFacesOnlyOperation)]
+    assert (out["feature"], out["faces_before"], out["faces_after"], out["result_count"]) == (
+        "SilhouetteSplit1", 3, 6, 3)
+    assert out["new_line_edges_mm"] == [
+        [[40.0, -10.0, 0.0], [40.0, -10.0, 20.0]], [[40.0, -10.0, 0.0], [40.0, 10.0, 0.0]],
+        [[40.0, -10.0, 20.0], [40.0, 10.0, 20.0]], [[40.0, 10.0, 0.0], [40.0, 10.0, 20.0]]]
+    for o in sp.RETURNS:
+        assert o.assert_present(out) == "", o.key
+
+
+def test_a_silhouette_feature_that_split_no_face_is_an_error_naming_it(silhouette):
+    _body, _axis, splits = silhouette
+    splits.faces = 0
+    assert error_message(sp.handler(split="silhouette", target="Cyl", view_direction="x")) == (
+        "Silhouette split 'SilhouetteSplit1' was created, but 'Cyl' reads 3 faces (was 3): no face "
+        "was split. 'SilhouetteSplit1' remains in the timeline; remove it with "
+        "design_delete_feature(feature='SilhouetteSplit1').")
+
+
+@pytest.mark.parametrize("change,landed", [(1e-9, True), (math.nextafter(1e-9, 1), False)])
+def test_a_silhouette_split_keeps_the_volume_within_the_no_change_band(silhouette, change, landed):
+    body, _axis, splits = silhouette
+    body.volume, splits.volume = 0.0, change
+    result = sp.handler(split="silhouette", target="Cyl", view_direction="x")
+    if landed:
+        assert payload(result)["volume_change_cm3"] == change
+    else:
+        assert "Silhouette split 'SilhouetteSplit1' changed the volume of 'Cyl'" in error_message(result)
+
+
+def test_a_sketch_line_view_direction_is_refused_before_any_split(silhouette, monkeypatch):
+    _body, _axis, splits = silhouette
+    monkeypatch.setattr(sp._VIEW, "resolve", lambda raw: (("edge", SketchLine()), None))
+    assert error_message(sp.handler(split="silhouette", target="Cyl", view_direction="S/line:0")) == (
+        "'view_direction' resolved to a SketchLine; split='silhouette' takes a construction axis "
+        "only: x/y/z or an axis name/handle.")
+    assert splits.calls == []
+
+
+def test_a_placed_silhouette_target_is_refused_before_any_split(silhouette):
+    body, _axis, splits = silhouette
+    body.assemblyContext = SimpleNamespace(fullPathName="Holder:1")
+    assert error_message(sp.handler(split="silhouette", target="Cyl", view_direction="x")) == (
+        "'target' 'Cyl' is not a root-component body; split='silhouette' takes a solid in the root "
+        "component.")
+    assert splits.calls == []
+
+
+@pytest.mark.parametrize("args,text", [
+    ({"split": "silhouette", "target": "Cyl", "view_direction": "x", "faces": ["f"]},
+     "split='silhouette' takes 'target' and 'view_direction', not 'faces', 'split_plane' or "
+     "'split_tool_body'."),
+    ({"split": "body", "target": "Cyl", "view_direction": "x", "split_plane": "xy"},
+     "'view_direction' is used only by split='silhouette' (got split='body').")])
+def test_view_direction_belongs_to_the_silhouette_split_alone(silhouette, args, text):
+    assert error_message(sp.handler(**args)) == text
+    assert silhouette[2].calls == []
+
+
+def test_silhouette_unreadable_boundary_after_write_is_error(silhouette, monkeypatch):
+    reads = iter([set(), None])
+    monkeypatch.setattr(sp, "_line_ends", lambda body: next(reads))
+    result = sp.handler(split="silhouette", target="Cyl", view_direction="x")
+    assert result["isError"] is True
+    assert "SilhouetteSplit1" in result["message"] and "boundary positions are unverified" in result["message"]

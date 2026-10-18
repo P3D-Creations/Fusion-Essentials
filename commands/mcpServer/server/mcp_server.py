@@ -5,25 +5,27 @@
 
 """A dependency-free MCP server over HTTP that runs inside Fusion's Python.
 
-Implements the MCP JSON-RPC methods we need (initialize, tools/list, tools/call)
-by hand, so no external packages are required.
+Implements the MCP JSON-RPC methods we need (initialize, tools/list, tools/call,
+and the resources/* reads over a static catalog the caller hands in) by hand, so
+no external packages are required.
 
 Differences from the sample this was adapted from:
-  - The MCP endpoint is served on the path **/mcp** (to match Fusion's built-in
-    well-known endpoint) in addition to "/".
+  - The MCP endpoint is served on the path **/mcp** in addition to "/".
   - Logging goes through fusion360utils (futil), not raw app.log/print.
   - start_server() distinguishes a port-already-in-use bind failure (EADDRINUSE)
     from other errors and reports it via a structured result, so the caller can
-    tell the user to disable Autodesk's built-in MCP server.
+    name who answers on the port and point the user at the mcp_port setting.
 """
 
 import asyncio
 import errno
+import hashlib
 import hmac
-import ipaddress
 import json
+import math
 import os
 import secrets
+import socket
 import threading
 import time
 import uuid
@@ -33,15 +35,29 @@ from typing import Any, Dict, Optional
 from urllib.parse import urlsplit
 
 from ....lib import fusion360utils as futil
+from .. import endpoint
+from ..endpoint import MCP_PATH
 from ..mcp_primitives.item import Item
 from ..version import __version__
 from .task_manager import TaskManager
+from . import drawing_jobs
 from . import status_log
 from . import busy_tracker
 
-# The MCP path served by Fusion's built-in server; we mirror it so clients
-# configured for the well-known endpoint reach us unchanged.
-MCP_PATH = '/mcp'
+# A measurement switch: while this marker file exists, tools/list carries no description at any
+# depth - names, types, enums and required flags only - so an eval can measure what the
+# descriptions buy. Nothing else reads it.
+BARE_WIRE_MARKER = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                ".wire_bare")
+
+
+def _without_descriptions(obj):
+    """obj with every 'description' key removed at any depth."""
+    if isinstance(obj, dict):
+        return {k: _without_descriptions(v) for k, v in obj.items() if k != "description"}
+    if isinstance(obj, list):
+        return [_without_descriptions(v) for v in obj]
+    return obj
 
 # Every protocol revision this server actually understands (Streamable HTTP transport). On
 # initialize we honor the client's requested protocolVersion ONLY if it appears here; otherwise
@@ -49,10 +65,11 @@ MCP_PATH = '/mcp'
 SUPPORTED_PROTOCOL_VERSIONS = ('2025-03-26',)
 PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[-1]    # the default we offer: newest supported
 
-# Server-level instructions, returned on `initialize` (the MCP spec field). This is the ONLY server text
-# a client sees BEFORE it fetches any tool schema - so it's the one place a cold agent is guaranteed to
-# read. When tools are deferred (names only until searched), a per-tool "call FIRST" instruction is
-# invisible at cold start; this routes the agent to the two orientation tools before it fishes blindly.
+# Server-level instructions, returned on `initialize` (the MCP spec field). They reach the client
+# before it fetches any tool schema; whether a host puts them in the model's context is the host's
+# decision, which no server can enforce. When tools are deferred (names only until searched), a
+# per-tool "call FIRST" instruction is invisible at cold start, so this routes an agent that does
+# read them to the two orientation tools before it fishes blindly.
 INSTRUCTIONS = (
     "Autodesk Fusion control. COLD START: before reaching for specific tools, call two orientation reads "
     "first - sys_capability_map (what this server can do: the tool families + each one's entry tool) "
@@ -61,16 +78,24 @@ INSTRUCTIONS = (
     "existing capability/input-kind: sys_find_tool. Most reads are RICH: a <domain>_get (cam_get, "
     "design_get, doc_get, data_get) gives a light default plus include=[...] for depth. Every write tool "
     "accepts expect_document (a doc name or URN from a prior read): if the active document changed since "
-    "that read, the write is REFUSED as active_document_changed - switch back with doc_activate and retry."
+    "that read, the write is REFUSED as active_document_changed - switch back with doc_activate and retry. "
+    "Design practice for building a part or an assembly, rather than running a fixed procedure, is "
+    "discovered through sys_get_guidance - its index first, then one section or one recipe per call."
 )
 
 # Header names (Streamable HTTP transport).
 SESSION_HEADER = 'Mcp-Session-Id'
 
-# Our server's identifying name. Returned by GET /health and used by the
-# post-start self-check to confirm WE are the server answering on the port
-# (vs. Autodesk's built-in server, which reports "MCP HTTP Server").
+# Our server's identifying name: GET /health and initialize's serverInfo both report it, and
+# identify_listener() compares against it to tell our server from any other on a port.
 SERVER_NAME = "Fusion-Essentials MCP Server"
+
+# identify_listener()'s verdicts on who answers an MCP initialize on a port.
+LISTENER_OURS = 'fusion_essentials'
+LISTENER_OTHER = 'other'
+LISTENER_UNIDENTIFIED = 'unidentified'
+# Wall-clock seconds identify_listener() waits for an answer before it abandons the exchange.
+LISTENER_DEADLINE_S = 2.0
 
 # Seconds a main-thread tool task may run before _execute_on_main_thread reports "still running".
 # Tools that legitimately run long (e.g. STEP export, cloud upload) opt out via enforce_timeout=False
@@ -82,20 +107,6 @@ START_OK = 'ok'
 START_PORT_IN_USE = 'port_in_use'
 START_ERROR = 'error'
 
-# Who holds the port when a bind fails. The distinction is the difference between a real collision
-# and a reload artifact, and the two need opposite advice - telling a user to go disable Autodesk's
-# built-in MCP server when the port is held by their own previous instance sends them to a
-# preference that is already off.
-HOLDER_SELF_PROCESS = 'self_process'    # our own server, in THIS process - a reload that overlapped
-HOLDER_OTHER_FUSION = 'other_fusion'    # a Fusion-Essentials server in ANOTHER process
-HOLDER_FOREIGN = 'foreign'              # a different MCP server (e.g. Fusion's built-in one)
-HOLDER_SILENT = 'silent'                # something holds the port but does not answer /health
-
-# Bind retries. A reload tears one server down and stands the next one up within the same call, so
-# a bind can land while the previous listener is still closing. The retry costs under a second and
-# converts that race into a normal start instead of a reported conflict.
-BIND_RETRIES = 4
-BIND_RETRY_DELAY_S = 0.25
 
 # The two bind addresses. Loopback is the shipped default (only this machine can reach the port);
 # HOST_ALL serves every interface, which is what makes one Fusion box an MCP server for a trusted
@@ -121,52 +132,13 @@ def select_bind_host(bind_all: bool) -> str:
     return HOST_ALL if bind_all is True else HOST_LOOPBACK
 
 
-# Loopback NAMES. Loopback ADDRESSES (the whole 127.0.0.0/8 block and ::1) are recognised by
-# ipaddress below, which is also what makes 'http://127.0.0.1.example.com' a plain hostname - it
-# fails to parse as an address and is not in this set, so it is refused.
-_LOOPBACK_HOSTNAMES = frozenset({'localhost'})
-
-
-def origin_is_loopback(origin: Optional[str]) -> bool:
-    """Whether an Origin header value names this machine (or is the opaque 'null' origin).
-
-    The origin is PARSED, not substring-matched: 'http://127.0.0.1.example.com' and
-    'http://localhost.example.com' both contain a loopback name while resolving to someone else's
-    host, and a substring test would accept both. An absent Origin is not this function's business -
-    local CLI clients and remote MCP clients send none, and MCPHandler._origin_ok allows that case.
-    """
-    if not origin:
-        return False
-    if origin == 'null':
-        return True
-    try:
-        hostname = urlsplit(origin).hostname
-    except ValueError:
-        return False
-    if not hostname:
-        return False
-    hostname = hostname.lower()
-    try:
-        return ipaddress.ip_address(hostname).is_loopback
-    except ValueError:
-        return hostname in _LOOPBACK_HOSTNAMES
-
-
 def generate_token() -> str:
-    """Mint a bearer token: secrets.token_urlsafe(TOKEN_BYTES), about 43 URL-safe characters.
-
-    Generating beats asking: a token the add-in mints carries 256 bits of entropy, where one a user
-    invents to paste into two config files does not.
-    """
+    """Mint a bearer token: secrets.token_urlsafe(TOKEN_BYTES), about 43 URL-safe characters."""
     return secrets.token_urlsafe(TOKEN_BYTES)
 
 
 def token_fingerprint(token: str) -> str:
-    """A short, non-secret identifier for a token, for status lines that must not print the token.
-
-    Shows the first 4 characters and the length - enough for a user to tell WHICH token the server
-    loaded, far too little to reconstruct it.
-    """
+    """A short, non-secret identifier for a token (first 4 characters and the length)."""
     if not token:
         return 'none'
     return '{0}... ({1} chars)'.format(token[:4], len(token))
@@ -176,9 +148,7 @@ def token_matches(expected: Optional[str], header_value: Optional[str]) -> bool:
     """Whether an Authorization header carries the expected bearer token.
 
     Compared with hmac.compare_digest, so the reply's timing does not leak how many leading
-    characters were right (a byte-at-a-time comparison is guessable over a LAN). An empty expected
-    token is never a wildcard: it returns False, so a caller that reaches here with auth misconfigured
-    is refused rather than waved through.
+    characters were right. An empty expected token is never a wildcard: it returns False.
     """
     if not expected or not header_value:
         return False
@@ -188,22 +158,38 @@ def token_matches(expected: Optional[str], header_value: Optional[str]) -> bool:
     return hmac.compare_digest(presented.strip(), expected)
 
 
+class _CancelledBeforeStart(Exception):
+    """An explicit cancellation prevented the queued handler from starting."""
+
+
+class _AfterSendResponse(dict):
+    """A JSON response carrying one transport-local callback after its bytes flush."""
+
+    def __init__(self, payload, after_send):
+        super().__init__(payload)
+        self.after_send = after_send
+
+
 class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
-    """HTTP server that handles each request on its own daemon thread.
-
-    SO_REUSEADDR is platform-split, because the flag means two different things:
-
-    * On POSIX it only lets a fresh listener bind a port whose OLD connections are still winding
-      down (TIME_WAIT). It does NOT let two live listeners share a port - a genuine second server
-      still fails EADDRINUSE. Without it, one MCP client holding a keep-alive connection is enough
-      to make the next bind after a reload fail, which reads to the user as a port conflict with
-      nobody on the other side. So: on.
-    * On Windows SO_REUSEADDR DOES let a second socket take over a port another process is actively
-      listening on. That would let us silently steal Fusion's built-in server's port (or it ours).
-      So: off, and a taken port fails loudly, which is the behaviour that matters there.
-    """
+    """HTTP server that handles each request on its own daemon thread."""
     daemon_threads = True
+    # POSIX refuses a bind while the last server's closed connections sit in TIME_WAIT (~30 s on
+    # macOS), which a reload hits; Windows SO_REUSEADDR would instead steal a live listener.
     allow_reuse_address = os.name != 'nt'
+
+    def server_bind(self):
+        """Bind, refusing with EADDRINUSE when anything already accepts on the port."""
+        if self.allow_reuse_address:
+            # Reuse would let this bind sit under a 0.0.0.0 listener, so a live one is refused here.
+            probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            probe.settimeout(0.5)
+            try:
+                listening = probe.connect_ex(self.server_address) == 0
+            finally:
+                probe.close()
+            if listening:
+                raise OSError(errno.EADDRINUSE, f"port {self.server_address[1]} is in use")
+        super().server_bind()
 
 
 # Handler kwargs DELIBERATELY absent from a tool's wire schema: the handler accepts the key and
@@ -213,6 +199,45 @@ class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
 _SCHEMA_OMITTED_ARGS = {
     'joint_edit': frozenset({'rotation_deg'}),   # posing is joint_drive's job; handler redirects
 }
+
+
+def _refuse_json_constant(literal: str):
+    """json.loads' hook for the three NON-STANDARD literals Python's decoder accepts by default -
+    NaN, Infinity, -Infinity. None of them is a JSON number, and none is a length, a count or an
+    index any tool can act on: NaN in particular passes every ``> 0`` / ``!= 0`` guard downstream
+    (each comparison against it is False), so it is refused here at the door, naming the literal."""
+    raise ValueError(f"'{literal}' is not a JSON number - NaN, Infinity and -Infinity are not "
+                     "valid JSON. Send a finite number.")
+
+
+def _refuse_json_float(literal: str):
+    """Reject a JSON float token whose decoded value overflows to infinity."""
+    value = float(literal)
+    if not math.isfinite(value):
+        raise ValueError(f"'{literal}' overflows to a non-finite number. Send a finite number.")
+    return value
+
+
+# What one resources/list row carries: the two fields the spec requires (uri, name) plus what a
+# client shows and sizes a read against. 'text' is deliberately absent - a listing that carried the
+# body would ship the whole document to every client that only enumerated.
+_RESOURCE_LIST_FIELDS = ("uri", "name", "title", "description", "mimeType", "size")
+
+
+def _wire_tool_rows(items):
+    """The effective tools/list rows, including the configured bare-wire projection."""
+    rows = [item.primitive.to_dict() for _, item in sorted(items.items())]
+    return [_without_descriptions(row) for row in rows] if os.path.exists(BARE_WIRE_MARKER) else rows
+
+def _schema_fingerprint(rows):
+    """Hash the canonical actual tools/list schemas currently registered on this server."""
+    body = json.dumps(rows, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(body.encode("ascii")).hexdigest()
+
+
+def _resource_row(resource: Dict[str, Any]) -> Dict[str, Any]:
+    """One catalog entry as a listing row: the advertised fields it carries, and nothing else."""
+    return {field: resource[field] for field in _RESOURCE_LIST_FIELDS if field in resource}
 
 
 def _in_set(value: Any, allowed: frozenset) -> bool:
@@ -247,17 +272,95 @@ def _enum_specs(schema: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
 
 
 class SimpleMCPServer:
-    """Routes MCP JSON-RPC requests to registered tool handlers."""
+    """Routes MCP JSON-RPC requests to registered tool handlers, and serves a static resource
+    catalog the caller built."""
 
-    def __init__(self, name: str = SERVER_NAME):
+    def __init__(self, name: str = SERVER_NAME, resources=None, job_store=None,
+                 attestation=None):
         self.name = name
-        # Session id assigned at initialize and echoed back to the client on every
-        # response. Generated lazily so each server instance has a stable id.
+        # Health and anonymous transport replies identify the serving load; initialized
+        # clients receive separate signed transport scopes.
         self.session_id = uuid.uuid4().hex
+        self._client_session_secret = os.urandom(32)
+        self._active_calls = {}
+        self._active_calls_lock = threading.Lock()
         self.tools: Dict[str, Item] = {}
         # tool name -> {prop: enum spec}, precomputed at registration so enum validation is O(1) per arg.
         self._enum_specs: Dict[str, Dict[str, Dict[str, Any]]] = {}
         self.server_info = {"name": name, "version": __version__}
+        # {host, port, mcp_url} read off the bound socket by start_server; None until then.
+        self.bound = None
+        self._attestation = attestation
+        self._job_store = job_store
+        self._job_store_lock = threading.Lock()
+        # Application-controlled content published over resources/*, built by the caller (entry.py)
+        # and handed in whole: this transport serves what it was given and opens no product file of
+        # its own. An entry with no address or no body cannot be served, so it is dropped here
+        # rather than listed - an advertised resource whose read then fails is the one outcome to
+        # avoid. A NAME is required on the same terms: the spec's listing row carries uri + name,
+        # the projection below copies a present-but-null name straight onto the wire, and a row
+        # naming nothing is a resource a client can only show as blank.
+        self.resources = []
+        for resource in (resources or []):
+            if (isinstance(resource, dict) and isinstance(resource.get("uri"), str)
+                    and resource.get("uri") and isinstance(resource.get("name"), str)
+                    and resource.get("name") and isinstance(resource.get("text"), str)):
+                self.resources.append(dict(resource))
+            else:
+                uri = resource.get("uri") if isinstance(resource, dict) else None
+                futil.log("MCP resource skipped (needs a 'uri', a 'name' and a 'text' to serve): "
+                          f"{uri!r}")
+        self._resources_by_uri = {r["uri"]: r for r in self.resources}
+
+    def schema_fingerprint(self):
+        """The canonical fingerprint of the tools/list rows this instance currently serves."""
+        return _schema_fingerprint(_wire_tool_rows(self.tools))
+
+    def _with_schema_fingerprint(self, result):
+        """Add this serving instance's schema identity to a valid capability-map result."""
+        if not isinstance(result, dict) or result.get("isError") is not False:
+            return result
+        content = result.get("content")
+        if (not isinstance(content, list) or not content
+                or not isinstance(content[0], dict)
+                or content[0].get("type") != "text"
+                or not isinstance(content[0].get("text"), str)):
+            return result
+        try:
+            payload = json.loads(content[0]["text"])
+        except (TypeError, ValueError):
+            return result
+        if not isinstance(payload, dict):
+            return result
+        payload["schema_fingerprint"] = self.schema_fingerprint()
+        disclosed = dict(result)
+        disclosed["content"] = list(content)
+        disclosed["content"][0] = dict(content[0])
+        disclosed["content"][0]["text"] = json.dumps(payload, indent=2)
+        return disclosed
+
+    def health(self):
+        """The server health row with its current session and registered-schema identity."""
+        try:
+            observed = self._attestation() if callable(self._attestation) else self._attestation
+            attestation = dict(observed or {})
+        except Exception as exc:
+            attestation = {"complete": False, "loaded_matches_source": False,
+                           "problems": ["loaded attestation failed: " + type(exc).__name__]}
+        attestation["schema_fingerprint"] = self.schema_fingerprint()
+        return {"status": "healthy", "server": self.name,
+                "version": self.server_info["version"], "session_id": self.session_id,
+                "bound": self.bound, "attestation": attestation, "fusion": _busy_snapshot()}
+
+    def public_health(self):
+        """The /health body for an UNAUTHENTICATED caller when bearer auth is on: liveness only.
+
+        /health stays open so up/down pollers keep working with auth on, but the session id and
+        load attestation are for authenticated clients; this carries the name, version and the
+        Fusion busy snapshot and nothing that addresses a session.
+        """
+        return {"status": "healthy", "server": self.name,
+                "version": self.server_info["version"], "fusion": _busy_snapshot()}
 
     def register(self, item: Item):
         if not isinstance(item, Item):
@@ -269,7 +372,57 @@ class SimpleMCPServer:
         self._enum_specs[item.primitive.name] = _enum_specs(item.primitive.input_schema)
         futil.log(f"MCP tool registered: {item.primitive.name}")
 
-    async def handle_request(self, request: Dict[str, Any]) -> Dict[str, Any]:
+    def _new_client_session(self):
+        """Issue an opaque client scope valid for this server lifetime."""
+        nonce = uuid.uuid4().hex
+        signature = hmac.new(self._client_session_secret, nonce.encode('ascii'),
+                             hashlib.sha256).hexdigest()
+        return '.'.join((self.session_id, nonce, signature))
+
+    def _valid_client_session(self, value):
+        """Whether a client scope was signed by this serving instance."""
+        if not isinstance(value, str):
+            return False
+        parts = value.split('.')
+        if (len(parts) != 3 or parts[0] != self.session_id or len(parts[1]) != 32
+                or any(char not in '0123456789abcdef' for char in parts[1])
+                or len(parts[2]) != 64
+                or any(char not in '0123456789abcdef' for char in parts[2])):
+            return False
+        signature = hmac.new(self._client_session_secret, parts[1].encode('ascii'),
+                             hashlib.sha256).hexdigest()
+        return hmac.compare_digest(parts[2], signature)
+
+    @staticmethod
+    def _call_key(client_session, request_id):
+        """A client-scoped JSON-RPC id, preserving numeric versus string identity."""
+        if isinstance(request_id, str):
+            return client_session, 'string', request_id
+        if (isinstance(request_id, (int, float)) and not isinstance(request_id, bool)
+                and (not isinstance(request_id, float) or math.isfinite(request_id))):
+            return client_session, 'number', request_id
+        return None
+
+    def _cancel_request(self, client_session, params):
+        """Prevent an explicitly cancelled callback from entering its handler."""
+        if not self._valid_client_session(client_session) or not isinstance(params, dict):
+            return
+        key = self._call_key(client_session, params.get('requestId'))
+        if key is None or ('reason' in params and not isinstance(params['reason'], str)):
+            return
+        with self._active_calls_lock:
+            call = self._active_calls.get(key)
+        if call is None:
+            return
+        with call['lock']:
+            if call['completed'] or call['started']:
+                return
+            call['cancelled'] = call['completed'] = True
+            task_id = call['task_id']
+        if task_id is not None:
+            TaskManager.cancel(task_id)
+
+    async def handle_request(self, request: Dict[str, Any], client_session=None) -> Dict[str, Any]:
         # A JSON-RPC request MUST be a single object. A LIST body is a batch (this server does not
         # implement batching); any other non-object body is malformed. Either way return ONE
         # well-formed error object (id:null) instead of raising - the .get() calls below assume a
@@ -290,7 +443,8 @@ class SimpleMCPServer:
             # Notifications (no "id") get no response body; caller returns 202.
             is_notification = "id" not in request
             if is_notification:
-                # e.g. notifications/initialized, notifications/cancelled - accept silently.
+                if method == 'notifications/cancelled':
+                    self._cancel_request(client_session, params)
                 return None
 
             if method == "initialize":
@@ -300,7 +454,13 @@ class SimpleMCPServer:
             elif method == "tools/list":
                 return self._handle_tools_list(request_id)
             elif method == "tools/call":
-                return await self._handle_tools_call(request_id, params)
+                return await self._handle_tools_call(request_id, params, client_session)
+            elif method == "resources/list":
+                return self._handle_resources_list(request_id, params)
+            elif method == "resources/read":
+                return self._handle_resources_read(request_id, params)
+            elif method == "resources/templates/list":
+                return self._handle_resource_templates_list(request_id, params)
             else:
                 return self._error(request_id, -32601, f"Method not found: {method}")
         except Exception as e:
@@ -317,24 +477,32 @@ class SimpleMCPServer:
             protocol_version = client_version
         else:
             protocol_version = PROTOCOL_VERSION
+        capabilities: Dict[str, Any] = {"tools": {}}
+        if self.resources:
+            # Advertised only when there is a servable resource in hand: a client that sees this
+            # capability may call resources/list and read what it names. No 'subscribe' and no
+            # 'listChanged' - the catalog is fixed for the server's lifetime, so there is nothing
+            # to subscribe to and nothing to notify about.
+            capabilities["resources"] = {}
         return {
             "jsonrpc": "2.0",
             "id": request_id,
             "result": {
                 "protocolVersion": protocol_version,
-                "capabilities": {"tools": {}},
+                "capabilities": capabilities,
                 "serverInfo": self.server_info,
-                # Visible to the client BEFORE any tool schema is fetched - the cold-start front door
-                # (routes a contextless agent to sys_capability_map / workspace_orient first).
+                # Sent before any tool schema is fetched; the host decides whether the model sees
+                # it (it routes a contextless agent to sys_capability_map / workspace_orient first).
                 "instructions": INSTRUCTIONS,
             },
         }
 
     def _handle_tools_list(self, request_id: Any) -> Dict[str, Any]:
-        tools = [item.primitive.to_dict() for item in self.tools.values()]
-        return {"jsonrpc": "2.0", "id": request_id, "result": {"tools": tools}}
+        return {"jsonrpc": "2.0", "id": request_id,
+                "result": {"tools": _wire_tool_rows(self.tools)}}
 
-    async def _handle_tools_call(self, request_id: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+    async def _handle_tools_call(self, request_id: Any, params: Dict[str, Any],
+                                 client_session=None) -> Dict[str, Any]:
         tool_name = params.get("name")
         arguments = params.get("arguments", {})
         if tool_name not in self.tools:
@@ -348,19 +516,55 @@ class SimpleMCPServer:
         if validation_error is not None:
             return {"jsonrpc": "2.0", "id": request_id, "result": validation_error}
 
-        futil.log(f"MCP calling tool: {tool_name}")
-        # Count only (pure, lock-guarded) - we are on an HTTP worker thread here, so nothing that
-        # touches adsk may run. The throttled line is written later, from the main thread, in
-        # _execute_on_main_thread's callback.
-        status_log.note_tool_call(tool_name)
+        execution_arguments = dict(arguments)
+        if item.deferred_capable:
+            deferred = execution_arguments.pop("deferred", False)
+            request_key = execution_arguments.pop("request_key", None)
+            if not isinstance(deferred, bool):
+                result = self._tool_error_result("'deferred' must be true or false.")
+                return {"jsonrpc": "2.0", "id": request_id, "result": result}
+            if request_key is not None and not deferred:
+                result = self._tool_error_result(
+                    "'request_key' is used only with deferred=true.")
+                return {"jsonrpc": "2.0", "id": request_id, "result": result}
+            if deferred:
+                return self._accept_deferred(request_id, tool_name, item, request_key,
+                                             execution_arguments)
+
+        call, key = None, None
+        if self._valid_client_session(client_session):
+            key = self._call_key(client_session, request_id)
+            if key is None:
+                return self._error(request_id, -32600, 'A tool request id must be a string or number.')
+            call = {'lock': threading.Lock(), 'result': None, 'exception': None,
+                    'completed': False, 'cancelled': False, 'started': False, 'task_id': None}
+            with self._active_calls_lock:
+                if key in self._active_calls:
+                    return self._error(request_id, -32600, 'Request id is already in progress in this session.')
+                self._active_calls[key] = call
         try:
+            futil.log(f"MCP calling tool: {tool_name}")
+            # Count only (pure, lock-guarded): this is an HTTP worker thread, so nothing that
+            # touches adsk may run. The throttled Text Commands line is written later, from the
+            # main thread, in _execute_on_main_thread's callback.
+            status_log.note_tool_call(tool_name)
             if item.run_on_main_thread:
-                result = await self._execute_on_main_thread(
-                    item.handler, arguments,
-                    enforce_timeout=item.enforce_timeout)
+                options = {'enforce_timeout': item.enforce_timeout}
+                if call is not None:
+                    options['cancellation'] = call
+                result = await self._execute_on_main_thread(item.handler, execution_arguments, **options)
             else:
-                result = item.handler(**arguments)
+                if call is not None:
+                    with call['lock']:
+                        if call['cancelled']:
+                            raise _CancelledBeforeStart()
+                        call['started'] = True
+                result = item.handler(**execution_arguments)
+            if tool_name == "sys_capability_map":
+                result = self._with_schema_fingerprint(result)
             return {"jsonrpc": "2.0", "id": request_id, "result": result}
+        except _CancelledBeforeStart:
+            return None
         except Exception as e:
             # A tool EXECUTION failure (including the curated timeout messages from
             # _execute_on_main_thread) is reported inside the result with isError=true, per the MCP
@@ -372,6 +576,78 @@ class SimpleMCPServer:
                 "id": request_id,
                 "result": self._tool_error_result(f"Tool '{tool_name}' failed: {e}"),
             }
+        finally:
+            if call is not None:
+                with call['lock']:
+                    call['completed'] = True
+                with self._active_calls_lock:
+                    if self._active_calls.get(key) is call:
+                        self._active_calls.pop(key)
+
+    def _jobs(self):
+        with self._job_store_lock:
+            if self._job_store is None:
+                self._job_store = drawing_jobs.get_store()
+            return self._job_store
+
+    @staticmethod
+    def _tool_ok_result(payload):
+        return {"content": [{"type": "text", "text": json.dumps(payload, indent=2)}],
+                "isError": False}
+
+    def _accept_deferred(self, request_id, tool_name, item, request_key, arguments):
+        expected = arguments.get("expect_document")
+        if not isinstance(expected, str) or not expected.startswith("session:"):
+            result = self._tool_error_result(
+                "deferred drawing work requires expect_document as a session: handle from doc_get.")
+            return {"jsonrpc": "2.0", "id": request_id, "result": result}
+        record, created, refusal = self._jobs().accept(request_key, tool_name, arguments)
+        if refusal:
+            result = self._tool_error_result(refusal)
+            return {"jsonrpc": "2.0", "id": request_id, "result": result}
+        payload = {
+            "accepted": record["status"] in ("accepted", "queued", "running"),
+            "request_key": record["request_key"],
+            "job_id": record["job_id"], "status": record["status"],
+            "poll": {"tool": "drawing_get_status",
+                     "request_key": record["request_key"]},
+            "note": ("Poll drawing_get_status with the same request_key; retries with identical "
+                     "arguments reuse this job."),
+        }
+        response = {"jsonrpc": "2.0", "id": request_id,
+                    "result": self._tool_ok_result(payload)}
+        if record["status"] != "accepted":
+            return response
+        return _AfterSendResponse(
+            response, lambda: self._dispatch_deferred(record["request_key"], tool_name,
+                                                       item, arguments))
+
+    def _dispatch_deferred(self, request_key, tool_name, item, arguments):
+        store = self._jobs()
+        if not store.claim_dispatch(request_key):
+            return
+
+        def callback(_data):
+            if not store.mark_running(request_key):
+                store.fail_unclaimed(request_key, "running_state_could_not_be_persisted")
+                return
+            try:
+                result = item.handler(**arguments)
+            except Exception as ex:
+                result = self._tool_error_result(f"Tool '{tool_name}' failed: {ex}")
+            store.finish(request_key, result)
+
+        try:
+            if not TaskManager.is_running() and not TaskManager.start():
+                store.fail_unclaimed(request_key, "task_manager_start_failed")
+                return
+            task_id = TaskManager.post(
+                command="deferred_" + tool_name, callback=callback, data={},
+                on_drop=lambda reason: store.fail_unclaimed(request_key, reason))
+            if not task_id:
+                store.fail_unclaimed(request_key, "task_post_failed")
+        except Exception:
+            store.fail_unclaimed(request_key, "task_dispatch_failed")
 
     @staticmethod
     def _tool_error_result(message: str) -> Dict[str, Any]:
@@ -383,18 +659,7 @@ class SimpleMCPServer:
 
     def _validate_tool_arguments(self, tool_name: str, item: Item,
                                  arguments: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        """Check `arguments` against item.primitive.input_schema before dispatch.
-
-        Argument NAMES are checked here, and any argument whose schema property declares an `enum`
-        is checked against it: a permissive client that sends an out-of-enum value (e.g.
-        find_geometry kind="faces") would otherwise get silent wrong behavior (match_count:0) instead
-        of a correction. Unknown keys are rejected ONLY when the tool's wire schema declares
-        additionalProperties=false - a lenient schema stays lenient, so the schema never promises what
-        the server then refuses. Keys a handler deliberately accepts off-schema pass through
-        (_SCHEMA_OMITTED_ARGS). Failures come back as isError TOOL results rather than JSON-RPC
-        protocol errors - a deliberate deviation from the spec's invalid-params bucket: an in-band
-        result is what a calling agent can actually read and self-correct from.
-        """
+        """Check names, required keys, enums and Boolean leaves in item.primitive.input_schema."""
         schema = item.primitive.input_schema or {}
         properties = schema.get("properties") or {}
         required = schema.get("required") or []
@@ -421,6 +686,41 @@ class SimpleMCPServer:
         if enum_error is not None:
             return enum_error
 
+        for name, property_schema in properties.items():
+            if name in arguments and isinstance(property_schema, dict):
+                boolean_error = self._validate_boolean(tool_name, property_schema,
+                                                       arguments[name], name, optional=name not in required)
+                if boolean_error is not None:
+                    return boolean_error
+        return None
+
+    def _validate_boolean(self, tool_name: str, schema: Dict[str, Any],
+                          value: Any, path: str, optional: bool = False) -> Optional[Dict[str, Any]]:
+        """Reject non-Booleans at declared Boolean leaves, following properties and array items."""
+        declared_types = schema.get("type", [])
+        if isinstance(declared_types, str):
+            declared_types = [declared_types]
+        if ("boolean" in declared_types
+                and all(kind in ("boolean", "null") for kind in declared_types)):
+            if type(value) is not bool and not (value is None and "null" in declared_types):
+                remedy = ("Omit this optional key to use its default, or use true or false."
+                          if value is None and optional else "Use true or false.")
+                return self._tool_error_result(
+                    f"Invalid Boolean for {path!a} in tool {tool_name!a}: {value!a}. " + remedy)
+        if isinstance(value, dict):
+            for name, property_schema in (schema.get("properties") or {}).items():
+                if name in value and isinstance(property_schema, dict):
+                    failure = self._validate_boolean(tool_name, property_schema, value[name],
+                                                     f"{path}.{name}",
+                                                     optional=name not in (schema.get("required") or []))
+                    if failure is not None:
+                        return failure
+        elif isinstance(value, list) and isinstance(schema.get("items"), dict):
+            for index, element in enumerate(value):
+                failure = self._validate_boolean(tool_name, schema["items"], element,
+                                                 f"{path}[{index}]")
+                if failure is not None:
+                    return failure
         return None
 
     def _validate_enums(self, tool_name: str, arguments: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -448,22 +748,23 @@ class SimpleMCPServer:
         return None
 
     async def _execute_on_main_thread(self, handler_func, arguments: Dict[str, Any],
-                                      enforce_timeout: bool = True) -> Any:
-        """Run handler_func(**arguments) on Fusion's main thread via TaskManager.
-
-        enforce_timeout=False waits indefinitely for the callback to complete - for tools (e.g.
-        sys_execute_script) whose work cannot be interrupted and would still commit, so a timeout
-        would only report a false failure for a change that actually applied.
-        """
+                                      enforce_timeout: bool = True, cancellation=None) -> Any:
+        """Run handler_func(**arguments) on Fusion's main thread via TaskManager."""
         import time
 
-        result_holder = {'result': None, 'exception': None, 'completed': False}
-        result_lock = threading.Lock()
+        result_holder = cancellation if cancellation is not None else {
+            'result': None, 'exception': None, 'completed': False,
+            'cancelled': False, 'started': False, 'task_id': None}
+        result_lock = result_holder.get('lock') or threading.Lock()
 
         def callback(data):
-            # This runs ON the main thread, so its very execution is proof the main thread reached
-            # idle - stamp that so sys_get_status can distinguish 'queue is moving' from 'stalled'.
+            # This runs ON the main thread, so its execution is proof the main thread reached idle -
+            # stamped so sys_get_status can tell 'queue is moving' from 'stalled'.
             busy_tracker.note_dispatch(time.monotonic())
+            with result_lock:
+                if result_holder['cancelled']:
+                    return
+                result_holder['started'] = True
             try:
                 result = handler_func(**data['arguments'])
                 with result_lock:
@@ -474,21 +775,37 @@ class SimpleMCPServer:
                     result_holder['exception'] = e
                     result_holder['completed'] = True
             finally:
-                # This callback IS the main thread (TaskManager marshals it here), which is the only
-                # place the Text Commands heartbeat may be written. Emitted after the result is
-                # recorded, so a logging problem can never affect the tool's outcome; emit_if_due
-                # swallows its own errors and no-ops until the interval elapses.
+                # The main thread is the only place the Text Commands heartbeat may be written.
+                # emit_if_due swallows its own errors and no-ops until the interval elapses.
                 status_log.emit_if_due()
 
+        def dropped(reason):
+            with result_lock:
+                if not result_holder['completed']:
+                    result_holder['exception'] = Exception(
+                        f"Handler execution was dropped before it started ({reason}). "
+                        "No change was made - safe to retry.")
+                    result_holder['completed'] = True
+
+        with result_lock:
+            if result_holder['cancelled']:
+                raise _CancelledBeforeStart()
         if not TaskManager.is_running():
             TaskManager.start()
 
-        task_id = TaskManager.post(command="execute_handler", callback=callback, data={"arguments": arguments})
+        task_id = TaskManager.post(command="execute_handler", callback=callback,
+                                   data={"arguments": arguments}, on_drop=dropped)
         if not task_id:
             raise Exception("Failed to post task to TaskManager")
+        with result_lock:
+            result_holder['task_id'] = task_id
+            cancelled_before_bind = result_holder['cancelled']
+        if cancelled_before_bind:
+            TaskManager.cancel(task_id)
+            raise _CancelledBeforeStart()
 
-        # Track the posted-but-not-yet-run task so sys_get_status can report queue depth from a
-        # worker thread. Decremented once, in finally, whatever the outcome (run/cancel/timeout).
+        # Track the posted-but-not-yet-finished task so sys_get_status can report queue depth from a
+        # worker thread. Decremented once, in finally, whatever the outcome.
         busy_tracker.queue_incremented()
         try:
             timeout = MAIN_THREAD_TASK_TIMEOUT_S
@@ -496,40 +813,122 @@ class SimpleMCPServer:
             while enforce_timeout is False or (time.time() - start_time < timeout):
                 with result_lock:
                     if result_holder['completed']:
+                        if result_holder['cancelled']:
+                            raise _CancelledBeforeStart()
                         if result_holder['exception'] is not None:
                             raise result_holder['exception']
                         return result_holder['result']
                 await asyncio.sleep(0.01)
+
+            # Timed out. Try to cancel the still-pending task so it never runs after we've given up.
+            # cancel() returns True ONLY if it removed a task that had NOT yet started - in that case
+            # the operation truly never ran. If it returns False the callback was already CLAIMED by
+            # the main thread: it is running (or finished) and CANNOT be interrupted, so its side
+            # effect (e.g. a cloud write or a committed design edit) may already be applying. We must
+            # not lie that it was "cancelled before running" - that invites a blind retry -> double-apply.
+            cancelled = TaskManager.cancel(task_id)
+            with result_lock:
+                if result_holder['completed']:
+                    if result_holder['cancelled']:
+                        raise _CancelledBeforeStart()
+                    # Finished in the cancel window - honor the real result, don't fake a timeout.
+                    if result_holder['exception'] is not None:
+                        raise result_holder['exception']
+                    return result_holder['result']
+            if cancelled:
+                raise Exception(
+                    f"Handler execution timed out ({timeout}s); the operation was cancelled before it "
+                    "started running. No change was made - safe to retry. "
+                    f"{busy_tracker.explain(busy_tracker.snapshot(time.monotonic()))} "
+                    "Poll sys_get_status to see when Fusion is responsive again.")
+            raise Exception(
+                f"Handler is still running after {timeout}s and could NOT be cancelled (an in-flight "
+                "main-thread operation cannot be interrupted). It may still COMMIT its result. Do NOT "
+                "blindly retry - re-check the design/document state first, then retry only if the "
+                "change did not take effect. (For long operations, prefer a fire-and-poll tool.)")
         finally:
             busy_tracker.queue_decremented()
 
-        # Timed out. Try to cancel the still-pending task so it never runs after we've given up.
-        # cancel() returns True ONLY if it removed a task that had NOT yet started - in that case
-        # the operation truly never ran. If it returns False the callback was already CLAIMED by
-        # the main thread: it is running (or finished) and CANNOT be interrupted, so its side
-        # effect (e.g. a cloud write or a committed design edit) may already be applying. We must
-        # not lie that it was "cancelled before running" - that invites a blind retry -> double-apply.
-        cancelled = TaskManager.cancel(task_id)
-        with result_lock:
-            if result_holder['completed']:
-                # Finished in the cancel window - honor the real result, don't fake a timeout.
-                if result_holder['exception'] is not None:
-                    raise result_holder['exception']
-                return result_holder['result']
-        why = busy_tracker.explain(busy_tracker.snapshot(time.monotonic()))
-        if cancelled:
-            raise Exception(
-                f"Handler execution timed out ({timeout}s); the operation was cancelled before it "
-                f"started running. No change was made - safe to retry. {why} "
-                "Poll sys_get_status to see when Fusion is responsive again.")
-        raise Exception(
-            f"Handler is still running after {timeout}s and could NOT be cancelled (an in-flight "
-            "main-thread operation cannot be interrupted). It may still COMMIT its result. Do NOT "
-            "blindly retry - re-check the design/document state first, then retry only if the "
-            "change did not take effect. (For long operations, prefer a fire-and-poll tool.)")
+    # ---- resources/*: the static catalog handed in at construction ----
+
+    @staticmethod
+    def _object_params(params: Any):
+        """(params as a dict, error message). Absent params are an empty object; anything that is
+        not a JSON object is invalid - saying so beats the -32603 the following .get would raise."""
+        if params is None:
+            return {}, None
+        if isinstance(params, dict):
+            return params, None
+        return {}, "Invalid params: 'params' must be a JSON object."
+
+    def _listing_refusal(self, method: str, params: Any) -> Optional[str]:
+        """Why either resources listing cannot answer `params`, or None to proceed. The params
+        member must be a JSON object, and a 'cursor' is one this server never issued - both
+        listings answer in one page and neither result carries a nextCursor, so answering a page
+        for a cursor would tell a paginating client it had resumed something. Asked in ONE place,
+        so the two listings cannot refuse the same call differently."""
+        params, invalid = self._object_params(params)
+        if invalid:
+            return invalid
+        if params.get("cursor") is not None:
+            return (f"Invalid params: {method} answers in one page and issues no cursor to "
+                    "continue. Retry without 'cursor'.")
+        return None
+
+    def _published(self) -> str:
+        """The addresses this server actually serves - what a client that guessed one needs next."""
+        if not self.resources:
+            return "This server publishes no resources."
+        return "This server publishes: " + ", ".join(sorted(self._resources_by_uri))
+
+    def _handle_resources_list(self, request_id: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        invalid = self._listing_refusal("resources/list", params)
+        if invalid:
+            return self._error(request_id, -32602, invalid)
+        return {"jsonrpc": "2.0", "id": request_id,
+                "result": {"resources": [_resource_row(r) for r in self.resources]}}
+
+    def _handle_resources_read(self, request_id: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        params, invalid = self._object_params(params)
+        if invalid:
+            return self._error(request_id, -32602, invalid)
+        uri = params.get("uri")
+        if not isinstance(uri, str) or not uri.strip():
+            return self._error(request_id, -32602,
+                               "Invalid params: resources/read needs 'uri', the address of one "
+                               f"resource. {self._published()}")
+        resource = self._resources_by_uri.get(uri)
+        if resource is None:
+            # -32002 is the spec's resource-not-found code, and it is a PROTOCOL error: the client
+            # asked for something this server does not publish, which is not a tool result.
+            return self._error(request_id, -32002,
+                               f"Resource not found: {uri}. {self._published()}")
+        content = {"uri": resource["uri"], "text": resource["text"]}
+        if resource.get("mimeType"):
+            content["mimeType"] = resource["mimeType"]
+        return {"jsonrpc": "2.0", "id": request_id, "result": {"contents": [content]}}
+
+    def _handle_resource_templates_list(self, request_id: Any,
+                                        params: Dict[str, Any]) -> Dict[str, Any]:
+        # Every published resource is a fixed address, so there is no URI template to expand: a
+        # well-formed probe gets the empty list, which is the true answer rather than an error the
+        # client would have to special-case. A malformed one is refused on the same terms the other
+        # listing uses - one server answering one bad call two ways is what a client cannot code
+        # against.
+        invalid = self._listing_refusal("resources/templates/list", params)
+        if invalid:
+            return self._error(request_id, -32602, invalid)
+        return {"jsonrpc": "2.0", "id": request_id, "result": {"resourceTemplates": []}}
 
     def _error(self, request_id: Any, code: int, message: str) -> Dict[str, Any]:
         return {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}
+
+
+# The only origins a browser may present. Matched against the PARSED hostname of the Origin
+# header, so a host that merely contains a loopback label (localhost.evil.com) is not a member.
+# '::1' is what urlsplit().hostname yields for http://[::1]:port - it strips the brackets.
+_ALLOWED_ORIGIN_SCHEMES = frozenset({'http', 'https'})
+_ALLOWED_ORIGIN_HOSTS = frozenset({'127.0.0.1', 'localhost', '::1'})
 
 
 class MCPHandler(BaseHTTPRequestHandler):
@@ -543,43 +942,32 @@ class MCPHandler(BaseHTTPRequestHandler):
     def _origin_ok(self) -> bool:
         """Reject cross-origin (DNS-rebinding) requests; allow no-Origin local tools.
 
-        Per the spec security note, validate Origin. CLI and MCP clients (and our own probes) send
-        no Origin header, which we allow; a browser sends one, which must name this machine.
-
-        The rule is identical whether the server bound loopback or every interface. A remote MCP
-        client carries no Origin, so staying strict costs it nothing, while a page loaded in a
-        REMOTE browser still cannot drive Fusion through the user's network.
+        Per the spec security note, validate Origin. Local CLI clients (and our own
+        probes) typically send no Origin header, which we allow; browsers send one,
+        which must PARSE to a loopback origin.
         """
         origin = self.headers.get('Origin')
         if not origin:
             return True
-        return origin_is_loopback(origin)
-
-    def _auth_ok(self) -> bool:
-        """Whether this request carries the bearer token, when one is configured.
-
-        No configured token means bearer auth is off and every request passes - the loopback default
-        posture. With a token configured, EVERY endpoint except /health requires it.
-        """
-        if not self.auth_token:
-            return True
-        return token_matches(self.auth_token, self.headers.get('Authorization'))
+        try:
+            parts = urlsplit(origin)
+            hostname, _port = parts.hostname, parts.port   # .port raises on a bad port
+        except ValueError:
+            return False        # unparseable Origin (bad IPv6 literal / port) - refuse, never allow
+        # Compare the parsed scheme + host, never the raw string: substring containment would
+        # admit http://localhost.evil.com and http://127.0.0.1.evil.com, which resolve to an
+        # attacker's server and are exactly the DNS-rebinding case this guard exists for.
+        # Origin: null is REFUSED - it is what a sandboxed (attacker-controlled) iframe sends, so
+        # allowing it reopens the hole. A local client that legitimately sends null can send no
+        # Origin header at all instead, which is allowed above.
+        return parts.scheme in _ALLOWED_ORIGIN_SCHEMES and hostname in _ALLOWED_ORIGIN_HOSTS
 
     def _send_unauthorized(self):
-        """401 + a JSON-RPC error body naming only that a token is required.
-
-        Deliberately says nothing about the tool surface, the server name, or the session: an
-        unauthenticated caller learns that this port wants a bearer token and nothing else.
-        """
-        body = json.dumps({
-            "jsonrpc": "2.0",
-            "id": None,
-            "error": {
-                "code": UNAUTHORIZED_CODE,
-                "message": ("Unauthorized: this MCP server requires an "
-                            "'Authorization: Bearer <token>' header."),
-            },
-        }).encode()
+        """401 with a JSON-RPC error naming only that a token is required - no tool surface."""
+        body = json.dumps({"jsonrpc": "2.0", "id": None, "error": {
+            "code": UNAUTHORIZED_CODE,
+            "message": "Unauthorized: this MCP server requires an 'Authorization: Bearer <token>' header.",
+        }}).encode()
         self.send_response(401)
         self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', str(len(body)))
@@ -588,6 +976,7 @@ class MCPHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
+        self._response_session_id = self.mcp_server.session_id
         # MCP endpoint on /mcp (well-known) and "/" (convenience).
         if self.path not in (MCP_PATH, '/'):
             self.send_error(404, "Not Found")
@@ -595,27 +984,56 @@ class MCPHandler(BaseHTTPRequestHandler):
         if not self._origin_ok():
             self.send_error(403, "Origin not allowed")
             return
-        if not self._auth_ok():
-            self._send_unauthorized()
+        if not _authorized(self):
+            MCPHandler._send_unauthorized(self)
             return
         try:
             content_length = int(self.headers.get('Content-Length', 0))
             post_data = self.rfile.read(content_length)
-            request_data = json.loads(post_data.decode('utf-8'))
-        except (ValueError, json.JSONDecodeError):
-            self.send_error(400, "Invalid JSON")
+            request_data = json.loads(post_data.decode('utf-8'),
+                                      parse_constant=_refuse_json_constant,
+                                      parse_float=_refuse_json_float)
+        except (ValueError, json.JSONDecodeError) as e:
+            # The parse failure's own reason travels to the caller: "Invalid JSON" alone cannot tell
+            # a truncated body from a refused NaN literal, and a client can only correct what it is
+            # told. Whitespace-collapsed, because this rides in the HTTP status line.
+            detail = " ".join(str(e).split()) or "the body could not be parsed"
+            self.send_error(400, f"Invalid JSON: {detail}")
             return
 
+        session_id = self.headers.get(SESSION_HEADER)
+        initializing = isinstance(request_data, dict) and request_data.get('method') == 'initialize'
+        client_session = None
+        if session_id is not None and session_id != self.mcp_server.session_id:
+            valid = getattr(self.mcp_server, '_valid_client_session', lambda value: False)
+            if valid(session_id):
+                client_session = session_id
+        if (not initializing and session_id is not None
+                and session_id != self.mcp_server.session_id and client_session is None):
+            self.send_response(404)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
+
+        if client_session is not None:
+            self._response_session_id = client_session
         try:
-            response = asyncio.run(self.mcp_server.handle_request(request_data))
+            if client_session is None:
+                response = asyncio.run(self.mcp_server.handle_request(request_data))
+            else:
+                response = asyncio.run(self.mcp_server.handle_request(
+                    request_data, client_session=client_session))
         except Exception as e:
             self.send_error(500, str(e))
             return
 
-        # Notifications/responses (no id) -> 202 Accepted, no body (spec rule 4).
+        if initializing and isinstance(response, dict) and 'result' in response:
+            self._response_session_id = self.mcp_server._new_client_session()
+        # Notifications and cancelled queued calls have no JSON-RPC response body.
         if response is None:
             self.send_response(202)
-            self.send_header(SESSION_HEADER, self.mcp_server.session_id)
+            self.send_header(SESSION_HEADER, self._response_session_id)
+            self.send_header('Content-Length', '0')
             origin = self.headers.get('Origin')
             if origin and self._origin_ok():
                 self.send_header('Access-Control-Allow-Origin', origin)
@@ -624,35 +1042,24 @@ class MCPHandler(BaseHTTPRequestHandler):
 
         # Requests -> single JSON object (we use application/json, not SSE; spec rule 5).
         self._send_json(response)
+        after_send = getattr(response, 'after_send', None)
+        if after_send is not None:
+            after_send()
 
     def do_GET(self):
+        self._response_session_id = self.mcp_server.session_id
         if not self._origin_ok():
             self.send_error(403, "Origin not allowed")
             return
         # Convenience/diagnostic endpoints (not part of the MCP transport).
         if self.path == '/health':
-            # Liveness only - no tool surface, no document data - so it stays reachable WITHOUT the
-            # bearer token. That is what keeps the post-start ownership probe, and any external
-            # up/down poller, working when bearer auth is on.
-            #
-            # Include the Fusion busy snapshot so a NON-MCP poller (a shell curl loop, a dashboard)
-            # gets the same responsive/busy/stalled signal an agent gets from sys_get_status, without
-            # speaking the MCP protocol. Read is pure (busy_tracker), so it never blocks.
-            # 'pid' is what lets a failed bind tell our OWN previous instance (same process, a
-            # reload that overlapped) apart from a Fusion-Essentials server in another process and
-            # from a genuinely foreign server - see classify_holder().
-            body = {"status": "healthy", "server": self.mcp_server.name,
-                    "version": self.mcp_server.server_info["version"],
-                    "pid": os.getpid()}
-            try:
-                body["fusion"] = busy_tracker.snapshot(time.monotonic())
-            except Exception:
-                pass
-            self._send_json(body)
+            # Liveness stays reachable without the token, so pollers work with auth on - but an
+            # unauthenticated caller then gets the lean body (see public_health).
+            authed = _authorized(self)
+            self._send_json(self.mcp_server.health() if authed else self.mcp_server.public_health())
             return
-        if not self._auth_ok():
-            # Everything past /health exposes the tool surface (/tools lists every registered tool).
-            self._send_unauthorized()
+        if not _authorized(self):
+            MCPHandler._send_unauthorized(self)
             return
         if self.path == '/tools':
             self._send_json(self.mcp_server._handle_tools_list(1))
@@ -667,8 +1074,8 @@ class MCPHandler(BaseHTTPRequestHandler):
         self.send_error(404, "Not Found")
 
     def do_DELETE(self):
-        if not self._auth_ok():
-            self._send_unauthorized()
+        if not _authorized(self):
+            MCPHandler._send_unauthorized(self)
             return
         # Client requesting explicit session termination; we don't support it -> 405.
         if self.path in ('/', MCP_PATH):
@@ -683,67 +1090,67 @@ class MCPHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', str(len(body)))
-        self.send_header(SESSION_HEADER, self.mcp_server.session_id)
-        # No permissive CORS header: this is not a browser API, and the Origin check
-        # already restricts who may call it. Echoing the caller's loopback Origin keeps
-        # legitimate same-machine browser clients working without opening it to
-        # arbitrary sites - including when the server is bound to every interface.
+        self.send_header(SESSION_HEADER, getattr(self, '_response_session_id', self.mcp_server.session_id))
+        # No permissive CORS header: this is a loopback-only server, not a browser
+        # API, and the Origin check already restricts who may call it. Echoing the
+        # caller's loopback Origin keeps legitimate same-machine browser clients
+        # working without opening it to arbitrary sites.
         origin = self.headers.get('Origin')
         if origin and self._origin_ok():
             self.send_header('Access-Control-Allow-Origin', origin)
         self.end_headers()
         self.wfile.write(body)
+        self.wfile.flush()
 
     def log_message(self, *args):
         pass  # silence default stderr logging
 
 
-def start_server(host: str, port: int, items=None, auth_token: Optional[str] = None):
+def start_server(host: str, port: int, items=None, resources=None, job_store=None,
+                 attestation=None, auth_token: Optional[str] = None):
     """Start the MCP HTTP server on host:port in a background thread.
-
-    `host` is HOST_LOOPBACK (this machine only) or HOST_ALL (every interface) - pick it with
-    select_bind_host(). `auth_token`, when non-empty, makes every endpoint except /health require
-    an 'Authorization: Bearer <token>' header.
 
     Returns a dict:
         {"status": START_OK, "mcp": ..., "http_server": ..., "thread": ...}
         {"status": START_PORT_IN_USE, "port": port}     # bind hit EADDRINUSE
         {"status": START_ERROR, "message": "..."}        # any other failure
 
-    The caller (entry.start) is responsible for surfacing the port-in-use case to
-    the user (likely Autodesk's built-in MCP server holding 27182).
+    `resources` is the static MCP Resource catalog the caller built (entry.py) -
+    entries of {uri, name, ..., text}. The transport publishes what it is handed
+    and loads no content itself; an empty catalog means the resources capability
+    is never advertised.
+
+    `host` is HOST_LOOPBACK (this machine only) or HOST_ALL (every interface) - pick it with
+    select_bind_host(). `auth_token`, when non-empty, makes every endpoint except /health require
+    an 'Authorization: Bearer <token>' header.
+
+    Exactly host:port is tried, once. The caller (entry.start) surfaces the
+    port-in-use case to the user; identify_listener() names who answers there.
     """
     try:
-        mcp = SimpleMCPServer()
+        mcp = SimpleMCPServer(resources=resources, job_store=job_store,
+                              attestation=attestation)
         for item in (items or []):
             mcp.register(item)
 
-        # Per-server handler subclass carrying its own mcp instance and its own token.
+        # Per-server handler subclass carrying its own mcp instance.
         handler_cls = type('BoundMCPHandler', (MCPHandler,),
                            {'mcp_server': mcp, 'auth_token': auth_token or None})
 
-        http_server = None
-        for attempt in range(BIND_RETRIES):
-            try:
-                http_server = ThreadedHTTPServer((host, port), handler_cls)
-                break
-            except OSError as e:
-                if not (e.errno in (errno.EADDRINUSE, errno.EACCES)
-                        or getattr(e, 'winerror', None) == 10048):
-                    raise
-                if attempt < BIND_RETRIES - 1:
-                    # The common case is our own listener from the previous run still closing, which
-                    # clears in milliseconds. Retry before concluding anything about who holds it.
-                    time.sleep(BIND_RETRY_DELAY_S)
+        try:
+            http_server = ThreadedHTTPServer((host, port), handler_cls)
+        except OSError as e:
+            if e.errno in (errno.EADDRINUSE, errno.EACCES) or getattr(e, 'winerror', None) == 10048:
+                futil.log(f"MCP server: could not bind {host}:{port} ({e})")
+                return {"status": START_PORT_IN_USE, "port": port}
+            raise
 
-        if http_server is None:
-            # Still taken after the retries: now it is worth a network round trip to say WHO has it,
-            # because that is what decides whether the user is told to change a Fusion preference or
-            # told their own previous instance has not let go. Probe loopback whatever we tried to
-            # bind - a 0.0.0.0 listener answers there too, and 0.0.0.0 is not a destination.
-            holder = identify_port_holder(HOST_LOOPBACK, port)
-            futil.log(f"MCP server: port {port} already in use (holder: {holder})")
-            return {"status": START_PORT_IN_USE, "port": port, "holder": holder}
+        try:
+            current_store = drawing_jobs.start_server_store(store=job_store)
+            mcp._job_store = current_store
+        except Exception:
+            http_server.server_close()
+            raise
 
         thread = threading.Thread(
             target=http_server.serve_forever,
@@ -751,6 +1158,9 @@ def start_server(host: str, port: int, items=None, auth_token: Optional[str] = N
             name=f"FE-MCP-Server-{host}:{port}",
         )
         thread.start()
+        # The socket's own address, not the requested one: /health and sys_capability_map
+        # publish this record. A server object that reports no address leaves it None.
+        mcp.bound = endpoint.record_bound(getattr(http_server, "server_address", None))
         futil.log(f"MCP server started on http://{host}:{port}{MCP_PATH}")
         return {"status": START_OK, "mcp": mcp, "http_server": http_server, "thread": thread}
     except Exception:
@@ -758,87 +1168,116 @@ def start_server(host: str, port: int, items=None, auth_token: Optional[str] = N
         return {"status": START_ERROR, "message": "Failed to start MCP server (see Text Commands log)"}
 
 
-def verify_ownership(host: str, port: int, timeout: float = 2.0):
-    """Probe GET http://host:port/health and check who is answering.
+def _authorized(handler) -> bool:
+    """Whether a request may pass: no token configured, or the right bearer token presented.
 
-    Layer-2 collision check: even after a successful bind, confirm the
-    server replying on the port is actually ours and not, say, Autodesk's built-in
-    server that won an earlier race. Returns one of:
-        "ours"      -> /health reports our SERVER_NAME (all good)
-        "foreign"   -> something else answered (e.g. Autodesk's "MCP HTTP Server")
-        "unreachable" -> nothing answered / error (treat as inconclusive)
-
-    Runs from entry.start() on the main thread; our own server answers on its
-    background thread, so this self-request does not deadlock. Kept short-timeout
-    and fully defensive so it can never hang Fusion startup.
-
-    `host` is always HOST_LOOPBACK, including when the server bound HOST_ALL: a 0.0.0.0 bind accepts
-    connections on every interface, loopback among them, and 0.0.0.0 is not a valid destination
-    address to connect TO. /health needs no bearer token, so the probe works with auth on.
+    With a token configured, EVERY endpoint except /health requires it. Read with getattr so a
+    handler built without the attribute (auth never configured) is the shipped open posture.
     """
-    health = probe_health(host, port, timeout=timeout)
-    if health is None:
-        return "unreachable"
-    return "ours" if health.get("server") == SERVER_NAME else "foreign"
+    expected = getattr(handler, 'auth_token', None)
+    if not expected:
+        return True
+    return token_matches(expected, handler.headers.get('Authorization'))
 
 
-def probe_health(host: str, port: int, timeout: float = 2.0):
-    """GET http://host:port/health and return the parsed body, or None if nothing usable answered.
+def _probe_headers(auth_token=None):
+    headers = {"Content-Type": "application/json",
+               "Accept": "application/json, text/event-stream"}
+    if auth_token:
+        headers["Authorization"] = f"Bearer {auth_token}"
+    return headers
 
-    The one network read behind both verify_ownership() and identify_port_holder(). Fully
-    defensive: any error (refused, timeout, non-JSON, a non-HTTP listener) is None, never a raise.
-    """
-    import json as _json
-    import urllib.request
 
-    url = f"http://{host}:{port}/health"
+def _busy_snapshot():
+    """Fusion's busy state for /health (pure read - never blocks), or None if it cannot be read."""
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:
-            data = _json.loads(resp.read().decode("utf-8"))
-        return data if isinstance(data, dict) else None
+        return busy_tracker.snapshot(time.monotonic())
     except Exception:
         return None
 
 
-def classify_holder(health, our_pid: int) -> str:
-    """Say WHO holds the port, from a /health body (or None) plus this process's pid.
-
-    Pure - no sockets - so the decision that drives what the user is told is testable on its own.
-
-    * a body naming our SERVER_NAME with OUR pid -> HOLDER_SELF_PROCESS: this Fusion's own
-      Fusion-Essentials server, i.e. a reload whose old listener has not finished closing. Not a
-      conflict, and emphatically not a reason to send the user to Preferences.
-    * our SERVER_NAME with a different (or unreadable) pid -> HOLDER_OTHER_FUSION: a second Fusion
-      running the add-in.
-    * any other server name -> HOLDER_FOREIGN: a real collision (Fusion's built-in MCP server).
-    * nothing answered -> HOLDER_SILENT: the port is held by something that does not speak our
-      /health - including sockets from a previous run still winding down.
-    """
-    if not isinstance(health, dict):
-        return HOLDER_SILENT
-    if health.get("server") != SERVER_NAME:
-        return HOLDER_FOREIGN
-    pid = health.get("pid")
-    if isinstance(pid, int) and pid == our_pid:
-        return HOLDER_SELF_PROCESS
-    return HOLDER_OTHER_FUSION
+def _initialize_reply(resp, expired):
+    """The JSON-RPC reply in an initialize response (plain JSON or the first SSE data line), or
+    None once expired() is true or the body passes 64 KiB."""
+    sse = "text/event-stream" in (resp.headers.get("Content-Type") or "")
+    body = b""
+    while len(body) <= 65536 and not expired():
+        chunk = resp.read1(4096)
+        if not chunk:
+            return None if sse else json.loads(body.decode("utf-8"))
+        body += chunk
+        if sse:
+            for line in body.split(b"\n")[:-1]:
+                if line.startswith(b"data:"):
+                    return json.loads(line[5:].decode("utf-8"))
+    return None
 
 
-def identify_port_holder(host: str, port: int, timeout: float = 2.0) -> str:
-    """Probe the port and classify whoever is answering. HOLDER_* constant; never raises."""
-    return classify_holder(probe_health(host, port, timeout=timeout), os.getpid())
+def identify_listener(host: str, port: int, deadline_s: float = LISTENER_DEADLINE_S,
+                      auth_token: Optional[str] = None):
+    """{kind, name, serving session_id} of whoever answers MCP on host:port within
+    deadline_s of wall-clock time; never raises, and blocks its caller no longer than that."""
+    import urllib.request
+
+    found = {"kind": LISTENER_UNIDENTIFIED, "name": None, "session_id": None}
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": PROTOCOL_VERSION, "capabilities": {},
+        "clientInfo": {"name": "fusion-essentials-port-check", "version": __version__}}})
+    request = urllib.request.Request(
+        f"http://{host}:{port}{MCP_PATH}", data=body.encode("utf-8"), method="POST",
+        headers=_probe_headers(auth_token))
+    ends = time.monotonic() + deadline_s
+    answers = []
+
+    def _ask():
+        try:
+            with urllib.request.urlopen(request, timeout=deadline_s) as resp:
+                reply = _initialize_reply(resp, lambda: time.monotonic() >= ends)
+                name = reply["result"]["serverInfo"]["name"]
+            session_id = None
+            if name == SERVER_NAME:
+                remaining = ends - time.monotonic()
+                if remaining <= 0:
+                    return
+                # Initialize gives a private client scope; an anonymous ping names the serving load.
+                ping = urllib.request.Request(request.full_url, method="POST",
+                    data=json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping"}).encode("utf-8"),
+                    headers=_probe_headers(auth_token))
+                with urllib.request.urlopen(ping, timeout=remaining) as resp:
+                    echoed = _initialize_reply(resp, lambda: time.monotonic() >= ends)
+                    session_id = resp.headers.get(SESSION_HEADER)
+                if (time.monotonic() >= ends or not isinstance(echoed, dict)
+                        or echoed.get("jsonrpc") != "2.0"
+                        or echoed.get("id") != 2 or "error" in echoed or echoed.get("result") != {}
+                        or not isinstance(session_id, str) or not session_id):
+                    return
+            answers.append((name, session_id))
+        except Exception:
+            pass
+
+    # The socket timeout bounds one silent wait, not a reply that keeps dripping, so the
+    # exchange runs on its own thread and is abandoned when the join's deadline passes.
+    asker = threading.Thread(target=_ask, daemon=True, name="FE-MCP-ListenerProbe")
+    asker.start()
+    asker.join(deadline_s)
+    if not answers:
+        return found
+    name, session_id = answers[0]
+    if not isinstance(name, str) or not name:
+        return found
+    found["name"] = name
+    if name == SERVER_NAME:
+        found["kind"] = LISTENER_OURS
+        found["session_id"] = session_id
+    else:
+        found["kind"] = LISTENER_OTHER
+    return found
 
 
 def stop_server(http_server, thread, timeout: float = 5) -> bool:
-    """Shut down the HTTP server and join its thread. Safe to call with None.
-
-    shutdown() ends the serve_forever loop and server_close() closes the LISTENING socket, in that
-    order, so the port is given up here rather than whenever the object is collected. In-flight
-    handler threads are daemons and are not waited on - a wedged client must never be able to hang
-    Fusion's stop() - so a connection of theirs can still be winding down when the next bind runs.
-    That is what ThreadedHTTPServer's SO_REUSEADDR and start_server's bind retry exist to absorb.
-    """
+    """Shut down the HTTP server and join its thread. Safe to call with None."""
     try:
+        endpoint.record_bound(None)
         if http_server:
             http_server.shutdown()
             http_server.server_close()
@@ -849,26 +1288,3 @@ def stop_server(http_server, thread, timeout: float = 5) -> bool:
     except Exception:
         futil.handle_error('mcp_server.stop_server')
         return False
-
-
-def port_is_free(host: str, port: int) -> bool:
-    """Whether a fresh listener could bind host:port right now - the honest post-stop check.
-
-    Binds a throwaway socket carrying the SAME reuse flag the real server uses, so the answer is
-    what start_server would actually get, not a stricter or looser probe.
-    """
-    import socket
-
-    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        if ThreadedHTTPServer.allow_reuse_address:
-            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        probe.bind((host, port))
-        return True
-    except OSError:
-        return False
-    finally:
-        try:
-            probe.close()
-        except Exception:
-            pass

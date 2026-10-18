@@ -1,0 +1,837 @@
+{
+  "guidance_id": "parametric-cad-design",
+  "name": "parametric-cad-design",
+  "title": "Designing in Fusion",
+  "description": "Use when designing or modelling in Fusion through the fusion-essentials tools - building a part, a surfaced product, an assembly, or a machining job, not running a fixed procedure. Rules are conditional strategies unless marked as a safety invariant; recipes demonstrate one construction with stated prerequisites, and their exemplars are examples, not requirements.",
+  "summary": "Choose constructions by intended behavior and verify their effects. Recipes are worked examples: follow their dependencies, allowing companion reads, intermediate calls and justified alternatives.",
+  "scenarios": [
+    "configurable_template",
+    "fixed_mechanism",
+    "floating_mechanism",
+    "imported_audit",
+    "machining_job",
+    "parametric_family",
+    "simple_part",
+    "surfaced_product"
+  ],
+  "sections": [
+    {
+      "id": "kernel",
+      "title": "Kernel - every design",
+      "use_when": "always - the five habits that hold on every brief",
+      "rules": [
+        {
+          "id": "declare-acceptance-and-interfaces",
+          "section": "kernel",
+          "scenarios": ["configurable_template", "fixed_mechanism", "floating_mechanism", "imported_audit", "machining_job", "parametric_family", "simple_part", "surfaced_product"],
+          "when": "you take on a brief",
+          "do": "write what the design must satisfy and each interface as a checkable number - seating faces, aligned axes, clearance, wall thickness",
+          "except": "a throwaway probe",
+          "prove": [{"tool": "workspace_orient", "observe": "the active document, its units and what is already in it"}]
+        },
+        {
+          "id": "sequence-is-the-design",
+          "section": "kernel",
+          "scenarios": ["configurable_template", "fixed_mechanism", "floating_mechanism", "imported_audit", "machining_job", "parametric_family", "simple_part", "surfaced_product"],
+          "when": "choosing a construction",
+          "do": "treat a sample sequence as one option; choose references and feature order for the interfaces and edits they must preserve",
+          "except": "a one-feature part with no downstream dependency",
+          "prove": [{"tool": "design_get", "observe": "the relevant feature expressions and health after a representative intended edit"}, {"tool": "param_get", "observe": "with trace=true, parameter-expression dependents; geometric references need separate checks"}]
+        },
+        {
+          "id": "encode-intended-changeability",
+          "section": "kernel",
+          "scenarios": ["configurable_template", "fixed_mechanism", "floating_mechanism", "imported_audit", "machining_job", "parametric_family", "simple_part", "surfaced_product"],
+          "when": "a value carries a decision",
+          "do": "share a dimension when values must track; keep independent decisions independent; name important drivers so later edits express intent",
+          "except": "a fixed reference whose source and role are stated",
+          "prove": [{"tool": "sketch_get", "observe": "the intended expressions and their evaluated dimensions"}]
+        },
+        {
+          "id": "build-and-observe-in-milestones",
+          "section": "kernel",
+          "scenarios": ["configurable_template", "fixed_mechanism", "floating_mechanism", "imported_audit", "machining_job", "parametric_family", "simple_part", "surfaced_product"],
+          "when": "a milestone lands",
+          "do": "treat a successful call or healthy feature as partial evidence; check the actual effect against intent with relevant measurements and a useful view",
+          "except": "an effect already independently checked at this milestone",
+          "prove": [{"tool": "model_inspect", "observe": "bounds and volume of the changed body and relevant neighbors"}]
+        },
+        {
+          "id": "compare-the-artifact-with-acceptance",
+          "section": "kernel",
+          "scenarios": ["configurable_template", "fixed_mechanism", "floating_mechanism", "imported_audit", "machining_job", "parametric_family", "simple_part", "surfaced_product"],
+          "when": "the design looks finished",
+          "do": "compare the result with requirements and declared choices; distinguish what was created, computed, measured and tested from what remains unverified",
+          "except": "a disposable probe that makes no product claim",
+          "prove": [{"tool": "view_screenshot", "observe": "a view supporting the measured interfaces and intended form"}]
+        }
+      ],
+      "recipes": []
+    },
+    {
+      "id": "plan",
+      "title": "Plan",
+      "use_when": "before the first component exists - naming, variants, what is bought",
+      "rules": [
+        {
+          "id": "name-parts-for-what-they-are",
+          "section": "plan",
+          "scenarios": ["configurable_template", "fixed_mechanism", "floating_mechanism", "machining_job", "parametric_family", "simple_part", "surfaced_product"],
+          "when": "a part enters the tree",
+          "do": "a made part takes a functional name, a bought part its spec - 'SS 6003 2RS (10 X 17 X 35mm)', 'SHCS M8 X 65mm' - so the browser is the bill of materials",
+          "except": "imported names",
+          "prove": [{"tool": "design_get", "observe": "no 'Component1' and no 'Sketch1' left in the tree"}]
+        },
+        {
+          "id": "variants-are-configurations",
+          "section": "plan",
+          "scenarios": ["configurable_template", "parametric_family"],
+          "when": "the brief names several variants",
+          "do": "author them as configurations of one document driven by a few named parameters and a part-number property; check the active row before calling a failed compute a defect",
+          "except": "a single variant",
+          "prove": [{"tool": "design_get", "observe": "the configuration table, its columns and the active row"}, {"tool": "model_inspect", "observe": "body bounds of the active variant against its intended size"}],
+          "example": "the Configured Dumbbell: 14 rows varying weight_width, weight_length, weight_text and a Part Number"
+        },
+        {
+          "id": "bought-parts-are-frozen",
+          "section": "plan",
+          "scenarios": ["configurable_template", "fixed_mechanism", "floating_mechanism", "machining_job", "parametric_family", "simple_part", "surfaced_product"],
+          "when": "a purchased, imported or generative body enters the design",
+          "do": "hold it as a base feature in its own component and re-cut only the interfaces on top of it with hole and chamfer features; never edit the frozen body",
+          "except": "a body you are modelling yourself",
+          "prove": [{"tool": "design_get", "observe": "the imported definition and later interface features, as construction diagnostics"}, {"tool": "model_measure_between", "observe": "interface dimensions against their requirements"}, {"tool": "model_inspect", "observe": "body bounds and volume against the expected interface modifications; these totals alone do not prove unchanged shape"}]
+        }
+      ],
+      "recipes": []
+    },
+    {
+      "id": "sketch",
+      "title": "Sketch",
+      "use_when": "any profile that must survive a size change or drive a feature",
+      "rules": [
+        {
+          "id": "construction-carries-symmetry-and-spacing",
+          "section": "sketch",
+          "scenarios": ["configurable_template", "fixed_mechanism", "floating_mechanism", "parametric_family", "simple_part", "surfaced_product"],
+          "when": "a profile has symmetry, equal spacing or a family of equal features",
+          "do": "draw the construction line, then constrain: symmetry about it, midpoint on it, equal between the members; dimensions pin only what remains",
+          "except": "a one-off reference sketch",
+          "prove": [{"tool": "sketch_get", "observe": "the intended relations, evaluated dimensions and remaining freedom; test symmetry or spacing after a relevant edit"}],
+          "example": "a knife layout: 43 constraints, 5 dimensions; a handle profile: ten symmetry constraints, six expressions"
+        },
+        {
+          "id": "anchor-to-the-origin-by-relation",
+          "section": "sketch",
+          "scenarios": ["configurable_template", "fixed_mechanism", "floating_mechanism", "parametric_family", "simple_part", "surfaced_product"],
+          "when": "a profile is placed",
+          "do": "put the origin on a midpoint or at the crossing of two construction diagonals, never at a typed coordinate",
+          "except": "geometry projected from a body, which is already placed",
+          "prove": [{"tool": "sketch_get", "observe": "a midpoint or coincident constraint naming the origin point"}]
+        },
+        {
+          "id": "one-literal-per-wall",
+          "section": "sketch",
+          "scenarios": ["configurable_template", "fixed_mechanism", "floating_mechanism", "parametric_family", "simple_part", "surfaced_product"],
+          "when": "the same size appears twice",
+          "do": "type it once and write the other dimensions as that dimension's name (d239) or a named parameter",
+          "except": "two sizes that only happen to match today",
+          "prove": [{"tool": "sketch_get", "observe": "dimension expressions referencing a name, not a repeated number"}]
+        },
+        {
+          "id": "organic-outlines-are-control-point-splines",
+          "section": "sketch",
+          "scenarios": ["surfaced_product"],
+          "when": "an outline is a free curve",
+          "do": "draw a control-point spline and make its ends smooth to construction lines whose angles and lengths are dimensioned; the control polygon, not the curve, carries the intent",
+          "except": "a one-off path nothing else references, where a fit-point spline is enough",
+          "prove": [{"tool": "sketch_get", "observe": "a cv_spline with 'smooth' constraints to lines that carry angle dimensions"}]
+        },
+        {
+          "id": "detail-on-projected-edges",
+          "section": "sketch",
+          "scenarios": ["configurable_template", "fixed_mechanism", "floating_mechanism", "parametric_family", "simple_part", "surfaced_product"],
+          "when": "a clip, rib or pocket must follow an existing wall",
+          "do": "project the wall's edges into the sketch and dimension the detail by offset from them; projected geometry has no freedom, so few constraints fully constrain the sketch",
+          "except": "detail on a plane no body touches",
+          "prove": [{"tool": "sketch_get", "observe": "projected references, evaluated offset dimensions and remaining freedom; full constraint is a diagnostic"}, {"tool": "model_measure_between", "observe": "the resulting detail offset from its supporting wall after a relevant edit"}]
+        },
+        {
+          "id": "driven-dimensions-are-checks",
+          "section": "sketch",
+          "scenarios": ["configurable_template", "fixed_mechanism", "floating_mechanism", "parametric_family", "simple_part", "surfaced_product"],
+          "when": "a derived length or angle matters to the brief",
+          "do": "add it as a driven dimension and read it back; a master sketch may stay not fully constrained only where its free entities are the splines",
+          "except": "a sketch nobody will edit",
+          "prove": [{"tool": "sketch_get", "observe": "dimensions with driving=false carrying the value the brief asked for"}]
+        }
+      ],
+      "recipes": [
+        {
+          "id": "sketch-anchored-profile",
+          "section": "sketch",
+          "title": "One anchored, symmetric profile",
+          "scenarios": ["configurable_template", "fixed_mechanism", "floating_mechanism", "parametric_family", "simple_part"],
+          "use_when": "a planar profile whose halves must track; choose its component, sketch plane and intended symmetry first",
+          "steps": [
+            {"tool": "sketch_create", "do": "create the profile sketch on the chosen plane", "read_back": "the sketch identity and frame"},
+            {"tool": "sketch_add_geometry", "do": "draw construction references and both outline halves with approximate placement", "read_back": "curve identities and closed regions where intended"},
+            {"tool": "sketch_constrain", "do": "apply the required anchor, symmetry, tangency and equality relations", "read_back": "the accepted relations"},
+            {"tool": "sketch_dimension", "do": "dimension independent sizes and reference shared values by expression", "read_back": "the dimension names and evaluated values"},
+            {"tool": "sketch_get", "do": "inspect the solved profile", "read_back": "dimensions, expected profiles and any unexplained freedom"},
+            {"tool": "param_set", "do": "change one driver within its intended range", "read_back": "sketch_get shows both halves following the intended relationship"},
+            {"tool": "param_set", "do": "restore the driver", "read_back": "sketch_get confirms the baseline dimensions and healthy profile"}
+          ],
+          "bar": {
+            "measure": "the profile meets its dimensions and intended symmetry through the change and restore",
+            "eyes": "the profile has the intended silhouette and placement"
+          },
+          "exemplar": {
+            "document": "Configured Dumbbell",
+            "urn": "urn:adsk.wipprod:dm.lineage:0Unl7fg2Q2upJxRN-cdSfQ",
+            "look_at": "Handle/Sketch1 - 17 lines held by 10 symmetry constraints and 6 expressions such as length_handle / 2 + length_thread",
+            "access": "Autodesk Design Samples; needs hub access, read only"
+          }
+        },
+        {
+          "id": "sketch-link-between-bores",
+          "section": "sketch",
+          "title": "One tangent link profile",
+          "scenarios": ["fixed_mechanism", "floating_mechanism", "simple_part"],
+          "use_when": "a web joining bosses; first create a sketch with resolved pivot references and decide which dimensions must track",
+          "steps": [
+            {"tool": "sketch_add_geometry", "do": "draw bore and boss circles plus construction references", "read_back": "the curve identities"},
+            {"tool": "sketch_constrain", "do": "anchor bore centers to the pivot references and make each boss concentric", "read_back": "the accepted relations"},
+            {"tool": "sketch_add_geometry", "do": "draw web flanks and any closing arcs required by the chosen outline", "read_back": "the curve identities"},
+            {"tool": "sketch_constrain", "do": "constrain intended tangencies and endpoint connections", "read_back": "the accepted relations"},
+            {"tool": "sketch_dimension", "do": "dimension bores, bosses, spacing and required arc radii", "read_back": "the evaluated dimensions"},
+            {"tool": "sketch_get", "do": "inspect the regions to be used by the feature", "read_back": "the intended closed regions, dimensions and remaining freedom"}
+          ],
+          "bar": {
+            "measure": "the selected regions form the intended web and bores at their required positions",
+            "eyes": "the outline connects the bosses without unintended gaps or material"
+          },
+          "exemplar": {
+            "document": "bike frame",
+            "urn": "urn:adsk.wipprod:dm.lineage:ghXi2gxeQWqAdfsv8o1MOA",
+            "look_at": "ROCKER/Sketch1 - three bores, eight tangent constraints, one R70 closing arc, four dimensions",
+            "access": "Autodesk Design Samples; needs hub access, read only"
+          }
+        },
+        {
+          "id": "sketch-organic-outline",
+          "section": "sketch",
+          "title": "One controlled organic outline",
+          "scenarios": ["surfaced_product"],
+          "use_when": "a free outline needing controlled end tangency; first create its sketch and decide which parts of the shape must be editable",
+          "steps": [
+            {"tool": "sketch_add_geometry", "do": "create a control-point spline with enough controls for the shape", "read_back": "the actual degree and control polygon identities"},
+            {"tool": "sketch_add_geometry", "do": "create construction guides for the required end directions", "read_back": "the guide identities"},
+            {"tool": "sketch_constrain", "do": "connect the guide endpoints to the curve and apply the supported smoothness relations", "read_back": "the accepted relations; investigate a refusal before dependent edits"},
+            {"tool": "sketch_dimension", "do": "dimension the guides and independent control sizes", "read_back": "their evaluated values"},
+            {"tool": "sketch_dimension", "do": "add a driven check where a derived dimension matters", "read_back": "the driven value"},
+            {"tool": "sketch_get", "do": "inspect the outline and its constraints", "read_back": "the intended controls and any deliberate remaining freedom"}
+          ],
+          "bar": {
+            "measure": "dimensions and end directions meet the requirement; claim only the continuity actually measured",
+            "eyes": "the curve has the intended silhouette and no unintended kink"
+          },
+          "exemplar": {
+            "document": "Mouse ASM",
+            "urn": "urn:adsk.wipprod:dm.lineage:u9j3iHSpRTq4-_zqT1ukdw",
+            "look_at": "Mouse/Side Profile - a degree-5 spline G2-smooth to guides at 35, 40, 30 and 50 deg; Top Profile the same at degree 7",
+            "access": "Autodesk Design Samples; needs hub access, read only"
+          }
+        }
+      ]
+    },
+    {
+      "id": "model",
+      "title": "Model",
+      "use_when": "turning sketches into a part - order, carving, patterns, threads, sheet metal, frozen bodies",
+      "rules": [
+        {
+          "id": "form-fillets-shell-then-detail",
+          "section": "model",
+          "scenarios": ["configurable_template", "parametric_family", "simple_part", "surfaced_product"],
+          "when": "a moulded or cast part is built",
+          "do": "consider shaping and filleting the outer envelope before shelling, then adding interfaces; choose the order for the wall and edits you need",
+          "except": "geometry or dependencies better served by another order",
+          "prove": [{"tool": "model_measure_between", "observe": "the wall and interface dimensions after creation and a relevant size change"}]
+        },
+        {
+          "id": "carve-do-not-accrete",
+          "section": "model",
+          "scenarios": ["configurable_template", "parametric_family", "simple_part", "surfaced_product"],
+          "when": "the form is a block with a curved face or a tapered body",
+          "do": "extrude the block, loft or extrude the cutting form, split the block by it and remove the waste - the kept piece carries clean faces",
+          "except": "a form that is itself one extrude or revolve",
+          "prove": [{"tool": "model_inspect", "observe": "one body left with the volume you expect after the split"}]
+        },
+        {
+          "id": "one-half-mirror-combine",
+          "section": "model",
+          "scenarios": ["configurable_template", "fixed_mechanism", "floating_mechanism", "parametric_family", "simple_part", "surfaced_product"],
+          "when": "the part is symmetric",
+          "do": "use a mirrored half when both sides must track, combining only a single physical part; otherwise express symmetry through suitable sketch or feature relationships",
+          "except": "features whose independent requirements merely produce a symmetric shape today",
+          "prove": [{"tool": "model_measure_between", "observe": "corresponding dimensions and positions remain symmetric after an intended change"}]
+        },
+        {
+          "id": "pattern-only-identical-intent",
+          "section": "model",
+          "scenarios": ["configurable_template", "fixed_mechanism", "floating_mechanism", "parametric_family", "simple_part", "surfaced_product"],
+          "when": "the same feature repeats",
+          "do": "build one and pattern it; copies answering different requirements are modelled apart",
+          "except": "copies that merely share a shape",
+          "prove": [{"tool": "design_get", "observe": "the repeated feature's definition"}, {"tool": "model_measure_between", "observe": "member dimensions and spacing after a relevant count or size change"}]
+        },
+        {
+          "id": "let-the-process-shape-the-part",
+          "section": "model",
+          "scenarios": ["configurable_template", "fixed_mechanism", "floating_mechanism", "machining_job", "parametric_family", "simple_part", "surfaced_product"],
+          "when": "the part will be manufactured",
+          "do": "choose draft, walls, radii, holes and fit clearance from the intended process and interfaces; identify provisional values rather than borrowing sample dimensions",
+          "except": "an unsettled process, which is stated rather than assumed",
+          "prove": [{"tool": "find_geometry", "observe": "the relevant face normals, radii and interfaces against the stated process requirements"}]
+        },
+        {
+          "id": "threads-by-intent",
+          "section": "model",
+          "scenarios": ["configurable_template", "fixed_mechanism", "floating_mechanism", "machining_job", "parametric_family", "simple_part"],
+          "when": "a thread is needed",
+          "do": "create a tapped hole with model_hole(tap=...); thread an existing cylindrical face with model_thread. Request modeled=true when helical geometry is required; reserve custom helices for a nonstandard form or a demonstrated capability gap",
+          "except": "a thread represented only as an explicitly labelled envelope",
+          "prove": [{"tool": "design_get", "observe": "the Hole or Thread definition, designation and modeled state"}, {"tool": "model_measure_between", "observe": "mating dimensions of the claimed thread geometry"}]
+        },
+        {
+          "id": "sheet-metal-by-intent",
+          "section": "model",
+          "scenarios": ["configurable_template", "fixed_mechanism", "floating_mechanism", "machining_job", "parametric_family", "simple_part"],
+          "when": "the part is sheet metal",
+          "do": "read sheet_get for rules and sheet state; use sheet_create_flange for a base or edge flange, or sheet_convert for an existing uniform solid. sheet_create_flat_pattern creates a native flat, not verified development; inspect sheet_get(include=['features']) and the design_export cutting contours before fabrication",
+          "except": "a reference envelope with no fabrication claim",
+          "prove": [{"tool": "sheet_get", "observe": "the applied rule, sheet bodies and flat-pattern state"}, {"tool": "model_inspect", "observe": "the formed part's intended envelope"}]
+        },
+        {
+          "id": "components-when-the-count-is-known",
+          "section": "model",
+          "scenarios": ["configurable_template", "fixed_mechanism", "floating_mechanism", "parametric_family", "simple_part", "surfaced_product"],
+          "when": "bodies are still being carved out of one another",
+          "do": "stay in bodies until the part count settles, then promote each body to a named component before any joint",
+          "except": "a part known from the brief, which starts as its own component",
+          "prove": [{"tool": "assembly_get", "observe": "named parts, their ownership and the intended joint relationships"}, {"tool": "model_measure_between", "observe": "the intended interface positions after a relevant edit"}]
+        }
+      ],
+      "recipes": [
+        {
+          "id": "model-moulded-part",
+          "section": "model",
+          "title": "One moulded shell construction",
+          "scenarios": ["configurable_template", "parametric_family", "simple_part", "surfaced_product"],
+          "use_when": "a shell whose outer envelope is conveniently built before its wall; prepare the dimensioned sketches and choose a pull direction",
+          "steps": [
+            {"tool": "model_extrude", "do": "build the initial envelope from the prepared profile", "read_back": "its dimensions and intended body"},
+            {"tool": "model_fillet", "do": "apply envelope radii that should precede the wall", "read_back": "the radii and resulting shape"},
+            {"tool": "model_shell", "do": "open the required face and form the wall", "read_back": "the intended opening and remaining body"},
+            {"tool": "model_measure_between", "do": "measure representative wall locations", "read_back": "thickness matches the requirement"},
+            {"tool": "model_extrude", "do": "add required bosses or ribs from prepared sketches", "read_back": "the intended connections and affected bodies"},
+            {"tool": "model_draft", "do": "apply required draft with the chosen pull direction", "read_back": "the resulting face directions"},
+            {"tool": "model_hole", "do": "create the required interface holes", "read_back": "their size, position and depth"},
+            {"tool": "view_section", "do": "section a wall and boss", "read_back": "view_screenshot shows the material connections; dimensions come from the measurements"}
+          ],
+          "bar": {
+            "measure": "measured walls and interfaces meet the requirements; added bosses and ribs are accounted for",
+            "eyes": "the outside and section show the intended shell and connected details"
+          },
+          "exemplar": {
+            "document": "Basket - Part",
+            "urn": "urn:adsk.wipprod:dm.lineage:ph2BLdbPShaZLqEV3FMLRg",
+            "look_at": "rows 0-19: Extrude, Loft, Split, RemoveBody, Draft, Fillet x4, then Shell1; bosses, drafts and a second shell follow",
+            "access": "Autodesk Design Samples; needs hub access, read only"
+          }
+        },
+        {
+          "id": "model-frozen-body-with-interfaces",
+          "section": "model",
+          "title": "One imported body with added interfaces",
+          "scenarios": ["fixed_mechanism", "floating_mechanism", "machining_job", "simple_part"],
+          "use_when": "an imported part whose supplied form should remain a reference; choose its component, placement and permitted interface changes first",
+          "steps": [
+            {"tool": "model_create_component", "do": "create the receiving component", "read_back": "its identity and ownership"},
+            {"tool": "model_base_feature", "do": "open a base feature for the import", "read_back": "the active scope"},
+            {"tool": "doc_insert_import", "do": "import into that scope", "read_back": "the actual imported bodies"},
+            {"tool": "model_base_feature", "do": "close the base feature", "read_back": "the feature state"},
+            {"tool": "model_move", "do": "apply the chosen placement if needed", "read_back": "model_inspect shows the intended position and bounds"},
+            {"tool": "sketch_create", "do": "create a sketch on the intended interface support", "read_back": "its identity and frame"},
+            {"tool": "sketch_add_geometry", "do": "draw the required interface layout", "read_back": "the curve identities"},
+            {"tool": "sketch_dimension", "do": "dimension the required spacing and sizes", "read_back": "the evaluated dimensions"},
+            {"tool": "model_hole", "do": "create the specified holes", "read_back": "their actual placement, size and depth"},
+            {"tool": "model_chamfer", "do": "apply specified interface chamfers", "read_back": "the affected edges and resulting dimensions"},
+            {"tool": "model_measure_between", "do": "check the interfaces", "read_back": "the required spacing and seating relationships"}
+          ],
+          "bar": {
+            "measure": "the permitted changes meet the interface dimensions and unrelated supplied geometry is preserved",
+            "eyes": "the placed part retains its reference shape outside the intended edits"
+          },
+          "exemplar": {
+            "document": "Main Support Skeleton",
+            "urn": "urn:adsk.wipprod:dm.lineage:3QrFqp9VRYepLTttp3M1yg",
+            "look_at": "seven rows: BaseFeature1, Align1, DeleteFace2, Sketch1, Hole1, Sketch2, Hole2 on a generative outcome",
+            "access": "Autodesk Design Samples; needs hub access, read only"
+          }
+        },
+        {
+          "id": "model-parametric-family",
+          "section": "model",
+          "title": "One family using configurations",
+          "scenarios": ["configurable_template", "parametric_family"],
+          "use_when": "variants share a useful parametric definition and configurations are available; prepare the component and profile sketch first",
+          "steps": [
+            {"tool": "param_add", "do": "create independent drivers and derived relationships", "read_back": "the expressions evaluate"},
+            {"tool": "sketch_dimension", "do": "bind the intended profile dimensions to those drivers", "read_back": "the evaluated dimensions"},
+            {"tool": "model_revolve", "do": "create the revolved form from the prepared profile", "read_back": "the intended solid and dimensions"},
+            {"tool": "doc_save_as", "do": "save into the agreed destination before configuring", "read_back": "the saved document identity"},
+            {"tool": "design_configure", "do": "create the required table, columns and variant rows", "read_back": "the declared rows and their values"},
+            {"tool": "design_configure", "do": "activate another variant", "read_back": "the active row"},
+            {"tool": "model_inspect", "do": "inspect the active variant", "read_back": "body bounds; design_get with tree_bodies=true confirms solid state, and model_measure_between checks other dimensions"},
+            {"tool": "design_get", "do": "inspect dependent feature health", "read_back": "the intended features remain healthy"},
+            {"tool": "design_configure", "do": "restore the required handoff variant", "read_back": "the active row and independently checked dimensions"}
+          ],
+          "bar": {
+            "measure": "the selected variants meet their dimensions and shared interfaces; health alone is not dimensional proof",
+            "eyes": "the variants visibly express the intended differences; labels are included only if required"
+          },
+          "exemplar": {
+            "document": "Configured Dumbbell",
+            "urn": "urn:adsk.wipprod:dm.lineage:0Unl7fg2Q2upJxRN-cdSfQ",
+            "look_at": "12 parameters, urethane_coating = weight_width / 10, weight_text driving the emboss, 14 configuration rows",
+            "access": "Autodesk Design Samples, read only"
+          }
+        }
+      ]
+    },
+    {
+      "id": "surface",
+      "title": "Surface",
+      "use_when": "a shell, skin or product form that is not required to be manifold",
+      "rules": [
+        {
+          "id": "skin-first-solid-later",
+          "section": "surface",
+          "scenarios": ["surfaced_product"],
+          "when": "the outer form is the product",
+          "do": "consider surfaces when their sections and boundaries express the form well; stitch or thicken at boundaries that support the intended edits",
+          "except": "a solid or Form representation that better serves the same requirements",
+          "prove": [{"tool": "design_get", "observe": "with tree_bodies=true, the selected body is_solid after relevant edits"}, {"tool": "model_inspect", "observe": "body bounds against the intended dimensions"}]
+        },
+        {
+          "id": "extend-before-trim",
+          "section": "surface",
+          "scenarios": ["surfaced_product"],
+          "when": "one surface will trim another",
+          "do": "provide enough intersection for the intended trim and possible edits; extend only when the existing cutter does not provide it",
+          "except": "a cutter that already overhangs",
+          "prove": [{"tool": "model_inspect", "observe": "the retained body's bounds against the intended extent"}, {"tool": "find_geometry", "observe": "retained face and edge locations; preservation beyond these observations remains unverified"}, {"tool": "view_screenshot", "observe": "the retained region against the intended boundary"}]
+        },
+        {
+          "id": "blend-by-split-and-loft",
+          "section": "surface",
+          "scenarios": ["surfaced_product"],
+          "when": "two skins must meet with a smooth transition",
+          "do": "consider split-and-loft or a radius-controlled fillet; choose the construction for the required continuity and shape controls",
+          "except": "a transition with no smoothness requirement",
+          "prove": [{"tool": "model_measure_continuity", "observe": "gap, normal angle and curvature jump sampled along the seam against the required continuity"}]
+        },
+        {
+          "id": "master-skin-derived-into-parts",
+          "section": "surface",
+          "scenarios": ["surfaced_product"],
+          "when": "several parts share one outer form",
+          "do": "consider a shared master skin when several parts must follow the same form; choose same-document or derived ownership for the intended reuse and revision process",
+          "except": "independently designed forms that merely touch",
+          "prove": [{"tool": "model_measure_between", "observe": "the mating surfaces still agree after a shared-form change and update"}]
+        },
+        {
+          "id": "peel-a-solid-to-a-skin",
+          "section": "surface",
+          "scenarios": ["surfaced_product"],
+          "when": "the quickest form is a solid but only some faces are wanted",
+          "do": "delete the faces you do not want; the remaining skin is the surface to build on",
+          "except": "a solid you will keep whole",
+          "prove": [{"tool": "design_get", "observe": "the tree's body row reads is_solid false after the delete"}]
+        }
+      ],
+      "recipes": [
+        {
+          "id": "surface-swept-bottle",
+          "section": "surface",
+          "title": "One bottle skin assembled from surfaces",
+          "scenarios": ["surfaced_product"],
+          "use_when": "a changing-section container; prepare compatible body/neck profiles, rails, a crown profile and any required closure surfaces",
+          "steps": [
+            {"tool": "model_loft", "do": "loft the body skin from the prepared sections and rails with as_surface=true", "read_back": "the surface body and its intended boundaries"},
+            {"tool": "surface_revolve", "do": "form the crown from its prepared profile and axis", "read_back": "the crown surface"},
+            {"tool": "surface_extend", "do": "extend the cutter only if the intended intersection needs it", "read_back": "the resulting reach"},
+            {"tool": "surface_trim", "do": "trim to the intended meeting boundary", "read_back": "the retained regions"},
+            {"tool": "model_stitch", "do": "stitch enclosing surfaces within the permitted joining error", "read_back": "whether it closed and the free edges left; resolve missing boundaries before shelling"},
+            {"tool": "model_measure_continuity", "do": "measure any seam whose continuity is required", "read_back": "sampled gap, normal angle and curvature jump against that requirement"},
+            {"tool": "model_shell", "do": "form the required wall and mouth opening", "read_back": "the resulting body and opening"},
+            {"tool": "model_measure_between", "do": "check wall and mouth interfaces", "read_back": "the dimensions against the requirement"},
+            {"tool": "view_screenshot", "do": "inspect the form", "read_back": "the intended silhouette and visible transitions"}
+          ],
+          "bar": {
+            "measure": "the enclosing body and wall meet the chosen dimensions; claim continuity only where model_measure_continuity has measured the seam",
+            "eyes": "the skin and crown meet without an unintended visible break"
+          },
+          "exemplar": {
+            "document": "Bottle",
+            "urn": "urn:adsk.wipprod:dm.lineage:NX9msEStSlaONb6W4KI4ZA",
+            "look_at": "Sweep1 with a rail, Top_Crown on projected edges, Extend 5 mm before Trim, Stitch 0.10 mm, chord fillets, OffsetFaces -0.05 mm",
+            "access": "Autodesk Design Samples, read only"
+          }
+        },
+        {
+          "id": "surface-skin-into-parts",
+          "section": "surface",
+          "title": "One shared skin derived into parts",
+          "scenarios": ["surfaced_product"],
+          "use_when": "separate part documents must follow one master skin; prepare the master's sections/rails and each part's closing boundaries",
+          "steps": [
+            {"tool": "model_loft", "do": "create the master skin from the prepared references with as_surface=true", "read_back": "the intended surface body"},
+            {"tool": "model_mirror", "do": "mirror a half skin when this construction uses symmetry", "read_back": "the matching skin geometry"},
+            {"tool": "model_stitch", "do": "join the required skin pieces", "read_back": "the intended body and open boundaries"},
+            {"tool": "doc_save_as", "do": "save the master in the agreed destination", "read_back": "the source document identity"},
+            {"tool": "doc_insert_derive", "do": "derive the skin into each prepared part document", "read_back": "the body and source identity"},
+            {"tool": "surface_extrude", "do": "create a closing surface from the prepared boundary", "read_back": "the surface intersects the intended skin region"},
+            {"tool": "surface_fill", "do": "keep the intended enclosed cell", "read_back": "the resulting solid"},
+            {"tool": "model_shell", "do": "form the required wall", "read_back": "the wall and openings"},
+            {"tool": "model_measure_between", "do": "measure mating interfaces", "read_back": "the intended fit; revise only where its specified clearance requires it"}
+          ],
+          "bar": {
+            "measure": "parts meet their wall and interface requirements; verify shared-form changes if that dependency is claimed",
+            "eyes": "the parts assemble into the intended form with the specified interface gaps"
+          },
+          "exemplar": {
+            "document": "Mouse ASM",
+            "urn": "urn:adsk.wipprod:dm.lineage:u9j3iHSpRTq4-_zqT1ukdw",
+            "look_at": "the Mouse master's five named profiles; Base, Middle and Top each open with Context1 (derive) and BoundaryFill1",
+            "access": "Autodesk Design Samples, read only"
+          }
+        }
+      ]
+    },
+    {
+      "id": "assemble",
+      "title": "Assemble",
+      "use_when": "more than one component - how they are referenced, joined and moved",
+      "rules": [
+        {
+          "id": "one-assembly-idiom",
+          "section": "assemble",
+          "scenarios": ["fixed_mechanism", "floating_mechanism", "machining_job"],
+          "when": "defining relationships within a mechanism",
+          "do": "choose relations for its actual freedoms and reference path; avoid duplicate constraints, while allowing independently organized subassemblies to use different constructions",
+          "except": "a placement study that makes no kinematic claim",
+          "prove": [{"tool": "assembly_get", "observe": "the intended freedoms, health and component poses rather than a preferred joint count"}]
+        },
+        {
+          "id": "connected-reference-path",
+          "section": "assemble",
+          "scenarios": ["fixed_mechanism"],
+          "when": "an assembly has a fixed moving mechanism",
+          "do": "establish one intentional reference path from the grounded part; do not ground parts to hide missing joints",
+          "except": "floating or multiple independent mechanisms",
+          "prove": [{"tool": "assembly_get", "observe": "one ground_to_parent root and every joint reachable from it"}]
+        },
+        {
+          "id": "as-built-for-parts-modelled-in-place",
+          "section": "assemble",
+          "scenarios": ["fixed_mechanism", "floating_mechanism"],
+          "when": "a part was modelled against its neighbours where it sits",
+          "do": "consider as-built joints to retain a deliberate placement; choose geometric joint references where they better express how interfaces must follow edits",
+          "except": "a static placement with no required joint relationship",
+          "prove": [{"tool": "assembly_get", "observe": "the intended relative pose and motion limits"}, {"tool": "model_measure_between", "observe": "mating dimensions after relevant edits"}]
+        },
+        {
+          "id": "align-knobs-not-spacers",
+          "section": "assemble",
+          "scenarios": ["fixed_mechanism", "floating_mechanism"],
+          "when": "a joint needs a flip or an offset",
+          "do": "use the joint's align angle and align offset; do not add spacer bodies to fix a pose",
+          "except": "a real spacer part in the bill of materials",
+          "prove": [{"tool": "assembly_get", "observe": "the joint's frame sits where the offset put it, and the occurrence list holds no spacer that is not a real part"}]
+        },
+        {
+          "id": "exercise-the-mechanism",
+          "section": "assemble",
+          "scenarios": ["fixed_mechanism", "floating_mechanism"],
+          "when": "the mechanism has a driven joint",
+          "do": "drive it to home and a representative extreme; keep moving joints few, the rest rigid; link two joints with a motion link when one motion implies the other",
+          "except": "a joint with no travel of interest",
+          "prove": [{"tool": "joint_drive", "observe": "the value at each pose"}, {"tool": "assembly_inspect_interference", "observe": "overlaps at each pose, intended fit or defect"}],
+          "example": "a nut overlapping a plain shaft is a thread modelled as a cylinder"
+        },
+        {
+          "id": "fasteners-mint-parameters",
+          "section": "assemble",
+          "scenarios": ["fixed_mechanism", "floating_mechanism", "machining_job"],
+          "when": "library fasteners are inserted",
+          "do": "expect a set of adsk_ parameters per fastener and read only the authored set; name each fastener instance by its spec",
+          "except": "a design with no library parts",
+          "prove": [{"tool": "param_get", "observe": "the authored user parameters are what comes back and generated_skipped counts the adsk_ ones the fasteners minted; include_generated=true lists those"}]
+        }
+      ],
+      "recipes": [
+        {
+          "id": "assemble-part-modelled-in-place",
+          "section": "assemble",
+          "title": "One in-place part with an as-built joint",
+          "scenarios": ["fixed_mechanism", "floating_mechanism"],
+          "use_when": "a part is designed in its intended assembled pose; prepare its component/sketch and identify the actual members and required freedoms",
+          "steps": [
+            {"tool": "sketch_project", "do": "project the relevant interface geometry into the prepared sketch", "read_back": "the intended references and links"},
+            {"tool": "sketch_add_geometry", "do": "draw the chosen profile around those interfaces", "read_back": "the intended regions"},
+            {"tool": "sketch_constrain", "do": "apply the required interface and shape relations", "read_back": "the accepted relations"},
+            {"tool": "sketch_dimension", "do": "dimension the independent sizes", "read_back": "the solved dimensions"},
+            {"tool": "model_extrude", "do": "create the part at its intended thickness", "read_back": "the body and affected scope"},
+            {"tool": "joint_create_as_built", "do": "join the actual member pair with the intended freedom, without redundant bearing joints", "read_back": "the joint type and retained pose"},
+            {"tool": "joint_edit", "do": "set the required travel limits", "read_back": "the limits"},
+            {"tool": "joint_drive", "do": "exercise a representative pose", "read_back": "assembly_get shows the intended component motion"},
+            {"tool": "assembly_inspect_interference", "do": "inspect that pose", "read_back": "overlaps classified against intended fits"},
+            {"tool": "joint_drive", "do": "restore the handoff pose", "read_back": "assembly_get shows the restored position"}
+          ],
+          "bar": {
+            "measure": "the member has its intended motion and interfaces at the tested poses; untested travel remains unverified",
+            "eyes": "the part engages its interfaces and moves as intended"
+          },
+          "exemplar": {
+            "document": "bike frame",
+            "urn": "urn:adsk.wipprod:dm.lineage:ghXi2gxeQWqAdfsv8o1MOA",
+            "look_at": "rows 111-124: ROCKER sketched between bearings, three as-built joints, extrude, fillet, mirror, holes, a fourth as-built joint",
+            "access": "Autodesk Design Samples; needs hub access, read only"
+          }
+        },
+        {
+          "id": "assemble-screw-motion",
+          "section": "assemble",
+          "title": "Coupled rotation and travel on separate members",
+          "scenarios": ["fixed_mechanism", "floating_mechanism"],
+          "use_when": "distinct rotating and translating members need an ideal pitch relationship; this does not model one cap both turning and advancing",
+          "steps": [
+            {"tool": "assembly_get", "do": "identify the reference member, moving members and existing freedoms", "read_back": "distinct members with the intended placements"},
+            {"tool": "assembly_ground", "do": "anchor the chosen reference if the mechanism requires it", "read_back": "isGroundToParent confirms the chosen reference is anchored to its parent"},
+            {"tool": "joint_create_as_built", "do": "give the rotating member its required revolute relationship", "read_back": "the joint type and retained pose"},
+            {"tool": "joint_create_as_built", "do": "give the translating member its required slider relationship", "read_back": "the joint type and retained pose"},
+            {"tool": "joint_motion_link", "do": "couple the two using the intended pitch and the tool's stated ratio units", "read_back": "the actual link and ratio; assembly_get records both starting joint values and member poses"},
+            {"tool": "joint_drive", "do": "change the rotating joint from its recorded starting angle within the intended travel", "read_back": "assembly_get reports both member poses and the travel change"},
+            {"tool": "joint_drive", "do": "drive that same joint back to its starting angle", "read_back": "assembly_get confirms both members restored"}
+          ],
+          "bar": {
+            "measure": "measured rotation and translation match the declared pitch; the ideal motion link does not prove a physical drive train",
+            "eyes": "each actual member moves as specified without substituting one member for another"
+          }
+        }
+      ]
+    },
+    {
+      "id": "validate",
+      "title": "Validate",
+      "use_when": "the geometry exists and must be proved against the brief",
+      "rules": [
+        {
+          "id": "close-the-declared-interfaces",
+          "section": "validate",
+          "scenarios": ["configurable_template", "fixed_mechanism", "floating_mechanism", "imported_audit", "machining_job", "parametric_family", "simple_part", "surfaced_product"],
+          "when": "the declared interfaces are built",
+          "do": "measure each and report the number - contact where parts engage, clearance where they move",
+          "except": "an interface the brief left open",
+          "prove": [{"tool": "model_measure_between", "observe": "the distance or angle at each interface"}]
+        },
+        {
+          "id": "grade-structure-not-counts",
+          "section": "validate",
+          "scenarios": ["configurable_template", "fixed_mechanism", "floating_mechanism", "imported_audit", "machining_job", "parametric_family", "simple_part", "surfaced_product"],
+          "when": "counts and volumes look right",
+          "do": "read plane normals, axis directions and containment, then look: a flat stack passes every count while nothing nests, and a brick passes every measurement while looking nothing like the product",
+          "except": "a genuinely planar design",
+          "prove": [{"tool": "find_geometry", "observe": "face normals and linear-edge directions"}, {"tool": "view_screenshot", "observe": "the silhouette reads as the object"}]
+        },
+        {
+          "id": "measurements-test-the-brief",
+          "section": "validate",
+          "scenarios": ["configurable_template", "fixed_mechanism", "floating_mechanism", "imported_audit", "machining_job", "parametric_family", "simple_part", "surfaced_product"],
+          "when": "a measurement disagrees with the brief",
+          "do": "report the disagreement - a measurement is evidence about the artifact; intent comes from the brief",
+          "except": "a brief quoting a measured fact about existing hardware",
+          "prove": [{"tool": "model_measure_between", "observe": "the measured value beside the brief's"}]
+        }
+      ],
+      "recipes": []
+    },
+    {
+      "id": "finish",
+      "title": "Finish",
+      "use_when": "handing the work on",
+      "rules": [
+        {
+          "id": "verify-the-write",
+          "section": "finish",
+          "kind": "safety_invariant",
+          "scenarios": ["configurable_template", "fixed_mechanism", "floating_mechanism", "imported_audit", "machining_job", "parametric_family", "simple_part", "surfaced_product"],
+          "when": "a write reports success",
+          "do": "confirm the effect through a read other than the tool's claim; read a refusal's reason before retrying",
+          "except": "a deferred write, confirmed through the poller it names",
+          "prove": [{"tool": "design_get", "observe": "the affected design identity and state"}, {"tool": "model_inspect", "observe": "the changed body's bounds and volume against the expected modelling effect"}]
+        },
+        {
+          "id": "leave-the-artifact-openable",
+          "section": "finish",
+          "scenarios": ["configurable_template", "fixed_mechanism", "floating_mechanism", "imported_audit", "machining_job", "parametric_family", "simple_part", "surfaced_product"],
+          "when": "the work is handed on",
+          "do": "leave the saved state valid, name the sketches and components, look at the result, and say what you could not do",
+          "except": "a scratch document",
+          "prove": [{"tool": "doc_get", "observe": "the document's save state"}]
+        }
+      ],
+      "recipes": []
+    },
+    {
+      "id": "manufacture",
+      "title": "Manufacture",
+      "use_when": "a machining job - setups, strategy choice, what a toolpath must prove",
+      "rules": [
+        {
+          "id": "rig-is-part-of-the-job",
+          "section": "manufacture",
+          "scenarios": ["machining_job"],
+          "when": "a setup is created",
+          "do": "hold the fixture as its own components beside the part, select only the part body as the model, and take the work coordinate system from the stock; the fixture is geometry the toolpaths must avoid, not decoration",
+          "except": "a setup sheet exercise with no fixture",
+          "prove": [{"tool": "cam_get", "observe": "selected_models names the part only and the wcs origin_mode is stated"}]
+        },
+        {
+          "id": "steep-and-shallow-are-two-strategies",
+          "section": "manufacture",
+          "scenarios": ["machining_job"],
+          "when": "finishing a 3D form",
+          "do": "parallel skips steep areas by default and 3D contour skips shallow ones; machineSteepAreas and machineShallowAreas extend their coverage; consider scallop for both, choosing its stepover for the tool and required finish",
+          "except": "a flat part, where face and 2D contour suffice",
+          "prove": [{"tool": "cam_compare_operations", "observe": "the machineSteepAreas or machineShallowAreas difference in the pair"}, {"tool": "cam_get", "observe": "the coverage controls and tool carried by each operation"}, {"tool": "cam_show_toolpath", "observe": "the intended operation is shown in isolation"}, {"tool": "view_screenshot", "observe": "visible passes on the intended regions"}],
+          "example": "a stepover of a tenth of the tool is a sample setting, not a universal finish requirement"
+        },
+        {
+          "id": "pocket-or-adaptive",
+          "section": "manufacture",
+          "scenarios": ["machining_job"],
+          "when": "roughing a pocket",
+          "do": "adaptive takes deep stepdowns at a light radial load and needs no leads or compensation; 2D pocket takes shallow stepdowns with a finishing pass and cutter compensation - pick adaptive for bulk removal, pocket when the wall finish comes from the same operation",
+          "except": "a slot, which wants the slot strategy on a closed slot contour",
+          "prove": [{"tool": "cam_compare_operations", "observe": "optimalLoad and maximumStepdown on adaptive; finishing passes and compensation on pocket"}, {"tool": "cam_get", "observe": "the geometry selections carried by each operation"}]
+        },
+        {
+          "id": "geometry-selection-is-half-the-operation",
+          "section": "manufacture",
+          "scenarios": ["machining_job"],
+          "when": "two operations read as identical",
+          "do": "compare their geometry selections - chains, extension modes, stock contours, boundaries - because a parameter diff cannot see them",
+          "except": "operations that differ in parameters already",
+          "prove": [{"tool": "cam_get", "observe": "each operation's references: the chains and faces it was given"}]
+        },
+        {
+          "id": "turning-lead-out-gouges-the-remaining-stock",
+          "section": "manufacture",
+          "scenarios": ["machining_job"],
+          "when": "a turning profile finishing cycle reports 'Lead-Out has been modified due to a gouge with the remaining stock'",
+          "do": "inspect the exit move and the stock the cycle leaves; turn the lead-out off, or leave allowance where a later pass removes it; regenerate and assess the result",
+          "except": "a cycle whose exit move has to clear a face, where the lead-out is the point",
+          "prove": [{"tool": "cam_get_status", "observe": "the warning after the change and whether the result is empty"}, {"tool": "cam_show_toolpath", "observe": "the intended operation is shown in isolation"}, {"tool": "view_screenshot", "observe": "the exit path against the part and displayed stock"}],
+          "example": "measured on a turned flange: doLeadOut false, or useStockToLeave true with xStockToLeave and zStockToLeave at 0.5 mm, each cleared this warning"
+        },
+        {
+          "id": "rest-stock-is-what-the-setup-before-left",
+          "section": "manufacture",
+          "scenarios": ["machining_job"],
+          "when": "a milling setup takes stock_mode 'previous_setup' after a turning setup",
+          "do": "MEASURED on a turned flange, one whole-model adaptive with its parameters untouched: it generated EMPTY on that setup under previous_setup stock in both the 'rest' and 'setupStockSilhouette' modes, and the same operation cut 347 s the moment the setup alone was switched to a relative box. These stock extents keep the relative-box numbers and describe nothing this setup cuts, so size a clearing strategy from the preceding setup's own operations, not from these extents. An operation's OWN rest is a separate knob: defineStockBy 'rest' reads restMaterialSource 'previousOperations' - the operations before it in THIS setup, not the setup's stock mode - and with every sibling valid it computes, no 'Failed to generate rest material.' among the warnings",
+          "except": "the first setup of a job, whose stock is the billet",
+          "prove": [
+            {"tool": "cam_get", "observe": "the setup row reads stock_mode 'previous_setup' and stock_extents_describe says the box is not the stock"},
+            {"tool": "cam_get_status", "observe": "whether the clearing operation is named in empty_toolpaths - the list reports membership, never why"}
+          ]
+        }
+      ],
+      "recipes": [
+        {
+          "id": "manufacture-choose-a-strategy",
+          "section": "manufacture",
+          "title": "Choosing a strategy for a feature",
+          "scenarios": ["machining_job"],
+          "use_when": "a prepared setup and tool library need a cutting operation for a known feature; choose from available strategies",
+          "steps": [
+            {"tool": "cam_get", "do": "read available strategies and setup context", "read_back": "the allowed candidates, model, stock and frame"},
+            {"tool": "find_geometry", "do": "inspect the intended feature and access", "read_back": "its dimensions, geometry and directions"},
+            {"tool": "cam_create_operation", "do": "create a candidate with a suitable tool", "read_back": "the operation and tool it carries"},
+            {"tool": "cam_select_geometry", "do": "select the intended feature and boundary", "read_back": "the resolved selection"},
+            {"tool": "cam_generate", "do": "generate the candidate", "read_back": "the handle; poll cam_get_status to completion and inspect errors"},
+            {"tool": "cam_inspect_toolpaths", "do": "inspect validity and emptiness", "read_back": "the observed state; an empty result does not diagnose its cause"},
+            {"tool": "cam_get", "do": "read warnings, heights and the time slice", "read_back": "the height settings and motion estimates"},
+            {"tool": "cam_show_toolpath", "do": "show the candidate in isolation", "read_back": "view_screenshot supports coverage of the intended feature"},
+            {"tool": "cam_compare_operations", "do": "compare a separately prepared alternative when the trade-off remains unclear", "read_back": "setting differences, with selection and coverage checked separately"}
+          ],
+          "bar": {
+            "measure": "the operation computes and evidence supports intended coverage; unexplained emptiness or warnings remain findings",
+            "eyes": "passes reach the intended feature with the planned entry and clearance"
+          },
+          "exemplar": {
+            "document": "2D - Overview of toolpaths",
+            "urn": "urn:adsk.wipprod:dm.lineage:VJJsAJVXQmiDOFFl6-xErw",
+            "look_at": "22 operations named for their variant, '2D Contour2' beside its multiple-passes, Trimmed and Rest siblings",
+            "access": "Autodesk Design Samples; needs hub access, read only"
+          }
+        },
+        {
+          "id": "manufacture-prove-a-toolpath",
+          "section": "manufacture",
+          "title": "Checking a generated cutting operation",
+          "scenarios": ["machining_job"],
+          "use_when": "a cutting operation expected to remove stock needs review before a demonstration post; machine release requires its own process checks",
+          "steps": [
+            {"tool": "cam_get", "do": "read the operation, tool, selections, heights and stock source", "read_back": "the actual settings and any freshness limits"},
+            {"tool": "cam_inspect_toolpaths", "do": "read state and emptiness", "read_back": "the operation's computed state and whether it has a path"},
+            {"tool": "cam_get", "do": "read warnings and motion estimates", "read_back": "time and distances; nonzero time alone does not prove stock removal"},
+            {"tool": "cam_show_toolpath", "do": "show the operation alone", "read_back": "the visibility selection"},
+            {"tool": "view_screenshot", "do": "inspect it against the feature, stock and fixture", "read_back": "visible coverage and clearance; unseen collisions remain unverified"},
+            {"tool": "cam_post", "do": "post to the agreed output destination with the selected post", "read_back": "the reported file path and size, or refusal"},
+            {"tool": "cam_get", "do": "re-read operation and program state", "read_back": "the delivered scope and any outstanding warning or stale state"}
+          ],
+          "bar": {
+            "measure": "report computation, coverage evidence and output delivery separately; a nonempty file is not proof of controller suitability",
+            "eyes": "the isolated path agrees with measured feature positions and heights; disclose what the view cannot establish"
+          }
+        },
+        {
+          "id": "manufacture-radial-hole-across-the-axis",
+          "section": "manufacture",
+          "title": "Choosing a cross-hole approach",
+          "scenarios": ["machining_job"],
+          "use_when": "a known hole crosses a turned axis; decide through/blind intent, entry side, access and required depth before selecting a setup",
+          "steps": [
+            {"tool": "find_geometry", "do": "inspect the hole and available entry geometry", "read_back": "the axis, position and relevant dimensions"},
+            {"tool": "cam_get", "do": "inspect the available setup frames", "read_back": "whether an existing frame supports the intended approach"},
+            {"tool": "cam_create_setup", "do": "create a dedicated setup only if the required approach needs one", "read_back": "the intended model and setup identity"},
+            {"tool": "cam_edit_setup", "do": "bind the selected setup's orientation for that approach", "read_back": "the bindings and available frame values"},
+            {"tool": "cam_create_operation", "do": "create a drilling cycle with the appropriate tool", "read_back": "the operation and tool"},
+            {"tool": "cam_select_geometry", "do": "select the intended hole faces", "read_back": "the resolved faces"},
+            {"tool": "cam_edit_operation", "do": "set the required heights and drilling depth", "read_back": "the actual height and depth settings"},
+            {"tool": "cam_generate", "do": "generate and poll cam_get_status", "read_back": "the actual completion state and warnings; change orientation only if the evidence requires it"},
+            {"tool": "cam_show_toolpath", "do": "show the operation in isolation", "read_back": "view_screenshot shows entry and depth against the measured hole"}
+          ],
+          "bar": {
+            "measure": "the generated approach and depth agree with the intended hole; through and blind cases have different acceptance",
+            "eyes": "the drill enters from the chosen side and reaches the specified depth"
+          }
+        }
+      ]
+    }
+  ]
+}

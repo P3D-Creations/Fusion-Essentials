@@ -7,24 +7,24 @@ The server ships loopback-only and unauthenticated. Two independent opt-ins wide
 every interface, and requiring a bearer token - and every guarantee they make is here:
 
   * only the boolean True widens the bind, so no odd settings value exposes the port by accident;
-  * the Origin check is PARSED, not substring-matched, and does not relax when the bind widens
+  * the Origin check (upstream's parsed scheme+host gate) does not relax when the bind widens
     (a remote MCP client sends no Origin; a remote browser page must still be refused);
   * with a token configured, every endpoint except /health answers 401 and leaks no tool surface,
     and the comparison is constant-time.
 
-The HTTP class drives a real server on an ephemeral loopback port, because the thing worth pinning
-is what an actual client gets back - a status code and a body - not that a predicate returned False.
+The HTTP class drives the real request handler (do_GET/do_POST) in memory - unit tests may not open
+sockets - because the thing worth pinning is what a client gets back - a status code and a body -
+not that a predicate returned False.
 
 entry.py hosts the settings themselves and cannot be imported here (it needs the live Fusion add-in
 host), so its contract is checked by parsing its source, the same way test_family_gating.py does.
 """
 
+import io
 import json
 import os
 import re
 import types
-import urllib.error
-import urllib.request
 
 import pytest
 
@@ -59,32 +59,6 @@ class TestSelectBindHost:
 
 # ── the Origin gate (DNS-rebinding defense) ─────────────────────────────────────────────────────
 
-class TestOriginIsLoopback:
-    @pytest.mark.parametrize("origin", [
-        "http://127.0.0.1:27182",
-        "http://127.0.0.1",
-        "https://127.0.0.2:8080",           # the whole 127.0.0.0/8 block is loopback
-        "http://localhost:3000",
-        "http://LOCALHOST:3000",
-        "http://[::1]:27182",
-        "null",                             # a file:// page's opaque origin
-    ])
-    def test_accepts_an_origin_naming_this_machine(self, mcp, origin):
-        assert mcp.origin_is_loopback(origin) is True
-
-    @pytest.mark.parametrize("origin", [
-        "http://192.168.1.50:27182",        # a page served by another host on the LAN
-        "https://evil.example.com",
-        "http://127.0.0.1.example.com",     # LOOKALIKE: contains 127.0.0.1, resolves elsewhere
-        "http://localhost.example.com",     # LOOKALIKE: contains localhost, resolves elsewhere
-        "http://notlocalhost",
-        "",
-        None,
-    ])
-    def test_rejects_anything_else_including_lookalikes(self, mcp, origin):
-        assert mcp.origin_is_loopback(origin) is False
-
-
 def _fake_request(headers, auth_token=None):
     """The minimum of an MCPHandler instance the gate predicates read, so they can be called
     unbound without standing up a socket."""
@@ -101,9 +75,19 @@ class TestOriginGateDoesNotRelaxWithTheBind:
         assert mcp.MCPHandler._origin_ok(
             _fake_request({"Origin": "http://192.168.1.50:27182"})) is False
 
-    def test_same_machine_browser_origin_is_allowed(self, mcp):
-        assert mcp.MCPHandler._origin_ok(
-            _fake_request({"Origin": "http://127.0.0.1:27182"})) is True
+    @pytest.mark.parametrize("origin", [
+        "http://127.0.0.1:37182", "http://localhost:3000", "http://[::1]:37182"])
+    def test_same_machine_browser_origin_is_allowed(self, mcp, origin):
+        assert mcp.MCPHandler._origin_ok(_fake_request({"Origin": origin})) is True
+
+    @pytest.mark.parametrize("origin", [
+        "http://127.0.0.1.example.com",     # LOOKALIKE: contains 127.0.0.1, resolves elsewhere
+        "http://localhost.example.com",     # LOOKALIKE: contains localhost, resolves elsewhere
+        "null",                             # a sandboxed iframe's origin - refused
+        "https://evil.example.com",
+    ])
+    def test_lookalike_and_opaque_origins_are_refused_whatever_the_bind(self, mcp, origin):
+        assert mcp.MCPHandler._origin_ok(_fake_request({"Origin": origin})) is False
 
 
 # ── bearer token: the comparison ────────────────────────────────────────────────────────────────
@@ -185,38 +169,67 @@ def _tool_item(name="probe_get"):
                                          "isError": False})
 
 
+class _Exchange:
+    """One HTTP exchange driven through the REAL MCPHandler methods, in memory.
+
+    Unit tests may not open sockets (conftest's transport guard), so the handler's do_GET/do_POST
+    run unbound against this object: it carries the request (path, headers, body) and records the
+    response (status, headers, body) exactly as BaseHTTPRequestHandler would have sent them.
+    """
+
+    def __init__(self, server, auth_token, path, method, token):
+        self.mcp_server, self.auth_token, self.path = server, auth_token, path
+        body = b""
+        if method == "POST":
+            body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).encode()
+        self.headers = {"Content-Length": str(len(body)), "Content-Type": "application/json"}
+        if token is not None:
+            self.headers["Authorization"] = token
+        self.rfile, self.wfile = io.BytesIO(body), io.BytesIO()
+        self.status, self.sent_headers = None, {}
+
+    def send_response(self, code, message=None):
+        self.status = code
+
+    def send_error(self, code, message=None):
+        self.status = code
+
+    def send_header(self, name, value):
+        self.sent_headers[name] = value
+
+    def end_headers(self):
+        pass
+
+    def _origin_ok(self):
+        return True
+
+    def _send_json(self, data, status=200):
+        return MCP_HANDLER._send_json(self, data, status)
+
+
+MCP_HANDLER = None
+
+
 @pytest.fixture
 def serve(mcp):
-    """Start real servers on ephemeral loopback ports; yields a factory, stops them all after."""
-    started = []
+    """A factory for a real SimpleMCPServer (one read tool) with or without a bearer token."""
+    global MCP_HANDLER
+    MCP_HANDLER = mcp.MCPHandler
 
     def _start(auth_token=None):
-        result = mcp.start_server(mcp.HOST_LOOPBACK, 0, items=[_tool_item()],
-                                  auth_token=auth_token)
-        assert result["status"] == mcp.START_OK, result
-        started.append(result)
-        return result["http_server"].server_address[1]
+        server = mcp.SimpleMCPServer()
+        server.register(_tool_item())
+        return server, auth_token
 
-    yield _start
-    for result in started:
-        mcp.stop_server(result["http_server"], result["thread"])
+    return _start
 
 
-def _request(port, path="/mcp", token=None, method="POST"):
-    """(status, body_text) for one HTTP call, with a 4xx treated as a response rather than a raise."""
-    data = None
-    if method == "POST":
-        data = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).encode()
-    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, method=method)
-    if data is not None:
-        req.add_header("Content-Type", "application/json")
-    if token is not None:
-        req.add_header("Authorization", token)
-    try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            return resp.status, resp.read().decode()
-    except urllib.error.HTTPError as e:
-        return e.code, e.read().decode()
+def _request(served, path="/mcp", token=None, method="POST"):
+    """(status, body_text) for one exchange through the real handler."""
+    server, auth_token = served
+    exchange = _Exchange(server, auth_token, path, method, token)
+    (MCP_HANDLER.do_POST if method == "POST" else MCP_HANDLER.do_GET)(exchange)
+    return exchange.status, exchange.wfile.getvalue().decode()
 
 
 class TestBearerAuthOverHttp:
@@ -249,19 +262,29 @@ class TestBearerAuthOverHttp:
         assert "Fusion" not in body
 
     def test_tools_listing_endpoint_is_also_gated(self, serve):
-        port = serve(auth_token=TOKEN)
-        status, body = _request(port, path="/tools", method="GET")
+        served = serve(auth_token=TOKEN)
+        status, body = _request(served, path="/tools", method="GET")
         assert status == 401
         assert "probe_get" not in body
-        status, body = _request(port, path="/tools", method="GET", token=f"Bearer {TOKEN}")
+        status, body = _request(served, path="/tools", method="GET", token=f"Bearer {TOKEN}")
         assert status == 200
         assert "probe_get" in body
 
-    def test_health_stays_reachable_without_a_token(self, serve):
-        # liveness only, and the add-in's own post-start ownership probe depends on it.
+    def test_health_stays_reachable_without_a_token_but_is_lean(self, serve):
+        # Liveness for pollers - but nothing that addresses a session reaches an unauthenticated
+        # caller.
         status, body = _request(serve(auth_token=TOKEN), path="/health", method="GET")
         assert status == 200
-        assert json.loads(body)["status"] == "healthy"
+        payload = json.loads(body)
+        assert payload["status"] == "healthy"
+        assert "session_id" not in payload and "attestation" not in payload
+        assert "fusion" in payload
+
+    def test_health_with_the_token_is_the_full_row(self, serve):
+        status, body = _request(serve(auth_token=TOKEN), path="/health", method="GET",
+                                token=f"Bearer {TOKEN}")
+        assert status == 200
+        assert "session_id" in json.loads(body)
 
 
 # ── entry.py's settings contract (source-parsed; entry.py cannot be imported here) ──────────────
@@ -288,17 +311,18 @@ class TestEntrySettingsContract:
 
     def test_bind_selection_goes_through_the_tested_helper(self):
         src = _entry_source()
-        assert "mcp_server.select_bind_host(_bind_all_interfaces())" in src, (
+        assert "mcp_server.select_bind_host(_setting(_BIND_ALL_KEY, False) is True)" in src, (
             "entry.py must select its bind address through mcp_server.select_bind_host, not a "
             "hand-rolled conditional this suite cannot reach")
-        assert "mcp_server.start_server(bind_host, PORT" in src, (
+        assert "mcp_server.start_server(bind_host, port" in src, (
             "entry.py must serve on the SELECTED host, not the loopback constant")
 
-    def test_ownership_probe_targets_loopback(self):
+    def test_listener_probe_targets_loopback_and_carries_the_token(self):
         # a 0.0.0.0 bind accepts loopback connections; 0.0.0.0 is not an address to connect TO, so
-        # probing the bind address would break the self-check exactly when it matters.
-        assert "mcp_server.verify_ownership(HOST, PORT)" in _entry_source()
-        assert "HOST = mcp_server.HOST_LOOPBACK" in _entry_source()
+        # probing the bind address would break the self-check exactly when it matters. With auth
+        # on, the probe must present the token or its own server answers 401.
+        assert "mcp_server.identify_listener(HOST, port, auth_token=auth_token)" in _entry_source()
+        assert "HOST = endpoint.HOST" in _entry_source()
 
     def test_token_is_generated_by_the_server_module_and_persisted(self):
         src = _entry_source()
@@ -317,7 +341,7 @@ class TestEntrySettingsContract:
 
     def test_non_loopback_bind_warns_through_text_commands(self):
         src = _entry_source()
-        assert "status_log.network_exposed(bind_host, PORT, len(items), bool(auth_token))" in src
+        assert "status_log.network_exposed(bind_host, port, len(items), bool(auth_token))" in src
 
 
 # ── the warning lines themselves ────────────────────────────────────────────────────────────────
@@ -363,5 +387,6 @@ class TestNetworkExposureWarning:
         mcp.status_log.network_exposed("0.0.0.0", 27182, 140, True)
         mcp.status_log.auth_required("abcd... (43 chars)")
         mcp.status_log.auth_token_generated("abc123")
+        assert captured_lines, "the calls above must each write a Text Commands line"
         for line in captured_lines:
-            line.encode("ascii")
+            assert line.isascii(), line

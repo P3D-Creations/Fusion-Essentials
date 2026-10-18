@@ -84,9 +84,8 @@ def handler(query: str = "", include_kinds: bool = True) -> dict:
         kinds = _kind_matches(terms)
         result["kinds"] = kinds[:15]
         if kinds:
-            result["note"] = ("Before adding a tool input that REFERENCES existing geometry/profile/"
-                              "body/etc., use one of these _inputs.py kinds (extend the kind if it's "
-                              "close); don't hand-roll a name/index. See CLAUDE.md 'Input kinds'.")
+            result["note"] = ("Kinds describe the references accepted by tool inputs. Use the "
+                              "selected tool's schema to choose a handle, name or index.")
     if not tools and not result.get("kinds"):
         result["note"] = ("No tool or input-kind matched. Try broader/different keywords, or see "
                           "sys_capability_map for the family overview (breadth) to pick a branch to search.")
@@ -94,21 +93,16 @@ def handler(query: str = "", include_kinds: bool = True) -> dict:
 
 
 TOOL_DESCRIPTION = (
-    "SEARCH this server's own tools + the typed input-kinds (in _inputs.py) by keyword - to find "
-    "what ALREADY EXISTS before building or hand-rolling it. 'query' matches tool names/descriptions/"
-    "input names and kind names/docs (e.g. 'profile', 'cam geometry', 'reference a body'). Returns "
-    "ranked tools (name + inputs + one-line summary) and matching input-kinds. LIVE (reads the "
-    "registry each call, never stale). Use it before adding a tool or a name/index input - there's "
-    "usually already a tool or a ProfileRef/BodyRef/GeometryHandle kind for it. For the BREADTH view "
-    "(what families exist) see sys_capability_map. Read-only."
+    "Search this server's tools by keyword when you don't know the name; "
+    "sys_capability_map lists the families."
 )
 
 tool = (
     Tool.create_simple(name="sys_find_tool", description=TOOL_DESCRIPTION)
     .add_input_property("query", {"type": "string",
-            "description": "Keywords to match tool names/descriptions/inputs + input-kind names/docs."})
+            "description": "Keywords matched against tool names, descriptions and inputs."})
     .add_input_property("include_kinds", {"type": "boolean",
-            "description": "Also search the _inputs.py input-kinds (default true)."})
+            "description": "Also search the input kinds."})
     .strict_schema()
 )
 item = Item.create_tool_item(tool=tool, write="read", handler=handler, run_on_main_thread=False)

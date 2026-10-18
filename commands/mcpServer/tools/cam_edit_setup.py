@@ -5,17 +5,25 @@
 model/fixture/stock body collections. Parameters are validated before any is applied, so a typo
 can't half-edit the setup."""
 
+import json
+
 import adsk.core
 import adsk.cam
 
 from ..mcp_primitives.tool import Tool
-from ..mcp_primitives.item import Item
+from ..mcp_primitives.item import Item, Verification
 from ..mcp_primitives.registry import register
-from ._common import ok, error, safe
-from ._cam_common import get_cam, find_setup, expression_error
+from ._common import apply_rename, named_with_remainder, ok, error, read_flag, safe
+# The machine catalog read + the by-name machine resolver are the shared CAM substrate's (one home,
+# so cam_get's catalog, this assignment and cam_create_machine's reachability gate cannot drift).
+from ._cam_common import (STOCK_MODES, get_cam, enumeration_remedy, expression_error,
+                          machine_catalog, machine_label, matched_quoting, parse_parameters,
+                          resolve_cam_node, resolve_machine, resolve_print_setting, setup_nodes,
+                          is_additive_setup, stock_mode_member,
+                          stock_mode_name, unquote_expression)
+from .cam_create_setup import setup_name_clash
+from . import _cam_additive
 from . import _inputs
-# Reuse the operation editor's parameter-parsing engine (single source of truth for {name:expr} / string).
-from .cam_edit_operation import _parse_parameters
 
 app = adsk.core.Application.get()
 
@@ -31,152 +39,130 @@ _BODY_COLLECTIONS = {
 # (Setup.models/fixtures/stockSolids accept Occurrence, BRepBody, or MeshBody).
 _TARGETS = _inputs.TargetRefList("bodies", required=False)
 
-# WCS geometry-binding: each key drives one CadObjectParameterValue plus the choice-mode it needs. A
-# selected entity means the WCS follows that geometry, so a design edit that moves it invalidates the
-# ops (the associativity the shop-template vision needs). {key: (mode_param, mode_value, cad_param,
-# handle-requirement)}. origin accepts any point-ish geometry; the axes want a face (normal) or edge.
+_PARAM_READ = "cam_get(include=['parameters'], setup=...)"
+
+# The stock the setup machines from: Setup.stockMode is the knob this input assigns.
+_STOCK_MODE = _inputs.Choice("stock_mode", options=list(STOCK_MODES), required=False)
+
+# The mode that takes the stock a PRECEDING setup left behind - so the first setup in cam.setups
+# has none to take.
+_PREVIOUS_SETUP = "previous_setup"
+
+
+def _resolve_setup(cam, name):
+    """(the resolved setup node, the cam.setups walk it was resolved IN, refusal) - one walk, so a
+    caller can take the node's position in it. resolve_cam_node also answers the '<name>#<n>'
+    address its own ambiguity refusal hands out, which is how one of two setups sharing a name is
+    reached at all."""
+    nodes = setup_nodes(cam)
+    node, err = resolve_cam_node(cam, name, kinds=("setup",), label="setup", nodes=nodes)
+    return node, nodes, err
+
+
+def _preceding_setup(node, nodes):
+    """(the name of the setup before `node`, None), or (None, refusal) where it is the FIRST. The
+    position is the node's own index in the walk it was RESOLVED in - the same objects, so an
+    ordinal address reaches its own predecessor and not another setup's."""
+    at = next((i for i, n in enumerate(nodes) if n is node), None)
+    if at is None:
+        return None, None
+    if at == 0:
+        listed = [n.name or "(unnamed)" for n in nodes]
+        return None, (f"'{listed[0]}' is the first setup - previous_setup stock needs a setup "
+                      f"before it, and nothing was written. The order is: "
+                      f"{named_with_remainder(listed)}.")
+    return nodes[at - 1].name, None
+
+
+# The setup's job-type row. MEASURED: assigning a mill-turn machine to a MILLING setup left
+# job_type 'turning' and Setup.operationType 1 with nothing said, and writing the row back restored
+# it with the machine kept and the existing toolpath still valid.
+_JOB_TYPE_PARAM = "job_type"
+
+
+def _job_type_reading(target):
+    """(the raw job_type expression, Setup.operationType) as the setup reads them now - the
+    expression is None where the setup carries no such row."""
+    p = safe(lambda: target.parameters.itemByName(_JOB_TYPE_PARAM))
+    return (safe(lambda: p.expression) if p is not None else None,
+            safe(lambda: target.operationType))
+
+
+def _keep_job_type(target, before, label):
+    """Put the job-type row back where a machine assignment moved it: (the reading, None) when it
+    moved and the restore read back, (None, None) when it did not move, (None, refusal) when the
+    restore did not take - `label` names the machine that moved it."""
+    expr, _was_type = before
+    moved_expr, moved_type = _job_type_reading(target)
+    if expr is None or moved_expr == expr:
+        return None, None
+    p = safe(lambda: target.parameters.itemByName(_JOB_TYPE_PARAM))
+    refused = ""
+    if p is not None:
+        try:
+            p.expression = expr                  # MUTATION - the row the caller never asked to move
+        except Exception as e:
+            refused = f" ({e})"
+    now_expr, now_type = _job_type_reading(target)
+    if now_expr != expr:
+        return None, (f"Machine '{label}' landed on setup '{safe(lambda: target.name)}' and moved "
+                      f"its job_type to '{unquote_expression(moved_expr)}' (Setup.operationType "
+                      f"{moved_type}); putting it back did not take{refused}. Set it with "
+                      f"cam_edit_setup(parameters={{'job_type': \"{expr}\"}}), or assign a machine "
+                      "of this setup's own kind. Nothing in this call was rolled back.")
+    return {"job_type": unquote_expression(expr), "operation_type": now_type,
+            "machine_set_it_to": unquote_expression(moved_expr),
+            "machine_operation_type": moved_type}, None
+
+
+# WCS geometry-binding, {key: (mode_param, mode_value, cad_param, handle-requirement)}: each key
+# drives one CadObjectParameterValue plus the choice-mode it needs. A bound WCS follows that
+# geometry, so a design edit moving it invalidates the ops.
 _WCS_BINDINGS = {
     "origin":  ("wcs_origin_mode",      "'point'",  "wcs_origin_point",         "any"),
     "z_axis":  ("wcs_orientation_mode", "'axesZX'", "wcs_orientation_axisZ",    "any"),
     "x_axis":  ("wcs_orientation_mode", "'axesZX'", "wcs_orientation_axisX",    "any"),
 }
-# origin resolves through a single-handle kind; the axes too. One handle each. A WCS value may ALSO be a
-# JOINT ORIGIN - the self-centering frame a template ships for exactly this (bind the WCS to it so it
-# re-centres when stock size changes) - by the handle assembly_get(include=['joint_origins']) mints OR by
-# name. JointOriginRef recognises both (and refuses an ambiguous name).
+# One handle each. A WCS value may also be a JOINT ORIGIN, by the handle
+# assembly_get(include=['joint_origins']) mints or by name - JointOriginRef recognises both.
 _WCS_HANDLE = _inputs.GeometryHandle("wcs_handle", require="any")
 _WCS_JO = _inputs.JointOriginRef("wcs_jo")
 
-# Non-network machine library locations searched for a machine by vendor/model (Fusion360 = the
-# bundled sample machines; Local = the user's saved ones). The cloud/network locations are skipped so
-# a headless assignment never blocks on a fetch.
-_MACHINE_LOCATIONS = ("LocalLibraryLocation", "Fusion360LibraryLocation")
+
+# Said only where two listed rows read one 'name'. description_shared is two DIFFERENT machines, so
+# their 'vendor|model' tells them apart; name_in_both_locations is ONE machine in two libraries,
+# which nothing tells apart - so each flag earns its own sentence.
+_SHARED_NAME_NOTE = (
+    " description_shared: another listed row reads that 'name' - pass its 'vendor|model'.")
+_BOTH_LOCATIONS_NOTE = (
+    " name_in_both_locations: both libraries hold it; an assignment reaches the local one.")
+_CAPPED_NOTE = (
+    " The listing was CAPPED - both flags read the listed rows only; raise max_results or narrow "
+    "by vendor.")
 
 
 def _object_collection():
     return adsk.core.ObjectCollection.create()
 
 
-def _machine_label(m):
-    """Readable machine label: .description, else 'vendor model'. adsk.cam.Machine has no .name."""
-    if not m:
-        return None
-    desc = safe(lambda: m.description)
-    if desc:
-        return desc
-    label = ((safe(lambda: m.vendor) or "") + " " + (safe(lambda: m.model) or "")).strip()
-    return label or "(unnamed machine)"
-
-
-def _machine_ident(m):
-    """(label, vendor, model) for a Machine - label is the readable name (description or 'vendor model')."""
-    return _machine_label(m), (safe(lambda: m.vendor) or ""), (safe(lambda: m.model) or "")
-
-
-def _query_machines(lib, vendor, model):
-    """Run the machine-library query for (vendor, model) across the Local + bundled Fusion360 locations,
-    deduped by label. Returns a list of (machine, label, vendor, model); the FIRST location that yields
-    any match wins (Local before Fusion360)."""
-    found, labels = [], set()
-    for loc_name in _MACHINE_LOCATIONS:
-        loc = getattr(adsk.cam.LibraryLocations, loc_name, None)
-        if loc is None:
-            continue
-        try:
-            matches = lib.createQuery(loc, vendor, model).execute() or []
-        except Exception:
-            continue
-        for m in matches:
-            label, v, mo = _machine_ident(m)
-            if label in labels:       # dedupe identical machines that appear in more than one location
-                continue
-            labels.add(label)
-            found.append((m, label, v, mo))
-        if found:
-            break                     # prefer the first location that yields any match
-    return found
-
-
-def _exact_machine(cands, machine, vendor, model):
-    """Exact-match, MOST-SPECIFIC first: a unique full-LABEL match wins over a unique 'vendor model'
-    match, which wins over a unique model match. Prioritizing the label is what makes same-model
-    variants selectable - a Haas library ships three machines that all report vendor|model 'HAAS|VF-2'
-    and differ ONLY by description ('Haas VF-2', 'Haas VF-2 with TRT100', ...), so matching the model
-    alone can't pick one, but the exact description can. Returns the single candidate at the first
-    priority yielding exactly one hit, else None (still ambiguous)."""
-    ml = (model or "").strip().lower()
-    ven = (vendor or "").strip().lower()
-    full = (machine or "").strip().lower()
-
-    def _unique(pred):
-        hits, seen = [], set()
-        for tup in cands:
-            _m, label, v, mo = tup
-            if pred(label, v, mo):
-                key = (label or "").lower()
-                if key not in seen:
-                    seen.add(key)
-                    hits.append(tup)
-        return hits[0] if len(hits) == 1 else None
-
-    return (_unique(lambda label, v, mo: (label or "").lower() == full)                       # label
-            or _unique(lambda label, v, mo: ((v or "") + " " + (mo or "")).strip().lower() == full)  # vendor model
-            or _unique(lambda label, v, mo: bool(ml) and (mo or "").lower() == ml             # model (+vendor)
-                       and (not ven or (v or "").lower() == ven)))
-
-
-def _resolve_machine(machine):
-    """Resolve a 'machine' string (vendor|model, vendor/model, a bare model, or a full description) to a
-    single Machine. Returns (machine, label, None), or (None, None, error) when nothing matches or the
-    match is ambiguous - it refuses to guess. Exact match (LABEL first) beats a shared prefix."""
-    machine = (machine or "").strip()
-    sep = "|" if "|" in machine else ("/" if "/" in machine else "")
-    if sep:
-        vendor, model = (p.strip() for p in machine.split(sep, 1))
-    else:
-        vendor, model = "", machine
-    try:
-        lib = adsk.cam.CAMManager.get().libraryManager.machineLibrary
-    except Exception as e:
-        return None, None, f"Could not access the machine library: {e}"
-
-    cands = _query_machines(lib, vendor, model)
-    # WIDEN when the model as given matches nothing: the library query prefix-matches the MODEL field,
-    # but a variant's distinguishing text ('Haas VF-2 with TRT100') lives in its DESCRIPTION, and callers
-    # pass the label they SEE ('Haas VF-2', 'Haas|Haas VF-2'). Recover a (vendor, broad-model-token) to
-    # fetch the candidate POOL, then LABEL-match it below.
-    if not cands:
-        v2, broad = vendor, model
-        if vendor and model.lower().startswith(vendor.lower() + " "):
-            broad = model[len(vendor):].strip()               # 'Haas|Haas VF-2' -> model 'VF-2'
-        elif not vendor and " " in machine:
-            v2, broad = machine.split(" ", 1)                 # bare 'Haas VF-2...' -> vendor 'Haas'
-        broad = broad.split(" ", 1)[0].strip() if broad else broad   # first model token ('VF-2')
-        v2 = v2.strip()
-        if (v2, broad) != (vendor, model) and (v2 or broad):
-            widened = _query_machines(lib, v2, broad)
-            if widened:
-                cands, vendor, model = widened, v2, broad
-
-    if not cands:
-        return None, None, (f"No machine matches '{machine}' (vendor='{vendor}', model='{model}') in the "
-                            "Local or Fusion360 machine libraries. Use the machine name (its description) "
-                            "you see in the Manufacture machine library.")
-    # EXACT match wins BEFORE refusing ambiguity (the house rule).
-    exact = _exact_machine(cands, machine, vendor, model)
-    if exact is not None:
-        return exact[0], exact[1], None
-    if len(cands) > 1:
-        # List the distinct LABELS (descriptions) - the selectable key, since same-model variants share
-        # vendor|model. The agent passes one of these exact names back to pick a specific variant.
-        labels, seen = [], set()
-        for (_m, lab, _v, _mo) in cands:
-            if lab and lab.lower() not in seen:
-                seen.add(lab.lower())
-                labels.append(lab)
-        return None, None, (f"Ambiguous machine '{machine}' - {len(labels)} matches: "
-                            f"{', '.join(labels[:8])}. Pass one of these exact names.")
-    return cands[0][0], cands[0][1], None
+def read_machines(vendor: str = "", machine_type: str = "", max_results: int = 100):
+    """The wire wrapper over _cam_common.machine_catalog: every machine in the Local + Fusion360
+    locations, filtered by vendor and/or machine_type. Read-only; cam_get(include=['machines']) is
+    the wire surface."""
+    rows, truncated, err = machine_catalog(vendor, machine_type, max_results)
+    if err:
+        return error(err)
+    note = ("Pass a row's exact 'name' to cam_edit_setup(machine=...); machine_type='milling' "
+            "narrows past the additive printers.")
+    if any(r.get("description_shared") for r in rows):
+        note += _SHARED_NAME_NOTE
+    if any(r.get("name_in_both_locations") for r in rows):
+        note += _BOTH_LOCATIONS_NOTE
+    if truncated:
+        # Both flags are computed over the LISTED rows, so a twin past the cap carries no mark at
+        # all - said here rather than left to read as 'no collisions'.
+        note += _CAPPED_NOTE
+    return ok({"machines": rows, "count": len(rows), "truncated": truncated, "note": note})
 
 
 def _resolve_bodies(names):
@@ -215,9 +201,17 @@ def _resolve_wcs(wcs):
     for key, value in wcs.items():
         if value in (None, "", []):
             continue
-        ent, _is_jo, err = _resolve_wcs_value(value)
+        ent, is_jo, err = _resolve_wcs_value(value)
         if err:
             return None, f"wcs.{key}: {err}"
+        # The platform ACCEPTS a Joint Origin for the ORIGIN binding but throws
+        # InternalValidationError binding one to an AXIS (verified live) - refuse with the
+        # working recipe instead of surfacing the raw platform error.
+        if is_jo and key != "origin":
+            return None, (f"wcs.{key}: a Joint Origin can bind the WCS ORIGIN only - the platform "
+                          "rejects one as an axis. Bind z_axis/x_axis to a face (its normal) or a "
+                          "straight edge via a find_geometry handle; to center a WCS on a Joint "
+                          "Origin, pass it as wcs.origin.")
         resolved[key] = ent
     return resolved, None
 
@@ -239,16 +233,70 @@ def _bind_cad_param(setup, cad_param_name, entity):
     return (len(list(after)) if after else 0), None
 
 
+def _edit_state(target, parameters, collections, machine, wcs, mode=False):
+    """Read the requested setup fields without turning unread values into unchanged state."""
+    # A stockMode write also rewrites the job_stockMode expression.
+    names = list(dict.fromkeys(list(parameters) + [_WCS_BINDINGS[k][0] for k in wcs]
+                               + (["job_stockMode"] if mode else [])))
+    state = {"setup": safe(lambda: target.name),
+             "stock_mode": stock_mode_name(safe(lambda: target.stockMode)),
+             "parameters": {name: safe(lambda name=name: target.parameters.itemByName(name).expression)
+                            for name in names}}
+    for arg in collections:
+        state[arg + "_count"] = safe(lambda arg=arg: getattr(target, _BODY_COLLECTIONS[arg][0]).count)
+    if "fixtures" in collections:
+        state["fixtures_enabled"] = read_flag(lambda: target.fixtureEnabled)
+    if machine:
+        state["machine"] = machine_label(safe(lambda: target.machine))
+        state["job_type"] = _job_type_reading(target)
+    if wcs:
+        state["wcs_bound_counts"] = {key: safe(lambda key=key: len(list(
+            target.parameters.itemByName(_WCS_BINDINGS[key][2]).value.value))) for key in wcs}
+    return state
+
+
+def _moved_clause(before, now):
+    """The sentence naming each field that moved from, or did not read like, its pre-call value."""
+    moved, unread = [], []
+
+    def visit(label, was, cur):
+        if isinstance(was, dict) or isinstance(cur, dict):
+            for key in dict.fromkeys(list(was or {}) + list(cur or {})):
+                visit(key, (was or {}).get(key), (cur or {}).get(key))
+        elif cur is None:
+            unread.append(label)
+        elif cur != was:
+            moved.append(f"{label} reads {cur!r} (was {'unread' if was is None else repr(was)})")
+
+    for key in now:
+        if key != "setup":
+            visit(key, before.get(key), now.get(key))
+    if not moved and not unread:
+        return "Observed setup fields match their pre-call values."
+    text = ("Still changed after this failure: " + "; ".join(moved) + ".") if moved else ""
+    if unread:
+        text += (" " if text else "") + "Unread after this failure: " + ", ".join(unread) + "."
+    return text
+
+
 def handler(setup: str = "", parameters=None, models=None, fixtures=None, stock=None,
-            machine: str = "", wcs=None) -> dict:
+            machine: str = "", machine_strip_simulation: bool = False, wcs=None,
+            rename: str = "", stock_mode: str = "", print_setting: str = "",
+            print_setting_description: str = "") -> dict:
     """See TOOL_DESCRIPTION."""
     if not (setup or "").strip():
         return error("Provide 'setup' - the CAM setup name (see cam_get).")
 
+    for field, value in (("models", models), ("fixtures", fixtures), ("stock", stock)):
+        if value == []:
+            return error(f"'{field}' cannot be an empty list - clearing that setup selection is "
+                         "unsupported by this tool. Omit the field to leave it unchanged, or pass "
+                         "one or more bodies or occurrences to replace it.")
+
     # parse parameters (may be empty)
     wanted = {}
     if parameters not in (None, "", {}):
-        wanted, perr = _parse_parameters(parameters)
+        wanted, perr = parse_parameters(parameters)
         if perr:
             return error(perr)
 
@@ -256,19 +304,44 @@ def handler(setup: str = "", parameters=None, models=None, fixtures=None, stock=
                  if v not in (None, "", [])}
     want_machine = (machine or "").strip()
     want_wcs = wcs not in (None, "", {}, [])
+    want_rename = (rename or "").strip()
+    want_setting = (print_setting or "").strip()
+    if (print_setting_description or "").strip() and not want_setting:
+        return error("'print_setting_description' qualifies 'print_setting'; pass both or neither.")
 
-    if not wanted and not body_args and not want_machine and not want_wcs:
+    want_stock_mode = None
+    if (stock_mode or "").strip():
+        want_stock_mode, merr = _STOCK_MODE.resolve(stock_mode)
+        if merr:
+            return error(merr)
+        # The 'stock' arm below switches the setup to SolidStock to hold the bodies it is handed,
+        # so a mode asked for in the same call would decide the setup's stock twice.
+        if "stock" in body_args:
+            return error(f"'stock_mode={want_stock_mode}' and a 'stock' body list in one call set "
+                         "the setup's stock two ways - 'stock' is the from-solid mode with its "
+                         "bodies. Pass one or the other.")
+
+    if not (wanted or body_args or want_machine or want_wcs or want_rename or want_stock_mode
+            or want_setting):
         return error("Nothing to do. Provide 'parameters' {name: expression}, "
-                     "'models'/'fixtures'/'stock' body lists, a 'machine', and/or a 'wcs' binding.")
+                     "'models'/'fixtures'/'stock' body lists, a 'machine', a 'stock_mode', "
+                     "a 'wcs' binding, a 'print_setting', and/or 'rename'.")
 
     cam, cerr = get_cam()
     if cerr:
         return error(cerr)
-    target, available = find_setup(cam, setup)
-    if not target:
-        return error(f"No setup named '{setup}'. Setups: {', '.join(str(n) for n in available)}.")
+    # The resolver's own refusal is returned verbatim: it is the one place that knows whether the
+    # name was ABSENT or AMBIGUOUS, and only it can say which. Its walk is kept: an order-sensitive
+    # mode below needs the resolved setup's POSITION in the list it was matched against.
+    node, setup_row, serr = _resolve_setup(cam, setup)
+    if not node:
+        return error(serr)
+    target = node.obj
 
-    # ── validate EVERYTHING before applying anything (no half-edited setup) ──
+    if want_rename:
+        clash = setup_name_clash(cam, want_rename, safe(lambda: target.name) or setup)
+        if clash:
+            return error(clash)
     sp = safe(lambda: target.parameters)
     resolved_params = {}
     missing = []
@@ -289,50 +362,161 @@ def handler(setup: str = "", parameters=None, models=None, fixtures=None, stock=
             return error(f"{arg}: {berr}")
         resolved_bodies[arg] = bodies
 
-    resolved_machine = None
-    if want_machine:
-        m_obj, m_label, m_err = _resolve_machine(want_machine)
-        if m_err:
-            return error(m_err)
-        resolved_machine = (m_obj, m_label)
-
     resolved_wcs = {}
     if want_wcs:
         resolved_wcs, werr = _resolve_wcs(wcs)
         if werr:
             return error(werr)
 
-    # ── apply parameters first (before bodies/machine/wcs, so a rollback here leaves the setup as found) ──
+    resolved_machine = None
+    if want_machine:
+        m_obj, m_label, m_err = resolve_machine(want_machine)
+        if m_err:
+            return error(m_err)
+        resolved_machine = (m_obj, m_label)
+
+    resolved_setting = None
+    if want_setting:
+        if not is_additive_setup(target):
+            return error(f"'print_setting' applies to an additive setup; '{setup}' is not one.")
+        s_obj, s_name, s_err = resolve_print_setting(want_setting, print_setting_description)
+        if s_err:
+            return error(s_err)
+        # judged against the machine the setup will hold once this call's own 'machine' has landed
+        for_machine = resolved_machine[0] if resolved_machine else safe(lambda: target.machine)
+        fits = _cam_additive.setting_fits(s_obj, for_machine)
+        if fits is not True:
+            return error(_cam_additive.unfit_refusal(
+                s_name, resolved_machine[1] if resolved_machine else machine_label(for_machine), fits))
+        resolved_setting = (s_obj, s_name)
+
+    mode_write = want_stock_mode is not None
+    before_state = _edit_state(target, wanted, resolved_bodies, want_machine, resolved_wcs,
+                               mode=mode_write)
+
+    def failed(message):
+        observed = {"before": before_state,
+                    "now": _edit_state(target, wanted, resolved_bodies, want_machine, resolved_wcs,
+                                       mode=mode_write)}
+        outcome = _moved_clause(before_state, observed["now"])
+        return error(message + " " + outcome + " Observed setup state: "
+                     + json.dumps(observed) + ". Null fields are unread. Re-read with "
+                     "cam_get(include=['setups','parameters'], setup=...).")
+
+    # stock_mode can UNLOCK another wanted parameter (job_continueMachining reads isEditable False
+    # until 'previous_setup' lands) - applied and verified FIRST, so the lock check below sees the
+    # post-mode state instead of forcing a caller into two calls.
+    predecessor = None
+    stock_mode_applied = None
+    if want_stock_mode == _PREVIOUS_SETUP:
+        predecessor, pserr = _preceding_setup(node, setup_row)
+        if pserr:
+            return error(pserr)
+    if want_stock_mode is not None:
+        member = stock_mode_member(want_stock_mode)
+        if member is None:
+            return error(f"This Fusion build's SetupStockModes carries no "
+                         f"'{STOCK_MODES[want_stock_mode]}' member, so 'stock_mode="
+                         f"{want_stock_mode}' cannot be assigned. Pick another mode.")
+        was_stock_mode = stock_mode_name(safe(lambda: target.stockMode))
+        try:
+            target.stockMode = member
+        except Exception as e:
+            return failed(f"Could not set stock_mode='{want_stock_mode}' on setup '{setup}': {e}.")
+        applied_mode = stock_mode_name(safe(lambda: target.stockMode))
+        if applied_mode != want_stock_mode:
+            return failed(f"Stock mode did not take on setup '{setup}': set '{want_stock_mode}' but "
+                         f"Setup.stockMode now reads '{applied_mode}'.")
+        stock_mode_applied = {"stock_mode_set": applied_mode, "was_stock_mode": was_stock_mode}
+
+    # A parameter reading isEditable False takes the assignment without raising and keeps the
+    # expression it held (measured: 274 of a setup's 304 read False), so refuse before any write.
+    # read_flag, not safe(..., True): a flag that reads None did not answer, and cannot refuse.
+    locked = [name for name, p in resolved_params.items()
+              if read_flag(lambda p=p: p.isEditable) is False]
+    if locked:
+        hint = ("" if not stock_mode_applied else
+                f" 'stock_mode' already landed on '{stock_mode_applied['stock_mode_set']}' in this "
+                "call; nothing else was applied.")
+        return error(f"Setup '{setup}' does not accept a write to: {', '.join(locked)} "
+                     "(isEditable reads False on each)." + (hint or " Nothing was applied.") +
+                     " A setup exposes many parameters it takes no write to; set one it does - "
+                     "cam_get(include=['parameters'], setup=...) marks each refusing row "
+                     "editable false.")
+
+    # Parameters precede collections, machine assignment and WCS bindings.
     changed = []
     eval_failures = []
+    no_takes = []
+    unreadable = []
+    written_of = {}
     for name, expr in wanted.items():
         p = resolved_params[name]
         before = safe(lambda p=p: p.expression)
+        # A parameter already holding a QUOTED expression stores a string, and Fusion refuses the
+        # bare spelling ('3 : Invalid enumeration value.'), so the request is wrapped to match.
+        written, quoted = matched_quoting(before, expr)
+        written_of[name] = written
         try:
-            p.expression = str(expr)
+            p.expression = written
         except Exception as e:
-            return error(f"Could not set '{name}' = '{expr}' on setup '{setup}': {e}. "
-                         f"(Already applied: {', '.join(c['name'] for c in changed) or 'none'}.)")
+            return failed(f"Could not set '{name}' = '{expr}' on setup '{setup}': {e}. "
+                         + enumeration_remedy(str(e), written, _PARAM_READ))
         # Read the expression BACK for its evaluation state: the platform stores an unresolvable
         # expression silently (edited==true, .expression echoes the text) - only .error exposes it.
         eval_err, eval_warn = expression_error(p)
-        rec = {"name": name, "before": before, "after": safe(lambda p=p: p.expression)}
+        after = safe(lambda p=p: p.expression)
+        rec = {"name": name, "before": before, "after": after}
+        if quoted:
+            rec["quoted"] = True            # absent = the request was written as it was sent
         if eval_warn:
             rec["warning"] = eval_warn
         changed.append(rec)
-        if eval_err:
+        if after is None:
+            unreadable.append((name, str(expr)))
+        elif eval_err:
             eval_failures.append((name, str(expr), eval_err))
+        elif unquote_expression(after) != unquote_expression(written):
+            # A numeric parameter reads its expression back as written, while a STRING parameter
+            # (a setup carries those too) stores it single-quoted - so both sides go through the
+            # shared codec rather than comparing bytes.
+            no_takes.append((name, str(expr), after))
 
-    # A stored-but-unevaluated expression is a swallowed no-op the platform reports as success. Roll
-    # EVERY parameter we set back to its prior expression - nothing else is touched yet - and fail,
-    # naming each offending value and Fusion's own reason, so the setup is left exactly as found.
-    if eval_failures:
+    # Failed expression verification attempts to restore each prior readable expression.
+    if eval_failures or no_takes or unreadable:
         for rec in changed:
-            safe(lambda rec=rec: setattr(resolved_params[rec["name"]], "expression", rec["before"]))
-        detail = "; ".join(f"'{n}' = '{e}' ({why})" for n, e, why in eval_failures)
-        return error(f"Setup '{setup}': expression did not evaluate - {detail}. Rolled back all "
-                     f"{len(changed)} parameter(s); no change was applied. (A CAM stock/setup expression "
-                     "must reference existing parameters and resolve to a value - check names and units.)")
+            if rec["before"] is not None:
+                try:
+                    resolved_params[rec["name"]].expression = rec["before"]
+                except Exception:
+                    pass
+        unconfirmed = [rec["name"] for rec in changed if rec["before"] is None or
+                       safe(lambda rec=rec: resolved_params[rec["name"]].expression) != rec["before"]]
+        parts = []
+        if eval_failures:
+            detail = "; ".join(f"'{n}' = '{e}' ({why})" for n, e, why in eval_failures)
+            parts.append(f"expression did not evaluate - {detail}")
+        if no_takes:
+            detail = "; ".join(f"'{n}' = '{e}' (it reads back '{a}')" for n, e, a in no_takes)
+            parts.append(f"the assignment did not take - {detail}")
+        if unreadable:
+            detail = "; ".join(f"'{n}' = '{e}'" for n, e in unreadable)
+            parts.append("the expression cannot be read back, so the change is UNCONFIRMED - "
+                         + detail)
+        if eval_failures:
+            remedy = ("(A CAM stock/setup expression must reference existing parameters and "
+                      "resolve to a value - check names and units.)")
+            remedy += next((c for c in (enumeration_remedy(why, written_of[n], _PARAM_READ)
+                                        for n, _e, why in eval_failures) if c), "")
+        elif no_takes:
+            remedy = ("(Every row in this call passed the isEditable check, so a locked parameter "
+                      "is not the reason - re-read the setup with cam_get(include=['parameters'], "
+                      "setup=...).)")
+        else:
+            remedy = "(Re-read the setup with cam_get(include=['parameters'], setup=...).)"
+        restored = (f"Parameter restoration is UNCONFIRMED for: {', '.join(unconfirmed)}."
+                    if unconfirmed else f"Rolled back all {len(changed)} parameter(s).")
+        return failed(f"Setup '{setup}': {'; '.join(parts)}. {restored} {remedy}")
 
     result = {
         "edited": True,
@@ -340,6 +524,12 @@ def handler(setup: str = "", parameters=None, models=None, fixtures=None, stock=
         "updated_count": len(changed),
         "changed": changed,
     }
+
+    if stock_mode_applied is not None:
+        result.update(stock_mode_applied)
+        if predecessor is not None:
+            # absent = another mode, or the position or the predecessor's own name did not read
+            result["previous_setup_name"] = predecessor
 
     for arg, bodies in resolved_bodies.items():
         attr, key = _BODY_COLLECTIONS[arg]
@@ -349,38 +539,74 @@ def handler(setup: str = "", parameters=None, models=None, fixtures=None, stock=
             try:
                 target.stockMode = adsk.cam.SetupStockModes.SolidStock
             except Exception as e:
-                return error(f"Could not switch setup '{setup}' to from-solid stock (SolidStock mode): {e}.")
+                return failed(f"Could not switch setup '{setup}' to from-solid stock (SolidStock mode): {e}.")
         elif arg == "fixtures":
             try:
                 target.fixtureEnabled = True
             except Exception as e:
-                return error(f"Could not enable fixtures on setup '{setup}': {e}.")
+                return failed(f"Could not enable fixtures on setup '{setup}': {e}.")
         coll = _object_collection()
         for b in bodies:
             coll.add(b)
         try:
             setattr(target, attr, coll)
         except Exception as e:
-            return error(f"Could not set {arg} on setup '{setup}': {e}.")
-        got = safe(lambda target=target, attr=attr: getattr(target, attr).count, 0) or 0
+            return failed(f"Could not set {arg} on setup '{setup}': {e}.")
+        got = safe(lambda target=target, attr=attr: getattr(target, attr).count)
         # Read the collection back: setting it and getting 0 is a swallowed no-op, not a success.
         if got != len(bodies):
-            return error(f"Set {arg} on setup '{setup}' but it reads back {got} bodies, not "
+            return failed(f"Set {arg} on setup '{setup}' but it reads back {got} bodies, not "
                          f"{len(bodies)} - the assignment did not take.")
         result[key] = got
 
     if resolved_machine is not None:
         m_obj, m_label = resolved_machine
+        job_before = _job_type_reading(target)
+        if machine_strip_simulation:
+            # Measured on ONE simulation-ready library machine (Fusion 2705.1.4): Setup.machine
+            # refused it, and stripping the simulation model from the TRANSIENT resolved copy (the
+            # library asset untouched) let it land with spindle maximum and axis ranges unchanged.
+            try:
+                m_obj.clearSimulationModel()
+            except Exception as e:
+                return failed(f"Could not strip the simulation model from '{m_label}': {e}")
+            result["machine_simulation_stripped"] = True
         try:
             target.machine = m_obj                       # Setup.machine takes a transient copy
         except Exception as e:
-            return error(f"Could not assign machine '{want_machine}' to setup '{setup}': {e}.")
+            hint = ("" if machine_strip_simulation or "simulation" not in str(e).lower() else
+                    " That refusal names the simulation model: pass "
+                    "machine_strip_simulation=true to assign this machine without its simulation "
+                    "model - the spindle maximum and every axis range read back unchanged through "
+                    "Setup.machine - or pick a simulation_ready=false machine from "
+                    "cam_get(include=['machines']).")
+            return failed(f"Could not assign machine '{want_machine}' to setup '{setup}': {e}.{hint}")
         # Read Setup.machine back to CONFIRM the assignment took - a swallowed no-op must not report ok.
-        applied = _machine_label(safe(lambda: target.machine))
+        applied = machine_label(safe(lambda: target.machine))
         if not applied or applied != m_label:
-            return error(f"Machine assignment did not take on setup '{setup}': set '{m_label}' but the "
+            return failed(f"Machine assignment did not take on setup '{setup}': set '{m_label}' but the "
                          f"setup now reports '{applied}'.")
         result["machine_set"] = applied
+        kept, jerr = _keep_job_type(target, job_before, applied)
+        if jerr:
+            return failed(jerr)
+        if kept is not None:
+            # absent = the assignment left the setup's job type where it found it
+            result["job_type_kept"] = kept
+
+    if resolved_setting is not None:
+        s_obj, s_name = resolved_setting
+        try:
+            target.printSetting = s_obj
+        except Exception as e:
+            return failed(f"Could not assign print setting '{s_name}' to setup '{setup}': {e}.")
+        carried = safe(lambda: target.printSetting)
+        if (safe(lambda: carried.name) != s_name
+                or safe(lambda: carried.description) != safe(lambda: s_obj.description)):
+            return failed(f"Print setting assignment did not take on setup '{setup}': set '{s_name}' "
+                          f"but the setup now reports '{safe(lambda: carried.name)}'.")
+        result["print_setting_set"] = s_name
+        result["print_setting_technology"] = safe(lambda: carried.technology)
 
     if resolved_wcs:
         wcs_set = {}
@@ -388,25 +614,57 @@ def handler(setup: str = "", parameters=None, models=None, fixtures=None, stock=
             mode_param, mode_value, cad_param, _req = _WCS_BINDINGS[key]
             mp = safe(lambda mode_param=mode_param: target.parameters.itemByName(mode_param))
             if mp is None:
-                return error(f"Setup '{setup}' has no WCS mode parameter '{mode_param}'.")
+                return failed(f"Setup '{setup}' has no WCS mode parameter '{mode_param}'.")
             try:
                 mp.expression = mode_value        # e.g. wcs_origin_mode -> 'point'
             except Exception as e:
-                return error(f"Could not set WCS mode '{mode_param}={mode_value}' on setup '{setup}': {e}.")
+                return failed(f"Could not set WCS mode '{mode_param}={mode_value}' on setup '{setup}': {e}.")
             bound, berr = _bind_cad_param(target, cad_param, entity)
             if berr:
-                return error(f"wcs.{key}: {berr}")
+                return failed(f"wcs.{key}: {berr}")
             # Binding and reading 0 entities back is a swallowed no-op - a geometry-bound WCS with no
             # geometry is not what was asked for.
             if not bound:
-                return error(f"wcs.{key} bound no geometry - '{cad_param}' reads back empty after the "
+                return failed(f"wcs.{key} bound no geometry - '{cad_param}' reads back empty after the "
                              "set. The handle may not be a valid WCS reference for this setup.")
             wcs_set[key] = {"mode": safe(lambda mode_param=mode_param:
                                          target.parameters.itemByName(mode_param).value.value),
                             "bound_entities": bound}
         result["wcs_set"] = wcs_set
 
-    result["note"] = ("Setup edited. Existing toolpaths are now OUT OF DATE - regenerate with "
+    # The rename runs LAST, its name clash already refused above. Setup.name DEDUPES rather than
+    # refusing, so a landed name matching neither the request nor the name it held is the setup's
+    # new address; only an unmoved name is a declined rename.
+    renamed_note = ""
+    if want_rename and want_rename == result["setup"]:
+        # A rename onto the name it already reads is a NO-OP: writing it again makes the platform
+        # dedupe the setup against itself ('LegSetup' -> 'LegSetup1', measured).
+        result["renamed"] = False
+        result["name_unchanged"] = True
+        renamed_note = f" Setup.name already reads '{result['setup']}' - nothing was written."
+    elif want_rename:
+        was = result["setup"]
+        final, _declined = apply_rename(target, want_rename)
+        # An unread name settles NOTHING - neither the declined case nor the deduped one - and
+        # publishing it would hand back 'None' as the setup's address.
+        if final is None:
+            return failed(f"Set the name of setup '{was}' to '{want_rename}' but Setup.name does "
+                         "not read back, so the rename is UNCONFIRMED. Re-read it with cam_get. "
+                         "Every other change in this call was applied and is NOT rolled back.")
+        if final == was:
+            return failed(f"Renaming setup '{was}' to '{want_rename}' did not take - Setup.name "
+                         f"still reads {final!r}. Every other change in this call was applied and "
+                         "is NOT rolled back.")
+        result["setup"] = final
+        result["was_setup"] = was
+        result["renamed"] = True
+        renamed_note = f" Setup.name now reads '{final}' (was '{was}')."
+        if final != want_rename:
+            result["name_deduped"] = True   # absent = the name landed exactly as requested
+            renamed_note += f" Address the setup as '{final}' from here."
+
+    result["note"] = (renamed_note.strip() + (" " if renamed_note else "")
+                      + "Setup edited. Existing toolpaths are now OUT OF DATE - regenerate with "
                       "cam_generate. A WCS bound via 'wcs' is a LIVE reference to the selected geometry "
                       "or Joint Origin (bound_entities), so the WCS re-derives from it - a self-centering "
                       "Joint Origin keeps the WCS centered as its anchor updates; a design edit that "
@@ -415,38 +673,40 @@ def handler(setup: str = "", parameters=None, models=None, fixtures=None, stock=
 
 
 TOOL_DESCRIPTION = (
-    "Edit a CAM SETUP - the setup-level companion to cam_edit_operation, one call per concern. 'setup' = "
-    "setup name. 'machine' = a machine library entry ('vendor|model', e.g. 'Haas|VF-2') to assign (the "
-    "prerequisite a job needs before posting; exact name wins over a shared prefix). 'stock'/'fixtures'/"
-    "'models' = lists of bodies (find_geometry handles or names) OR component occurrence names "
-    "that REPLACE that collection: 'stock' switches to from-solid stock, 'fixtures' auto-enables fixtures. "
-    "Select the COMPONENT occurrence (not the body inside) so the setup keeps its selection when contents are swapped "
-    "(the shop-template pattern). 'wcs' = {origin/z_axis/x_axis: a find_geometry handle OR a Joint Origin "
-    "(handle/name)} BINDS the WCS to it as a live reference - a self-centering Joint Origin keeps the WCS "
-    "centered as its anchor updates (associative). 'parameters' = {name: expression} for "
-    "any other setup parameter (box-point WCS, stock size); validated all-before-any - a "
-    "non-evaluating expression is rejected and rolled back. Every write is read back. Regenerate "
-    "toolpaths after with cam_generate. WRITES CAM data."
+    "Edit a CAM SETUP: its machine, its model/fixture/stock selections (bodies or occurrence names, "
+    "each REPLACED), its WCS, any other setup parameter, or its name. Browse machines with "
+    "cam_get(include=['machines'])."
 )
 
 tool = (
     Tool.create_simple(name="cam_edit_setup", description=TOOL_DESCRIPTION)
     .add_input_property("setup", {"type": "string", "description": "Setup name (from cam_get)."})
     .add_input_property("parameters", {"type": "object",
-            "description": "Setup parameters to set: {name: expression} (or 'name=value,...'). e.g. {'wcs_origin_boxPoint': \"'top center'\", 'stockZHigh': '2.5'}."})
-    .add_input_property("models", {"type": "array", "items": {"type": "string"},
-            "description": "What to machine: bodies (handles/names) or component occurrence names - REPLACES the model set."})
-    .add_input_property("fixtures", {"type": "array", "items": {"type": "string"},
-            "description": "Fixtures: bodies (handles/names) or a fixture component occurrence name - REPLACES the fixture set."})
-    .add_input_property("stock", {"type": "array", "items": {"type": "string"},
-            "description": "Solid stock: bodies (handles/names) or a stock component occurrence name - REPLACES the stock set."})
+            "description": "{name: expression} (or 'name=value,...'), by this setup's own parameter names."})
+    .add_input_property("models", {"type": "array", "items": {"type": "string"}})
+    .add_input_property("fixtures", {"type": "array", "items": {"type": "string"}})
+    .add_input_property("stock", {"type": "array", "items": {"type": "string"}})
+    .add_input_property(*_STOCK_MODE.as_property())
     .add_input_property("machine", {"type": "string",
-            "description": "Machine to assign: 'vendor|model' (or a bare model) from the machine library."})
+            "description": "'vendor|model', or a bare model."})
+    .add_input_property("machine_strip_simulation", {"type": "boolean"})
+    .add_input_property("print_setting", {"type": "string", "description": "Additive: a setting name."})
+    .add_input_property("print_setting_description", {"type": "string"})
     .add_input_property("wcs", {"type": "object",
-            "description": "Bind the WCS: {origin/z_axis/x_axis: a find_geometry handle OR a Joint Origin (handle/name from assembly_get)}. Binds as a live reference (bound_entities read back); the WCS re-derives from it (associative)."})
+            "description": "{origin/z_axis/x_axis: a find_geometry handle or a Joint Origin handle/name}."})
+    .add_input_property("rename", {"type": "string"})
     .strict_schema()
 )
-item = Item.create_tool_item(tool=tool, write="write", handler=handler, run_on_main_thread=True)
+item = Item.create_tool_item(
+    tool=tool, write="write", handler=handler, run_on_main_thread=True,
+    # The body, machine, stock_mode and wcs arms each re-read what they wrote and error on a
+    # mismatch. The parameter arm errors on the parameter's evaluation channel AND on a read-back
+    # that is not the expression written (an unreadable one included), rolling every one back.
+    verification=Verification(
+        kind="inline",
+        evidence_test="tests/unit/test_cam_edit_setup.py::TestMachine"
+                      "::test_assignment_that_does_not_take_is_error",
+        rung="value"))
 
 
 def register_tool():

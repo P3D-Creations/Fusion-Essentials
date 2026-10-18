@@ -5,23 +5,21 @@ faces + pull plane reach DraftFeatures.createInput, that 'symmetric' flows into 
 drafted-face read-back, the no-active-design guard, resolution-error propagation, and the honesty
 verifier that a feature which computes with a health ERROR is reported as failure, not a false ok.
 """
+import live_api_facts as _api_facts
+_HEALTHY = _api_facts.ENUMS["fusion.FeatureHealthStates"]["HealthyFeatureHealthState"]
+_ERROR = _api_facts.ENUMS["fusion.FeatureHealthStates"]["ErrorFeatureHealthState"]
 
-from conftest import (load_tool, make_design, install, MakeComp, payload,
-                      error_message, assert_no_active_design)
+import types
+import pytest
+
+from conftest import (BRepBody, BRepFace, load_tool, make_design, install, MakeComp, payload,
+                      error_message, assert_names_retained, assert_no_active_design,
+                      _NamedCollection)
 
 dr = load_tool("model_draft")
 
 
 # ── fakes: the draftFeatures collection + input + created feature ───────────────────────────────
-
-class FakeInputFaces:
-    def __init__(self, n):
-        self._n = n
-
-    @property
-    def count(self):
-        return self._n
-
 
 class FakeDraftInput:
     def __init__(self, faces, plane, tangent):
@@ -30,18 +28,31 @@ class FakeDraftInput:
         self.isTangentChain = tangent
         self.isDirectionFlipped = False
         self.single = None
+        self.two = None
 
     def setSingleAngle(self, symmetric, angle):
         self.single = (symmetric, angle)
         return True
 
+    def setTwoAngles(self, angle_one, angle_two):
+        self.two = (angle_one, angle_two)
+        return True
+
 
 class FakeDraftFeature:
-    def __init__(self, name="Draft1", n_faces=2, health=0):
+    def __init__(self, name="Draft1", n_faces=2, health=_HEALTHY, removable=True):
         self.name = name
-        self.inputFaces = FakeInputFaces(n_faces)
+        # DraftFeature.faces - the faces the draft created or modified, which is the count the tool
+        # reads back (its `inputFaces` raises on this platform).
+        self.faces = _NamedCollection([None] * n_faces)
         self.healthState = health
         self.errorOrWarningMessage = "geometry undercut"
+        self.deleted = False
+        self._removable = removable
+
+    def deleteMe(self):
+        self.deleted = self._removable
+        return self._removable
 
 
 class FakeDraftFeatures:
@@ -104,6 +115,28 @@ class TestGuards:
 
 
 class TestDraft:
+    def test_unread_pull_plane_does_not_invent_a_world_side_frame(self, monkeypatch):
+        _wire(monkeypatch)
+        monkeypatch.setattr(dr._inputs, "placed_datum_frame", lambda *args: (None, None))
+        out = payload(dr.handler(faces=["a"], pull_direction="xy", angle_deg=15,
+                                 angle_two_deg=5, flip=True))
+        assert out["side_reference"]["normal_world"] is None
+        assert out["side_reference"]["frame"] is None
+        assert "angle-to-side mapping is unknown" in out["note"]
+        assert "angle_deg on its positive side" not in out["note"]
+
+    def test_two_angle_reply_uses_the_draft_operand_frame(self, monkeypatch):
+        _wire(monkeypatch)
+        calls = []
+        monkeypatch.setattr(dr._inputs, "placed_datum_frame", lambda plane, kind: (
+            calls.append((plane, kind)) or ((7, 3, 5), [0, 0, -1])))
+        out = payload(dr.handler(faces=["a"], pull_direction="face", angle_deg=15,
+                                 angle_two_deg=5))
+        assert calls == [(('plane', 'xy'), "draft_plane")]
+        assert out["side_reference"] == {"frame": "world", "origin_cm": [7, 3, 5],
+                                          "normal_world": [0, 0, -1], "operand": "face"}
+        assert "A face uses its outward normal" in out["note"]
+
     def test_happy_path_reports_read_back_count(self, monkeypatch):
         feats = _wire(monkeypatch, feature=FakeDraftFeature(n_faces=3),
                       faces=[object(), object()])
@@ -111,7 +144,7 @@ class TestDraft:
         assert out["drafted"] is True
         assert out["feature"] == "Draft1"
         assert out["faces_requested"] == 2      # two handles resolved
-        assert out["faces_drafted"] == 3        # read from feature.inputFaces (tangent chain grew it)
+        assert out["faces_drafted"] == 3        # read off the feature's own faces, not the request
         assert out["angle_deg"] == 5
 
     def test_createinput_gets_faces_and_plane(self, monkeypatch):
@@ -131,6 +164,17 @@ class TestDraft:
         payload(dr.handler(faces=["a"], pull_direction="xy", angle_deg=5))
         assert feats.last.single[0] is False
 
+    def test_two_angles_are_set_independently_in_radians(self, monkeypatch):
+        import adsk.core
+        feats = _wire(monkeypatch)
+        monkeypatch.setattr(adsk.core.ValueInput, "createByReal",
+                            staticmethod(lambda value: ("real", value)))
+        payload(dr.handler(faces=["a"], pull_direction="xy", angle_deg=15,
+                           angle_two_deg=5))
+        assert feats.last.two[0][0] == "real" and feats.last.two[1][0] == "real"
+        assert feats.last.two[0][1] == pytest.approx(15 * 3.141592653589793 / 180)
+        assert feats.last.two[1][1] == pytest.approx(5 * 3.141592653589793 / 180)
+
     def test_flip_sets_direction_flipped(self, monkeypatch):
         feats = _wire(monkeypatch)
         payload(dr.handler(faces=["a"], pull_direction="xy", angle_deg=5, flip=True))
@@ -138,7 +182,7 @@ class TestDraft:
 
     def test_health_error_reported_not_false_ok(self, monkeypatch):
         # The feature was ADDED but computes with a health ERROR (2) - honesty demands isError, not ok.
-        _wire(monkeypatch, feature=FakeDraftFeature(health=2))
+        _wire(monkeypatch, feature=FakeDraftFeature(health=_ERROR))
         res = dr.handler(faces=["a"], pull_direction="xy", angle_deg=5)
         assert res["isError"] is True
         assert "failed to compute" in res["message"] and "geometry undercut" in res["message"]
@@ -154,3 +198,177 @@ class TestDraft:
         out = payload(dr.handler(faces=["a"], pull_direction="xy", angle_deg=5))
         for o in dr.RETURNS:
             assert o.assert_present(out) == "", o.key
+
+
+# ── the taper must MOVE material, and the face count is READ, never echoed ──────────────────────
+#
+# A draft can compute cleanly and taper nothing (a face already parallel to the pull direction, a
+# flipped direction that lands back on itself). The feature object reads identically either way, so
+# the owning bodies' volumes on both sides of the add are the only evidence.
+
+class _Vec:
+    """A Vector3D stand-in for the face evaluator's normal - no shared fake carries one."""
+
+    def __init__(self, x, y, z):
+        self.x, self.y, self.z = x, y, z
+
+
+def _face_on(body, area=0.0, normal=None):
+    """A face whose owning body is `body` - the chain _geom.owning_bodies walks to find what the
+    draft must move. `normal` installs the evaluator the face frame is sampled through."""
+    return BRepFace(surface=None, body=body, area=area, normal=normal,
+                    point_on_face=object() if normal is not None else None)
+
+
+def _add_moving_volume(feats, feature, *changes):
+    """Make draftFeatures.add apply (body, new_volume) pairs - the taper's material effect between
+    the pre- and post-mutation reads."""
+    def _add(inp):
+        for body, volume in changes:
+            body.volume = volume
+        return feature
+    feats.add = _add
+
+
+def _add_tilting_face(feats, feature, face, normal, area):
+    """Make draftFeatures.add TILT `face` and leave every volume alone - the pivot-at-the-plane
+    taper, whose only evidence is the face's own frame."""
+    def _add(inp):
+        if normal is not None:
+            face.evaluator = types.SimpleNamespace(getNormalAtPoint=lambda _p: (True, normal))
+        face.area = area
+        return feature
+    feats.add = _add
+
+
+def _add_consuming_face(feats, feature, face, splits=0, bodies=()):
+    """Make draftFeatures.add CONSUME `face` - the wrapper stops answering its normal and area, as
+    a replace-face's input does. `splits` grows each body's face count (what a SYMMETRIC draft's
+    split leaves behind when the wrapper is gone)."""
+    def _add(inp):
+        face.evaluator = None
+        face.area = None
+        face.pointOnFace = None
+        for body in bodies:
+            body.faces._items.extend([None] * splits)
+        return feature
+    feats.add = _add
+
+
+class TestTaperMovesMaterial:
+    def test_draft_that_changes_no_geometry_is_an_error(self, monkeypatch):
+        bar = BRepBody("Bar", volume=20.0)
+        _wire(monkeypatch, faces=[_face_on(bar, area=6.0)])
+        res = dr.handler(faces=["a"], pull_direction="xy", angle_deg=5)
+        assert res["isError"] is True
+        assert "tapered nothing" in res["message"] and "Bar" in res["message"]
+        assert "1 face(s) compared" in res["message"]
+        # the inert feature goes, so the refusal must NOT send the caller to delete one
+        assert ("Deleting it returned True." in res["message"]
+                and "design_delete_feature" not in res["message"])
+
+    def test_draft_that_moved_material_publishes_the_delta(self, monkeypatch):
+        bar = BRepBody("Bar", volume=20.0)
+        feature = FakeDraftFeature(n_faces=1)
+        feats = _wire(monkeypatch, feature=feature, faces=[_face_on(bar)])
+        _add_moving_volume(feats, feature, (bar, 18.5))
+        out = payload(dr.handler(faces=["a"], pull_direction="xy", angle_deg=5))
+        assert out["drafted"] is True and out["volume_delta_cm3"] == -1.5
+
+    def test_a_taper_that_pivots_at_the_plane_passes_on_the_tilted_face(self, monkeypatch):
+        # THE exact boundary: a pull plane crossing the face cuts one side and adds the other in
+        # equal measure, so the volume delta is 0.0 to the last bit while the face tilts. Measured
+        # live at 5 deg: volume 36.0 either side, normal (-1,0,0) -> (-0.996195,0,0.087156).
+        bar = BRepBody("Bar", volume=20.0)
+        face = _face_on(bar, area=12.0, normal=_Vec(-1.0, 0.0, 0.0))
+        feature = FakeDraftFeature(n_faces=1)
+        feats = _wire(monkeypatch, feature=feature, faces=[face])
+        _add_tilting_face(feats, feature, face, _Vec(-0.996195, 0.0, 0.087156), 12.045838)
+        out = payload(dr.handler(faces=["a"], pull_direction="xy", angle_deg=5))
+        assert out["drafted"] is True
+        assert out["volume_delta_cm3"] == 0.0        # the material gate alone would have refused
+        assert out["faces_moved"] == 1
+
+    def test_a_face_whose_area_alone_moves_counts_as_moved(self, monkeypatch):
+        # The normal is unreadable (no evaluator), so the area is the only frame signal left.
+        bar = BRepBody("Bar", volume=20.0)
+        face = _face_on(bar, area=12.0)
+        feature = FakeDraftFeature(n_faces=1)
+        feats = _wire(monkeypatch, feature=feature, faces=[face])
+        _add_tilting_face(feats, feature, face, None, 12.5)
+        out = payload(dr.handler(faces=["a"], pull_direction="xy", angle_deg=5))
+        assert out["drafted"] is True and out["faces_moved"] == 1
+
+    def test_symmetric_draft_is_gated_the_same_way(self, monkeypatch):
+        # MEASURED: a symmetric draft leaves its input wrapper valid and answering the tilted
+        # normal, so the same verdict covers it - the branch needs no exemption.
+        bar = BRepBody("Bar", volume=20.0, face_count=6)
+        _wire(monkeypatch, faces=[_face_on(bar, area=6.0)])
+        res = dr.handler(faces=["a"], pull_direction="xy", angle_deg=5, symmetric=True)
+        assert res["isError"] is True and "tapered nothing" in res["message"]
+
+    def test_a_split_face_is_proof_even_when_the_wrapper_is_consumed(self, monkeypatch):
+        # THE symmetric case the face frames cannot see: the split invalidates the input wrapper, so
+        # faces_moved reads 0 of 0, and the volume cancels exactly about the midplane. The body's
+        # FACE COUNT is the channel the split cannot hide - without it this is a false refusal that
+        # also deletes a good feature.
+        bar = BRepBody("Bar", volume=20.0, face_count=6)
+        face = _face_on(bar, area=12.0, normal=_Vec(-1.0, 0.0, 0.0))
+        feature = FakeDraftFeature(n_faces=2)
+        feats = _wire(monkeypatch, feature=feature, faces=[face])
+        _add_consuming_face(feats, feature, face, splits=1, bodies=[bar])
+        out = payload(dr.handler(faces=["a"], pull_direction="xy", angle_deg=5, symmetric=True))
+        assert out["drafted"] is True
+        assert out["volume_delta_cm3"] == 0.0                 # the material channel saw nothing
+        assert out["faces_moved"] == 0 and out["faces_compared"] == 0   # nor did the frames
+        assert "faces_compared is 0" in out["note"]
+
+    def test_a_consumed_face_is_never_counted_as_moved(self, monkeypatch):
+        # The mutant: reading a face's frame BEFORE and getting None after is evidence of nothing -
+        # counting it as moved would pass every no-op whose wrapper the feature consumed.
+        bar = BRepBody("Bar", volume=20.0, face_count=6)
+        face = _face_on(bar, area=12.0, normal=_Vec(-1.0, 0.0, 0.0))
+        feature = FakeDraftFeature(n_faces=1)
+        feats = _wire(monkeypatch, feature=feature, faces=[face])
+        _add_consuming_face(feats, feature, face)             # no split, no volume move
+        res = dr.handler(faces=["a"], pull_direction="xy", angle_deg=5)
+        assert res["isError"] is True and "tapered nothing" in res["message"]
+        assert "no requested face's normal or area could be compared" in res["message"]
+        assert "the volume is unchanged" in res["message"]
+        assert "the face count is unchanged" in res["message"]
+
+    def test_an_inert_draft_is_rolled_back_not_left_in_the_timeline(self, monkeypatch):
+        bar = BRepBody("Bar", volume=20.0, face_count=6)
+        feature = FakeDraftFeature(n_faces=1)
+        _wire(monkeypatch, feature=feature, faces=[_face_on(bar, area=6.0)])
+        res = dr.handler(faces=["a"], pull_direction="xy", angle_deg=5)
+        assert res["isError"] is True and feature.deleted is True
+        assert "Deleting it returned True." in res["message"]
+
+    def test_a_rollback_the_platform_refuses_is_disclosed(self, monkeypatch):
+        bar = BRepBody("Bar", volume=20.0, face_count=6)
+        feature = FakeDraftFeature(n_faces=1, removable=False)
+        _wire(monkeypatch, feature=feature, faces=[_face_on(bar, area=6.0)])
+        res = dr.handler(faces=["a"], pull_direction="xy", angle_deg=5)
+        assert "Deleting it returned False" in assert_names_retained(res, "Draft1")
+
+    def test_faces_with_no_readable_body_neither_error_nor_publish_a_delta(self, monkeypatch):
+        # Cannot measure is not "measured the same": no verdict, and no null delta that would read
+        # as a measured zero.
+        _wire(monkeypatch, faces=[object()])
+        out = payload(dr.handler(faces=["a"], pull_direction="xy", angle_deg=5))
+        assert out["drafted"] is True and "volume_delta_cm3" not in out
+        assert out["effect_unverified"] is True and "no geometric proof" in out["note"]
+
+
+class TestDraftedCountIsRead:
+    def test_unreadable_count_is_null_not_the_request(self, monkeypatch):
+        # The bug this pins: falling back to len(faces) publishes the REQUEST as though the feature
+        # had confirmed it, so a tangent-chain expansion (or a draft that took nothing) is invisible.
+        feature = FakeDraftFeature(n_faces=1)
+        feature.faces = None
+        _wire(monkeypatch, feature=feature, faces=[object(), object()])
+        out = payload(dr.handler(faces=["a", "b"], pull_direction="xy", angle_deg=5))
+        assert out["faces_drafted"] is None
+        assert out["faces_requested"] == 2
+        assert "'faces_drafted' is null" in out["note"] and "2 face(s) were requested" in out["note"]

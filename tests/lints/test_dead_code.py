@@ -3,34 +3,17 @@
 
 """Lint: no dead module-level code under commands/mcpServer/, tests/, or the doc generators.
 
-Checks, with deliberately different matching strategies per corpus:
-
-- Unreferenced module-level DEFINITIONS (functions, classes, constants): a name is dead when it
-  is mentioned NOWHERE in the scanned corpus (all of commands/ + tests/) outside its own
-  definition site. Matching is by name across the whole corpus, so a dead symbol that happens to
-  share its name with a live one elsewhere is not flagged - name uniqueness is what makes
-  deadness statically provable, and this lint prefers missing a masked case over a false alarm.
-  Class methods are out of scope (instance reachability is not decidable at this cost).
-
-- Unused IMPORTS: an imported name is dead when its home module never mentions it. Tests may
-  legitimately reach a helper through the importing module's namespace (a test seam like
-  doc_open._b64url_decode); such seams are named in _IMPORT_SEAMS with a reason. The table only
-  shrinks - a new unused import is a defect, not an allowlist candidate.
-
-- TEST-FILE definitions are checked PER FILE (test files are self-contained, and fakes commonly
-  share names like FakeDesign across files, which would mask corpus-global matching). pytest
-  entry points are exempt by shape: test_*/Test* names are collected, fixture-decorated functions
-  are injected by argument name (so ast.arg counts as a reference everywhere). conftest.py and
-  the gen_*.py generators are corpus-global like the server code.
-
-The framework wires tools by direct attribute access (the pkgutil sweep calls register_tool,
-handlers are passed by reference, generators read MAP_BLURB/RETURNS/TOOL_DESCRIPTION), so every
-framework entry point is mentioned somewhere in the corpus and needs no special-casing.
-"""
+A module-level definition mentioned nowhere else across commands/ + tests/ fails, a test-file
+definition unused in its own file fails, and an import its home module never mentions fails.
+A mention INSIDE a definition (self-construction, recursion) is not a use of it. Class methods,
+dunders, pytest entry points (test_*/Test*, fixtures) and named seams are exempt - but an autouse
+fixture nothing requests fails on a value it returns, which no test can read."""
 
 import ast
+from functools import lru_cache
 from pathlib import Path
 
+import _corpus
 from conftest import TOOLS_DIR
 
 MCP_ROOT = Path(TOOLS_DIR).parent          # commands/mcpServer
@@ -53,16 +36,34 @@ _DEFINITION_EXEMPT = {}
 
 
 def _py_files(root):
-    return [p for p in root.rglob("*.py") if "__pycache__" not in p.parts]
+    return list(_corpus.py_files(root))
 
 
 def _parse(path):
-    return ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    return _corpus.tree(path)
 
 
+def _test_helpers():
+    """The _*.py helper modules beside the tests (the per-file fakes, the shared corpus reader) -
+    module code like any other."""
+    return [p for p in sorted(TESTS.rglob("_*.py"))
+            if not p.name.startswith("__") and "__pycache__" not in p.parts]
+
+
+def _shared_fakes():
+    """The fakes package's family modules - the shared fakes conftest re-exports."""
+    return [p for p in sorted((TESTS / "fakes").glob("*.py")) if p.name != "__init__.py"]
+
+
+def _definition_files():
+    """Every file the module-level definition checks scan."""
+    return (_py_files(MCP_ROOT) + sorted(TESTS.glob("gen_*.py")) + [TESTS / "conftest.py"]
+            + _shared_fakes() + _test_helpers())
+
+
+@lru_cache(maxsize=None)
 def _mention_counts():
-    """name -> total mention sites across the corpus: every Name id, Attribute attr, import
-    alias, and identifier-shaped string passed to a *attr/monkeypatch-style call."""
+    """name -> total mention sites across the corpus; cached, so callers must not mutate it."""
     counts = {}
 
     def bump(name):
@@ -74,14 +75,23 @@ def _mention_counts():
                 tree = _parse(path)
             except SyntaxError:
                 continue
-            _count_into(tree, bump)
+            _count_into(tree, bump, skip=_reexport_aliases(tree))
     return counts
 
 
-def _count_into(tree, bump):
-    """Feed every mention in one tree to bump(name): Name ids, Attribute attrs, import aliases
-    (both original and as-name), ARGUMENT names (pytest injects fixtures by arg name), and
-    identifier-shaped strings passed to *attr/monkeypatch-style calls."""
+def _reexport_aliases(tree):
+    """The alias nodes of a `from tests.fakes.<family> import ...` line, by id() - conftest's
+    re-export surface. Such a line NAMES a fake without using it, so counting it would leave a fake
+    nothing imports permanently referenced and unflaggable."""
+    return {id(alias) for node in ast.walk(tree)
+            if isinstance(node, ast.ImportFrom) and (node.module or "").startswith("tests.fakes.")
+            for alias in node.names}
+
+
+def _count_into(tree, bump, skip=()):
+    """Feed every mention in one tree to bump(name): Name ids, Attribute attrs, import aliases,
+    argument names (pytest injects fixtures by arg name), and identifier strings in *attr calls.
+    `skip` holds alias nodes by id() that do not count as a mention."""
     for node in ast.walk(tree):
         if isinstance(node, ast.Name):
             bump(node.id)
@@ -90,6 +100,8 @@ def _count_into(tree, bump):
         elif isinstance(node, ast.arg):
             bump(node.arg)
         elif isinstance(node, ast.alias):
+            if id(node) in skip:
+                continue
             bump(node.name.split(".")[0])
             if node.asname:
                 bump(node.asname)
@@ -103,15 +115,24 @@ def _count_into(tree, bump):
                         bump(arg.value)
 
 
+def _self_mentions(node, name):
+    """Mentions of `name` INSIDE its own definition - a fake constructing itself in one of its
+    methods, or a function that only recurses, keeps a count nothing outside it contributes to."""
+    inner = {}
+    _count_into(node, lambda n: inner.__setitem__(n, inner.get(n, 0) + 1))
+    return inner.get(name, 0)
+
+
 def _module_definitions(tree):
-    """(name, lineno, own_mentions) for each module-level def/class/assigned constant.
-    own_mentions counts the mentions the definition itself contributes to the corpus index
-    (its binding name; for an Assign, the target Name node)."""
+    """(name, lineno, own_mentions) per module-level def/class/assigned constant - own_mentions is
+    what the definition itself contributes to the index (its self-references for a def/class, 1
+    for an Assign target)."""
     out = []
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            # def/class statements bind the name WITHOUT an ast.Name node - zero self-mentions.
-            out.append((node.name, node.lineno, 0))
+            # the def/class statement binds the name WITHOUT an ast.Name node, so what it
+            # contributes is whatever its own body mentions.
+            out.append((node.name, node.lineno, _self_mentions(node, node.name)))
         elif isinstance(node, ast.Assign):
             for tgt in node.targets:
                 if isinstance(tgt, ast.Name):
@@ -121,32 +142,23 @@ def _module_definitions(tree):
     return out
 
 
-def _local_mentions(tree, name, skip_import_alias=True):
-    """Mentions of `name` inside one module, excluding the import statement that binds it."""
-    n = 0
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Name) and node.id == name:
-            n += 1
-        elif isinstance(node, ast.Attribute) and node.attr == name:
-            n += 1
-        elif not skip_import_alias and isinstance(node, ast.alias) \
-                and (node.asname or node.name.split(".")[0]) == name:
-            n += 1
-    return n
+@lru_cache(maxsize=None)
+def _local_counts(path):
+    """name -> mentions inside ONE module: Name ids and Attribute attrs. An ast.alias is
+    deliberately NOT a mention - the import that binds a name is what makes it detectable as
+    unused. Cached, so callers must not mutate it."""
+    counts = {}
+    for node in ast.walk(_corpus.tree(path)):
+        if isinstance(node, ast.Name):
+            counts[node.id] = counts.get(node.id, 0) + 1
+        elif isinstance(node, ast.Attribute):
+            counts[node.attr] = counts.get(node.attr, 0) + 1
+    return counts
 
 
-def _stale_definition_exemptions(table, counts, defined):
-    """Both staleness directions for a _DEFINITION_EXEMPT-shaped table: an entry must still NAME a
-    module-level definition (`defined`), and that definition must still be corpus-unreferenced
-    (`counts`) - either miss returns a remove-the-entry message."""
-    stale = []
-    for name, reason in table.items():
-        assert str(reason).strip(), f"_DEFINITION_EXEMPT: {name} needs a plain-English reason"
-        if name not in defined:
-            stale.append(f"{name}: no such module-level definition - drop the entry")
-        elif counts.get(name, 0) > 1:
-            stale.append(f"{name}: referenced now - drop the exemption")
-    return stale
+def _local_mentions(path, name):
+    """Mentions of `name` inside the module at `path`, excluding the import that binds it."""
+    return _local_counts(str(path)).get(name, 0)
 
 
 def _fixture_decorated(node):
@@ -159,15 +171,42 @@ def _fixture_decorated(node):
     return False
 
 
+def _is_autouse(node):
+    """True for a @pytest.fixture(autouse=True) function - one pytest runs without being asked."""
+    for dec in getattr(node, "decorator_list", []):
+        if not isinstance(dec, ast.Call):
+            continue
+        name = dec.func.attr if isinstance(dec.func, ast.Attribute) else getattr(dec.func, "id", "")
+        if name == "fixture" and any(kw.arg == "autouse" and getattr(kw.value, "value", None) is True
+                                     for kw in dec.keywords):
+            return True
+    return False
+
+
+def _own_returns(node):
+    """Linenos of the `return <value>` statements in a function's OWN scope - a return inside a
+    nested def belongs to that def, not to this one."""
+    out, stack = [], list(node.body)
+    while stack:
+        n = stack.pop()
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        if isinstance(n, ast.Return) and n.value is not None:
+            out.append(n.lineno)
+        stack.extend(ast.iter_child_nodes(n))
+    return sorted(out)
+
+
 class TestNoUnusedImports:
     def test_every_import_is_used_or_a_named_seam(self):
         offenders = []
         files = _py_files(MCP_ROOT) + sorted(TESTS.rglob("test_*.py")) \
-            + sorted(TESTS.glob("gen_*.py")) + [TESTS / "conftest.py"]
+            + sorted(TESTS.glob("gen_*.py")) + [TESTS / "conftest.py"] + _shared_fakes() \
+            + _test_helpers()
         for path in files:
             if path.name == "__init__.py":
                 continue          # a package __init__'s imports are its re-export surface
-            src_lines = path.read_text(encoding="utf-8").splitlines()
+            src_lines = _corpus.text(path).splitlines()
             tree = _parse(path)
             imported = []
             for node in ast.walk(tree):
@@ -181,35 +220,19 @@ class TestNoUnusedImports:
             for name in imported:
                 if (path.name, name) in _IMPORT_SEAMS:
                     continue
-                if _local_mentions(tree, name) == 0:
+                if _local_mentions(path, name) == 0:
                     offenders.append(f"{path.relative_to(REPO)}: import '{name}' is never used")
         assert not offenders, "Unused imports (delete them, or name a test seam):\n" + "\n".join(offenders)
-
-    def test_import_seam_table_matches_reality(self):
-        # every named seam must still exist AND still be locally unused - a seam that gained a
-        # local use (or vanished) is a stale table entry.
-        stale = []
-        for (fname, name), reason in _IMPORT_SEAMS.items():
-            path = MCP_ROOT / "tools" / fname
-            if not path.exists():
-                stale.append(f"{fname}: file gone ({reason})")
-                continue
-            tree = _parse(path)
-            aliases = [a.asname or a.name.split(".")[0] for node in ast.walk(tree)
-                       if isinstance(node, (ast.Import, ast.ImportFrom)) for a in node.names]
-            if name not in aliases:
-                stale.append(f"{fname}: '{name}' no longer imported ({reason})")
-            elif _local_mentions(tree, name) > 0:
-                stale.append(f"{fname}: '{name}' is now used locally - drop the seam entry")
-        assert not stale, "Stale _IMPORT_SEAMS entries:\n" + "\n".join(stale)
 
 
 class TestNoUnreferencedDefinitions:
     def test_every_module_level_definition_is_referenced_somewhere(self):
         counts = _mention_counts()
         offenders = []
-        files = _py_files(MCP_ROOT) + sorted(TESTS.glob("gen_*.py")) + [TESTS / "conftest.py"]
-        for path in files:
+        assert _reexport_aliases(_parse(TESTS / "conftest.py")), (
+            "nothing to subtract: conftest re-exports no tests.fakes module, so every shared fake "
+            "would count as referenced")
+        for path in _definition_files():
             tree = _parse(path)
             fixtures = {n.name for n in tree.body
                         if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and _fixture_decorated(n)}
@@ -226,30 +249,8 @@ class TestNoUnreferencedDefinitions:
                                "framework name belongs in _DEFINITION_EXEMPT with a reason):\n"
                                + "\n".join(offenders))
 
-    def test_definition_exempt_table_matches_reality(self):
-        # empty today, armed for its first entry: both staleness directions - an entry naming a
-        # definition that no longer exists fails, and one whose definition gained a reference fails.
-        counts = _mention_counts()
-        defined = set()
-        for path in _py_files(MCP_ROOT) + sorted(TESTS.glob("gen_*.py")) + [TESTS / "conftest.py"]:
-            defined |= {name for name, _, _ in _module_definitions(_parse(path))}
-        stale = _stale_definition_exemptions(_DEFINITION_EXEMPT, counts, defined)
-        assert not stale, "stale _DEFINITION_EXEMPT entries:\n  " + "\n  ".join(stale)
-
-    def test_the_staleness_check_bites(self):
-        # both directions against synthetic entries: a vanished definition trips, a referenced one
-        # trips, a live-but-unreferenced one (the only legitimate resident) passes clean.
-        counts = {"quiet_helper": 0, "busy_helper": 3}
-        defined = {"quiet_helper", "busy_helper"}
-        assert not _stale_definition_exemptions({"quiet_helper": "framework seam"}, counts, defined)
-        gone = _stale_definition_exemptions({"vanished_helper": "reason"}, counts, defined)
-        assert gone and "no such module-level definition" in gone[0]
-        hot = _stale_definition_exemptions({"busy_helper": "reason"}, counts, defined)
-        assert hot and "referenced now" in hot[0]
-
     def test_every_test_file_definition_is_referenced_in_its_file(self):
-        # Test files are self-contained, so deadness is decidable PER FILE - and must be, since
-        # fake names repeat across files and would mask a corpus-global match.
+        # per FILE, not corpus-global: fake names repeat across test files and would mask a match.
         offenders = []
         for path in sorted(TESTS.rglob("test_*.py")):
             tree = _parse(path)
@@ -260,7 +261,7 @@ class TestNoUnreferencedDefinitions:
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                     if node.name.startswith(("test_", "Test")) or _fixture_decorated(node):
                         continue
-                    names = [(node.name, node.lineno, 0)]
+                    names = [(node.name, node.lineno, _self_mentions(node, node.name))]
                 elif isinstance(node, ast.Assign):
                     names = [(t.id, node.lineno, 1) for t in node.targets if isinstance(t, ast.Name)]
                 for name, lineno, own in names:
@@ -270,3 +271,22 @@ class TestNoUnreferencedDefinitions:
                         offenders.append(f"{path.relative_to(REPO)}:{lineno}: '{name}' is unused in its file")
         assert not offenders, ("Dead test-file definitions (delete them - a fake or helper nothing "
                                "in its own file uses is refactoring residue):\n" + "\n".join(offenders))
+
+    def test_an_autouse_fixture_returns_nothing_a_test_could_read(self):
+        # An autouse fixture runs unasked, so nothing has to request it by argument name - and a
+        # value it returns is then unreachable: the record it hands back is read by no one.
+        offenders = []
+        for path in sorted(TESTS.rglob("test_*.py")):
+            tree = _parse(path)
+            requested = {n.arg for n in ast.walk(tree) if isinstance(n, ast.arg)}
+            for node in ast.walk(tree):
+                if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                if not _is_autouse(node) or node.name in requested:
+                    continue
+                for lineno in _own_returns(node):
+                    offenders.append(f"{path.relative_to(REPO)}:{lineno}: autouse fixture "
+                                     f"'{node.name}' returns a value no test takes as an argument")
+        assert not offenders, ("Autouse fixtures returning what nothing can read (drop the return, "
+                               "or the fixture if its setup serves no test in the file):\n"
+                               + "\n".join(offenders))

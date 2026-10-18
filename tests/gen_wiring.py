@@ -8,16 +8,16 @@ the repo, not a human), so an agent developing tools can see: where breadcrumbs 
 where a guard is duplicated across the surface (a shared-helper candidate), and where a tip points at a
 name that no longer exists (a dead reference).
 
-It is the pointer-map counterpart to TOOL_MANIFEST (what tools exist) and TEST_SPEC (what they're
-pinned to do):
+It is the pointer-map counterpart to TOOL_MANIFEST (what tools exist):
 
     py -3 tests/gen_wiring.py          # writes tests/generated/TOOL_POINTER_MAP.md
     py -3 tests/gen_wiring.py --check  # exit 1 if TOOL_POINTER_MAP.md is stale
 
-The reference edges are read from the CODE (AST), attributed per tool via its handler function, split
-by SURFACE (description = the manual, note/error = the situational tip). sys_capability_map is excluded
-from the "workflow" view - it names every family's entry tool by design, so it is a catalog, not a
-breadcrumb.
+The reference edges are read from CODE (AST), attributed by registered handler, and split by
+SURFACE (description = manual, note/error = situational tip). Static literals from handlers and one
+level of local helper calls, plus every sentence of _prose_sites.PROSE_MIN_CHARS+ the module ships
+wherever it is built. Imported helpers are not covered. sys_capability_map is excluded from the
+"workflow" view - it is a catalog, not a breadcrumb.
 """
 
 import argparse
@@ -28,6 +28,7 @@ import sys
 from collections import Counter, defaultdict
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _prose_sites  # noqa: E402
 import conftest  # noqa: E402
 conftest.install_mock_adsk()
 from conftest import load_tool, TOOLS_DIR, COMMANDS_DIR  # noqa: E402
@@ -37,7 +38,7 @@ if COMMANDS_DIR not in sys.path:
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 WIRING_PATH = os.path.join(TESTS_DIR, "generated", "TOOL_POINTER_MAP.md")
 
-from gen_manifest import _FAMILY_PREFIXES  # noqa: E402 - single source for the family map
+from gen_manifest import _FAMILY_PREFIXES, claim_name  # noqa: E402 - single source for the family map
 
 _DOMAINS = sorted({lab for _, lab in _FAMILY_PREFIXES})
 # sys_capability_map names every family's entry tool by design - a catalog, not a workflow tip.
@@ -95,13 +96,36 @@ def _str_parts(node):
     return [n.value for n in ast.walk(node) if isinstance(n, ast.Constant) and isinstance(n.value, str)]
 
 
+# One parse per tool FILE, not per tool: _attribute runs once per registered tool (and needed the
+# module twice itself), and the guard census walks every module again - about 370 redundant parses
+# of 184 files, ~3s of gen_all --check. The key carries the file's stat, so a module rewritten
+# under a monkeypatched TOOLS_DIR (or edited between runs in one process) is parsed again rather
+# than served stale.
+_parsed = {}
+
+
+def _parse_module(mod_name):
+    """(functions, top-level non-docstring strings, tool -> handler map, agent-facing sentences)
+    for one tool module."""
+    path = os.path.join(TOOLS_DIR, mod_name + ".py")
+    st = os.stat(path)
+    key = (path, st.st_mtime_ns, st.st_size)
+    hit = _parsed.get(key)
+    if hit is None:
+        with open(path, encoding="utf-8") as fh:
+            tree = ast.parse(fh.read())
+        fns = {node.name: node for node in tree.body
+               if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+        top_desc = [s for node in tree.body
+                    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                    for s in _non_doc_strings(node)]
+        prose = [text for _node, text in _prose_sites.wire_prose(tree)]
+        hit = _parsed[key] = (fns, top_desc, _tool_handler_map(tree), prose)
+    return hit
+
+
 def _module_functions(mod_name):
-    src = open(os.path.join(TOOLS_DIR, mod_name + ".py"), encoding="utf-8").read()
-    tree = ast.parse(src)
-    fns = {node.name: node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
-    top_desc = [s for node in tree.body
-                if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-                for s in _non_doc_strings(node)]
+    fns, top_desc, _handlers, _prose = _parse_module(mod_name)
     return fns, top_desc
 
 
@@ -136,21 +160,51 @@ def _tool_handler_map(tree):
     return mapping
 
 
+def _called_local_names(node, fns):
+    """The same-module function names `node`'s body CALLS, in first-call order (deduplicated).
+
+    Matches a bare `helper(...)` and an attribute call whose final name is a module function
+    (`_slice_geometry(...)`, `mod._slice_geometry(...)`); a call to the enclosing function itself is
+    excluded so a recursive handler is not walked into.
+    """
+    out = []
+    for n in ast.walk(node):
+        if not isinstance(n, ast.Call):
+            continue
+        f = n.func
+        name = f.id if isinstance(f, ast.Name) else (f.attr if isinstance(f, ast.Attribute) else None)
+        if name in fns and name != node.name:
+            out.append(name)
+    return list(dict.fromkeys(out))
+
+
 def _attribute(mod_name, tool_name):
     """(note_string_LIST, extra_desc_strings) belonging to a tool - its REGISTERED handler's
-    notes (resolved by call-site, see _tool_handler_map) plus module-level DESC constants.
+    notes (resolved by call-site, see _tool_handler_map), every long sentence the module ships,
+    plus module-level DESC constants.
     Falls back to whole-stem name matching for an unusual registration shape."""
-    fns, top_desc = _module_functions(mod_name)
-    src = open(os.path.join(TOOLS_DIR, mod_name + ".py"), encoding="utf-8").read()
-    handler = _tool_handler_map(ast.parse(src)).get(tool_name)
+    fns, top_desc, handlers, prose = _parse_module(mod_name)
+    handler = handlers.get(tool_name)
     note = []
     if handler and handler in fns:
-        note += _note_error_strings(fns[handler])
+        node = fns[handler]
+        note += _note_error_strings(node)
+        # ONE call hop into same-module helpers: a rich read's handler is a router, and the notes it
+        # can actually return are built in the _slice_* helpers it dispatches to. Harvesting only the
+        # handler body reports those tools as having no guidance surface at all. The hop stops at one
+        # level (a helper's own callees are NOT followed) so a shared low-level utility called deep in
+        # the chain does not get its strings attributed to every tool above it.
+        for callee in _called_local_names(node, fns):
+            note += _note_error_strings(fns[callee])
     else:
         stem = tool_name.split("_", 1)[1] if "_" in tool_name else tool_name
         for fn_name, node in fns.items():
             if stem in fn_name.lower():
                 note += _note_error_strings(node)
+    # A long sentence reaches the agent from wherever it is built - a module constant the handler
+    # formats, a helper further away than the one hop above - and one tool per file makes the
+    # module the right owner of it.
+    note += [s for s in prose if s not in note]
     return note, "\n".join(top_desc)
 
 
@@ -174,9 +228,22 @@ def _smells(text):
 
 # ── collect: per-tool {desc, note_text, family, readonly} + reference edges by surface ──────────────
 
-def collect():
-    from mcpServer.mcp_primitives import registry
+def collect(registry=None):
+    """Collect wiring data without replacing the process registry singleton."""
+    if registry is not None:
+        return _collect_unguarded(registry)
+    from mcpServer.mcp_primitives import registry as shared_registry
+    saved_registry = shared_registry._registry_instance
+    try:
+        return _collect_unguarded(shared_registry)
+    finally:
+        shared_registry._registry_instance = saved_registry
+
+
+def _collect_unguarded(registry):
+    """Collect wiring data through the supplied registry module or test seam."""
     records = {}
+    owner = {}
     input_names = set()
     for mod_name in _tool_modules():
         mod = load_tool(mod_name)
@@ -187,6 +254,9 @@ def collect():
         rt()
         for item in registry.get_tools():
             name = item.get_name()
+            # A second module registering this name would overwrite records[name] here, so the map
+            # would describe one tool while the server serves the other. Refuse, naming both files.
+            claim_name(owner, name, mod_name)
             d = item.to_dict()
             ann = d.get("annotations") or {}
             props = list((d.get("inputSchema") or {}).get("properties", {}).keys())
@@ -275,13 +345,13 @@ def render(data):
         "",
         "## Blindspots to engineer",
         "",
-        "### Dead references (a tip names something that is not a tool - FIX THESE)",
+        "### Dead references (a detected literal tip names something that is not a tool - FIX THESE)",
     ]
     if ghosts:
         for tok in sorted(ghosts):
             L.append(f"- `{tok}(` named by: {', '.join(sorted(ghosts[tok]))}")
     else:
-        L.append("- none - every named breadcrumb resolves to a real tool.")
+        L.append("- none detected in the scanned literals.")
 
     # orphans: no breadcrumb (desc OR note) leads here
     any_in = {n for n in records if combined_in[n] > 0}
@@ -289,7 +359,7 @@ def render(data):
     read_orph = [n for n in orphans if records[n]["readonly"]]
     edit_orph = [n for n in orphans if not records[n]["readonly"]]
     L += ["",
-          "### Orphans (no breadcrumb leads here - reachable only via workspace_orient / search)",
+          "### Orphans (no incoming breadcrumb detected in this map)",
           f"**Read/Acquire ({len(read_orph)})** - higher concern, a check-your-work tool nothing points to:",
           "  " + (", ".join(f"`{n}`" for n in read_orph) or "(none)"),
           f"\n**Edit ({len(edit_orph)})** - usually leaf actions, scan for genuine gaps:",
@@ -313,10 +383,11 @@ def render(data):
 
     # ── the full guidance surface, legible in one place ────────────────────────────────────────────
     smell_total = 0
-    audit = ["", "## The guidance surface (every note the agent can be told)", "",
-             "Every runtime **note/warning** string a tool can return, per tool - the guidance we give,",
-             "in one place, to judge: is it there, consistent, teaching a REAL best-practice, or a stale",
-             "war story? Smells are auto-tagged: `war-story` (narrates history), `cause-guess` (asserts an",
+    audit = ["", "## The detected guidance surface", "",
+             "Static runtime **note/warning** literals per tool, attributed from each registered handler and one",
+             "level of local helper calls, plus every sentence of 120+ characters the module ships wherever it",
+             "is built. Imported helpers are not covered. Use this surface to judge consistency and guidance.",
+             "Smells are auto-tagged: `war-story` (narrates history), `cause-guess` (asserts an",
              "unverified cause), `hedge` (waffles). (Pure error-validation strings - 'must be a number' -",
              "are omitted; this is the GUIDANCE layer, not input validation.)", ""]
     for n in sorted(records):
@@ -359,7 +430,7 @@ def main():
             sys.exit(1)
         print("TOOL_POINTER_MAP.md is up to date.")
         return
-    with open(WIRING_PATH, "w", encoding="utf-8") as fh:
+    with open(WIRING_PATH, "w", encoding="utf-8", newline="\n") as fh:
         fh.write(rendered + "\n")
     print(f"Wrote {WIRING_PATH}")
 

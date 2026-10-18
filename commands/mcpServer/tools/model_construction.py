@@ -2,66 +2,89 @@
 # Dual-licensed under the MIT and Apache-2.0 licenses; see LICENSE-MIT and LICENSE-APACHE.
 
 """MCP building block: add construction geometry (points / axes / planes) in the active component,
-across the API's real datum-creation modes (offset/angle/three-point/midplane/tangent/two-edge
-planes; edge/world/circular-face/two-point/two-plane/perpendicular axes; coordinate/center/
-two-edge/three-plane/edge-plane points - see TOOL_DESCRIPTION for the full mode -> inputs map).
+across the API's real datum-creation modes (_MODES_BY_KIND is the mode vocabulary per kind).
 
-A bare coordinate point or a world-axis-through-a-point needs DIRECT modeling (setByPoint(Point3D)/
-setByLine(InfiniteLine3D) are direct-edit-only, confirmed live); every geometry-based mode (an edge/
-face/plane/vertex reference) is parametric-legal per the installed API's own docstrings.
+A bare coordinate point or a world-axis-through-a-point needs DIRECT modeling; every geometry-based
+mode (an edge/face/plane/vertex reference) is parametric-legal.
 """
 
 import math
+import types
 
 import adsk.core
 import adsk.fusion
 
 from ..mcp_primitives.tool import Tool
-from ..mcp_primitives.item import Item
+from ..mcp_primitives.item import Item, Verification
 from ..mcp_primitives.registry import register
 from ._common import error, ok, safe, scale, target_component
 from . import _common
+from . import _path_common
 from . import _geom
 from . import _inputs
+from . import _joints
 
 app = adsk.core.Application.get()
 
 # ── the mode vocabulary, grouped by kind ──────────────────────────────────────────────────────────
-_PLANE_MODES = ("offset", "at_angle", "three_points", "midplane", "tangent_at_point", "two_edges")
+_PLANE_MODES = ("offset", "at_angle", "at_angle_on_face", "three_points", "midplane",
+                "tangent_at_point", "offset_through_point", "on_path", "two_edges",
+                "perpendicular_to_plane", "tangent")
 _AXIS_MODES = ("edge", "world", "circular_face", "two_points", "two_planes", "perpendicular_at_point")
-_POINT_MODES = ("coordinate", "circle_center", "two_edges", "three_planes", "edge_plane")
+_POINT_MODES = ("coordinate", "at_point", "circle_center", "two_edges", "three_planes", "edge_plane",
+                "on_path")
 _MODES_BY_KIND = {"plane": _PLANE_MODES, "axis": _AXIS_MODES, "point": _POINT_MODES}
 _LEGACY_MODE = {"plane": "offset", "axis": "edge", "point": "coordinate"}
-# de-duplicated, order-preserving (two_edges is legal for both plane and point - listed once).
+# de-duplicated, order-preserving (two_edges/on_path are legal for two kinds - listed once).
 _MODE_OPTIONS = list(dict.fromkeys(_PLANE_MODES + _AXIS_MODES + _POINT_MODES))
 
-# ── shared typed inputs (reused across modes; each mode uses the subset it needs) ────────────────
-_AXIS = _inputs.AxisRef("axis", default="z", description="Direction for kind=axis, legacy modes.")
-_PLANE = _inputs.PlaneRef("plane", default="xy", description="Base/1st plane; meaning depends on 'mode'.")
-_PLANE2 = _inputs.PlaneRef("plane2", description="2nd plane (see 'mode').")
-_PLANE3 = _inputs.PlaneRef("plane3", description="3rd plane (mode=three_planes).")
-_EDGES = _inputs.GeometryHandleList("edges", require="edge", description="Count needed depends on 'mode'.")
-_POINTS = _inputs.GeometryHandleList("points", require="vertex", description="Count needed depends on 'mode'.")
-_FACE = _inputs.GeometryHandle("face", require="face", description="Cylindrical/conical for circular_face/tangent_at_point; any face for perpendicular_at_point.")
-_MODE = _inputs.Choice("mode", _MODE_OPTIONS, default="",
-    description="Construction method within 'kind' (default: legacy per kind). See the tool description for each mode's inputs.")
+# _geom.unit_vector's default 6-decimal rounding is DISPLAY precision: a 5e-7 error per component
+# times the lever arm manufactures a "miss" on geometry that is exactly on the plane. The payload
+# keeps the rounded vector; only the gates read at this precision.
+_GATE_DECIMALS = 15
 
-# MODE GUARD: setByPoint(Point3D) / setByLine(InfiniteLine3D) are DIRECT-edit-only (they fail in
-# parametric, the default). Declaring the guard generates the error FROM MODE_DIRECT, so the remedy
-# is derived from the requirement and can't point the wrong way. Every OTHER mode (offset, and every
-# new edge/face/plane/vertex-based mode) resolves real geometry and is parametric-valid -> no guard.
+# A gate compares a projected distance against zero. Fusion lands a datum on its defining point
+# exactly, so the only slack needed is the float noise the two coordinate reads accumulate - which
+# grows with the distance between them, hence RELATIVE to that lever arm, not a flat cm figure.
+_COINCIDENT_REL_TOL = 1e-8
+
+# ── shared typed inputs (reused across modes; each mode uses the subset it needs) ────────────────
+_AXIS = _inputs.AxisRef("axis", default="z")
+_PLANE = _inputs.PlaneRef("plane", default="xy")
+_PLANE2 = _inputs.PlaneRef("plane2")
+_PLANE3 = _inputs.PlaneRef("plane3")
+_EDGES = _inputs.GeometryHandleList("edges", require="edge")
+# mode='two_edges' reads each 'edges' entry as a line: a straight edge or a sketch line.
+_LINE = _inputs.AxisRef("edges", entity_only=True)
+_POINTS = _inputs.PointRefList("points")
+_FACE = _inputs.GeometryHandle("face", require="face")
+_MODE = _inputs.Choice("mode", _MODE_OPTIONS, default="")
+# mode='on_path' reads 'at' through this: a unitless 0-1 ratio, or a length from the path start.
+_DISTANCE_TYPE = _inputs.Choice("distance_type", ["proportional", "absolute"])
+_TO_OBJECT = _inputs.PointRef("to_object", description="One point, as 'points'.")
+
+# The way past an operand of a component placed several times: name the instance.
+_OPERAND_REMEDY = ("Pass its handle from find_geometry or sketch_get, read through the instance "
+                   "you mean.")
+
+# How far (cm) an operand point may sit off a datum built through it: float noise, far below any
+# modelling tolerance.
+_INCIDENCE_TOL_CM = 1e-6
+
+# MODE GUARD: setByPoint(Point3D) / setByLine(InfiniteLine3D) are DIRECT-edit-only and fail in
+# parametric, the default. Every other mode resolves real geometry and is parametric-valid, so it
+# gets no guard. Declaring the guard derives the error from MODE_DIRECT, so the remedy cannot invert.
 _DIRECT_GUARD = _inputs.ModeGuard(
     _inputs.MODE_DIRECT,
     why="setByPoint(Point3D)/setByLine(InfiniteLine3D) are direct-edit-only.",
     fix_hint="Switch to direct mode (Design settings / design_set_mode), or build the datum parametrically.")
 
 _PARAMETRIC_COORD_MSG = (
-"kind={k} at a raw coordinate needs DIRECT-modeling mode - the parametric construction API has "
-"no way to place a {k} at a bare x/y/z (setByPoint/setByLine are direct-edit-only and fail in "
-"parametric). This design is PARAMETRIC. Options: (1) sketch_create a sketch and add a sketch "
-"point at the location, then build the datum from THAT geometry; (2) for an axis, pass an edge "
+"kind={k} at a raw coordinate needs DIRECT-modeling mode and this design is PARAMETRIC "
+"(setByPoint/setByLine are direct-only). Options: (1) sketch_create a sketch, add a sketch "
+"point there, and build the datum from THAT geometry; (2) for an axis, pass an edge "
 "handle from find_geometry (axis='<handle>') - that IS parametric-legal; or (3) switch the "
-"design to Direct modeling (Design settings) if you truly want a coordinate datum."
+"design to Direct modeling (Design settings)."
 )
 
 
@@ -74,7 +97,7 @@ def _direct_only_block(design, k):
     return _PARAMETRIC_COORD_MSG.format(k=k)
 
 
-def _env_error(e):
+def _env_error(e, suffix=""):
     """Backstop for an environment/mode rejection that slips past the ModeGuard. States which datum
     kinds need Direct vs Parametric rather than prescribing a fix direction."""
     msg = str(e)
@@ -82,8 +105,8 @@ def _env_error(e):
         return error("Could not add construction geometry: this datum mode isn't supported in the "
             "current modeling mode. Only a bare coordinate point or a world-axis-through-a-point "
             "needs DIRECT-modeling; every geometry-based mode (edge axis, offset plane, and all "
-            "edge/face/plane/vertex-based modes) works in Parametric. See the tool description.")
-    return error(f"Could not add construction geometry: {e}")
+            "edge/face/plane/vertex-based modes) works in Parametric." + suffix)
+    return error(f"Could not add construction geometry: {e}{suffix}")
 
 
 def _resolve_mode(knd, raw_mode):
@@ -113,11 +136,108 @@ def _need_val(val, label, m):
     return None
 
 
-def _dot3(a, b):
-    """Dot product of two [x,y,z] unit-vector lists, or None if either is None."""
-    if a is None or b is None:
-        return None
-    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+def _lifted(label, ents, comp, design, ops):
+    """(the operands as `comp`'s datum input takes them, error), each one's meta added to `ops`."""
+    context = safe(lambda: design.activeOccurrence)
+    out = []
+    for i, ent in enumerate(ents):
+        tag = f"{label}[{i}]" if label in ("points", "edges") else label
+        lifted, err = _inputs.operand_in(f"'{tag}'", ent, comp, design, remedy=_OPERAND_REMEDY)
+        if err:
+            return None, err
+        ops.append({"input": tag, **_inputs.operand_meta(lifted, context)})
+        out.append(lifted)
+    return out, None
+
+
+def _point_operands(raw, n, m, comp, design, ops):
+    """(exactly `n` 'points' operands, lifted, error)."""
+    pts, err = _POINTS.resolve(raw)
+    if err:
+        return None, err
+    cerr = _need(pts, n, "points", m)
+    if cerr:
+        return None, cerr
+    return _lifted("points", pts, comp, design, ops)
+
+
+def _line_operands(raw, m, comp, design, ops):
+    """(the two 'edges' lines of two_edges - straight edges or sketch lines - lifted, error)."""
+    items = _inputs.list_items(raw) if raw not in (None, "", []) else []
+    cerr = _need(items, 2, "edges", m)
+    if cerr:
+        return None, cerr
+    ents = []
+    for i, item in enumerate(items):
+        tagged, err = _LINE.resolve(item)
+        if err:
+            return None, f"'edges'[{i}]: {err}"
+        if tagged[0] != "edge":
+            return None, (f"mode='{m}': 'edges'[{i}] '{item}' is a world direction, not a line - "
+                          "pass a straight edge or a sketch line.")
+        ents.append(tagged[1])
+    return _lifted("edges", ents, comp, design, ops)
+
+
+def _through_clause(ops):
+    """The sentence naming every operand that went in through an occurrence, or ''."""
+    named = [f"'{op['input']}' in '{op['assembly_path']}'" for op in ops if op.get("assembly_path")]
+    return f" Operand(s) passed through an occurrence: {', '.join(named)}." if named else ""
+
+
+def _published_operands(ops, inv_k):
+    """The operand rows the payload carries, their WORLD points in the call's units."""
+    def scaled(v):
+        if isinstance(v, (list, tuple)) and v and isinstance(v[0], (list, tuple)):
+            return [scaled(p) for p in v]
+        return [round(c * inv_k, 6) for c in v] if v else None
+    return [{**{key: op.get(key) for key in ("input", "type", "ref", "component", "assembly_path")},
+             "world": scaled(op.get("world_cm"))} for op in ops]
+
+
+def _points_off(ops, measure):
+    """The largest distance (cm) `measure` reports for the operand points, None when one is unread."""
+    dists = [measure(op.get("world_cm")) for op in ops]
+    return None if not dists or any(d is None for d in dists) else max(dists)
+
+
+def _off_plane(g):
+    """A measure: the distance (cm) from a point to the plane `g`, None when unread."""
+    def measure(p):
+        dist, _lever = _point_plane_offset(g, p)
+        return abs(dist) if dist is not None else None
+    return measure
+
+
+def _off_line(g):
+    """A measure: the distance (cm) from a point to the line `g` (origin + direction), or None."""
+    d = _geom.unit_vector(safe(lambda: g.direction), decimals=_GATE_DECIMALS)
+    o = _geom._coords(safe(lambda: g.origin))
+
+    def measure(p):
+        if d is None or o is None or not p:
+            return None
+        c = _geom.cross([p[i] - o[i] for i in range(3)], d)
+        return (c[0] ** 2 + c[1] ** 2 + c[2] ** 2) ** 0.5
+    return measure
+
+
+def _through_report(ops, measure, k):
+    """{passes_through_point, point_offset in 'units' on a miss} - published, never gated."""
+    miss = _points_off(ops, measure)
+    if miss is None:
+        return {"passes_through_point": None}
+    out = {"passes_through_point": miss <= _INCIDENCE_TOL_CM}
+    if not out["passes_through_point"]:
+        out["point_offset"] = round(miss / k, 6)
+    return out
+
+
+def _missed(m, obj, what, miss, units, k):
+    """The error for a datum that landed off its operand points."""
+    return (f"mode='{m}': Fusion reported success but the {what} it created misses its operand "
+            f"point(s) by {round(miss / k, 6)} {units}. The datum '{safe(lambda: obj.name)}' was "
+            "added and is still in the design - remove it with design_delete_feature.")
 
 
 def _surface_label(face):
@@ -149,52 +269,236 @@ def _require_circular_edge(edge_ent, m):
     return None
 
 
-def _looks_like_expression(v) -> bool:
-    """True if v is a non-numeric string - a parameter EXPRESSION ('StockZ/2', '25 mm'), not a
-    literal number (a plain numeric string '25' is a literal). Mirrors model_extrude's distance
-    handling for the offset-plane value."""
-    if not isinstance(v, str):
-        return False
-    s = v.strip()
-    if not s:
-        return False
-    try:
-        float(s)
-        return False
-    except ValueError:
-        return True
+def _datum_geometry(design, obj, comp=None, occurrence=None):
+    """An entity's geometry in the SAME space the resolved input geometry reads in, or None. `comp`
+    (the datum's owning component) opts into a MATRIX lift through `occurrence`'s placement instead
+    of the proxy lift below - MEASURED: ConstructionAxis.geometry stays component-local even through
+    createForAssemblyContext, unlike a face/vertex proxy."""
+    if comp is not None:
+        g = safe(lambda: obj.geometry)
+        if g is None:
+            return None
+        m = _joints.component_world_matrix(design, comp, occurrence)
+        if m is None:
+            return None
+        direction = safe(lambda: g.direction.copy())
+        origin = safe(lambda: g.origin.copy())
+        if direction is None or origin is None:
+            return None
+        if not (safe(lambda: direction.transformBy(m)) and safe(lambda: origin.transformBy(m))):
+            return None
+        return types.SimpleNamespace(direction=direction, origin=origin)
+    # A NATIVE datum reads component-LOCAL off .geometry while a proxy-resolved vertex/face reads
+    # WORLD; createForAssemblyContext(activeOccurrence) restores world space. An entity that ALREADY
+    # carries an assemblyContext reads world and RAISES '3 : object is not a native object' if lifted.
+    occ = safe(lambda: design.activeOccurrence)
+    if occ is None or safe(lambda: obj.assemblyContext) is not None:
+        return safe(lambda: obj.geometry)
+    proxy = safe(lambda: obj.createForAssemblyContext(occ))
+    return safe(lambda: proxy.geometry) if proxy is not None else None
 
 
-def _offset_value_input(raw, k, design):
-    """A ValueInput for an offset-plane distance that may be a literal number OR a parameter-expression
-    string. A number scales to internal cm (createByReal); a string is an EXPRESSION (createByString),
-    tying the plane's offset to a live parameter - validated through the design's units engine so an
-    unresolvable one (unknown parameter, bad syntax, non-length units) is refused BY NAME instead of
-    failing opaquely at add(). Returns (ValueInput, error)."""
-    if _looks_like_expression(raw):
-        expr = raw.strip()
-        um = safe(lambda: design.unitsManager)
-        try:
-            um.evaluateExpression(expr, safe(lambda: um.defaultLengthUnits) or "mm")
-        except Exception as e:
-            return None, (f"offset expression '{expr}' did not evaluate - use a length expression "
-                          f"like 'StockZ/2' or '25 mm' and confirm the parameter names exist "
-                          f"(param_get): {e}")
-        return adsk.core.ValueInput.createByString(expr), None
+def _space_unread(design, obj):
+    """True when an occurrence is ACTIVE and `obj`'s geometry could not be read in its space - the
+    one condition under which a claim is withheld for a SPACE reason rather than an unreadable
+    property. Callers publish the claim as null and disclose the reason (see _UNREAD_SPACE_NOTE)."""
+    return (safe(lambda: design.activeOccurrence) is not None
+            and _datum_geometry(design, obj) is None)
+
+
+# What the published 'handle' can be spent on, per kind - each named tool resolves the datum through
+# a typed kind that accepts it (AxisRef for an axis, PlaneRef for a plane, PointRef for a point), so
+# the claim fails loudly if it stops being true.
+_HANDLE_NOTE = {
+    "axis": ("'handle' is this axis's entityToken - pass it (or the datum's name in this component) "
+             "as 'axis' to model_pattern_circular, model_revolve, or model_move."),
+    "plane": ("'handle' is this plane's entityToken - pass it as 'plane' to sketch_create, "
+              "model_mirror, view_section, or model_split."),
+    "point": ("'handle' is this point's entityToken - pass it (or the datum's name in this "
+              "component) in model_construction's 'points' or 'to_object'."),
+}
+
+
+# A plane's own origin and the origin a sketch built on it takes are DIFFERENT points, and only the
+# plane's is published here, so the sketch's is pointed at rather than left to be assumed.
+_SKETCH_ORIGIN_NOTE = (" A sketch on this plane takes its origin at the world origin's projection "
+                       "onto it, not at geometry.origin - sketch_create's frame.origin_mm reads it.")
+
+
+# Appended when a claim came back null because the entity could not be read in the ACTIVE
+# occurrence's space: a missing key reads as "not applicable", a null with this sentence reads as
+# "not checked, and here is why".
+_UNREAD_SPACE_NOTE = (" A null field above was NOT measured: an occurrence is active and the entity "
+                      "could not be read in its space, so the value is left unclaimed rather than "
+                      "reported in the component-local space the resolved inputs are not in.")
+
+# circular_face's WORLD lift needs a single placement of the axis's owning component; a multi-placed
+# or unreadable one leaves the comparison unchecked rather than false.
+_AXIS_FRAME_UNRESOLVED_NOTE = (" This datum's WORLD placement could not be determined, so "
+                               "'aligned_to_face_axis' is unchecked and 'frame' stays 'component'.")
+
+
+# distance_type='absolute' measures from the path START and is not clamped at EITHER end: a negative
+# distance lands the datum before the start and one past the length beyond the end, both along the
+# tangent and both healthy. The second note is the fallback when the path's length cannot be read.
+_OFF_PATH_NOTE = (" This datum landed OFF the path: 'along_path' vs 'path_length', in 'units'. An "
+                  "absolute distance is not clamped at either end - Fusion extrapolates along the "
+                  "tangent and reports the feature healthy.")
+_PATH_EXTRAPOLATE_NOTE = (" An absolute distance is measured from the path start and is not clamped "
+                          "at either end - a value outside the path places the datum off the curve "
+                          "instead of failing, so check 'geometry' and 'landed'.")
+
+
+def _plane_offset(normal_src, origin, pt):
+    """(signed distance in cm from `pt` to the plane through `origin`, lever arm |origin -> pt| in
+    cm), or (None, None) if any read is unavailable. `normal_src` is the RAW Vector3D - normalized
+    here at _GATE_DECIMALS, never handed in pre-rounded."""
+    n = _geom.unit_vector(normal_src, decimals=_GATE_DECIMALS)
+    if n is None or origin is None or pt is None:
+        return None, None
+    v = safe(lambda: origin.vectorTo(pt))
+    if v is None:
+        return None, None
+    dist = safe(lambda: n[0] * v.x + n[1] * v.y + n[2] * v.z)
+    lever = safe(lambda: (v.x * v.x + v.y * v.y + v.z * v.z) ** 0.5)
+    if dist is None or lever is None:
+        return None, None
+    return dist, lever
+
+
+def _point_plane_offset(g, p):
+    """_plane_offset for a plane geometry `g` and a WORLD (x, y, z) cm point `p`."""
+    n = _geom.unit_vector(safe(lambda: g.normal), decimals=_GATE_DECIMALS)
+    o = _geom._coords(safe(lambda: g.origin))
+    if n is None or o is None or not p:
+        return None, None
+    v = [p[i] - o[i] for i in range(3)]
+    return _geom.dot(n, v), sum(c * c for c in v) ** 0.5
+
+
+def _on_plane(dist, lever):
+    """True when a projected distance is zero to the precision a lever arm of `lever` cm carries.
+    None when the distance could not be read."""
+    if dist is None:
+        return None
+    return abs(dist) <= _COINCIDENT_REL_TOL * max(1.0, lever or 0.0)
+
+
+def _at_fraction(raw, m):
+    """(proportional position along 'path', error). 0 = the path's start, 1 = its end. Outside that
+    range setByPath RAISES ('3 : proportional distance must be in [0, 1]'), and the raise rolls back
+    the whole call's transaction - so the range is refused HERE, before the call."""
+    if raw is None or raw == "":
+        return None, f"mode='{m}' needs 'at' - the position along 'path', 0 (start) to 1 (end)."
     try:
-        return adsk.core.ValueInput.createByReal(float(raw) * k), None
+        v = float(raw)
     except (TypeError, ValueError):
-        return None, "offset must be a number or a parameter-expression string."
+        return None, f"mode='{m}': 'at' must be a number between 0 and 1, got {raw!r}."
+    if not 0.0 <= v <= 1.0:
+        return None, (f"mode='{m}': 'at' must be between 0 and 1 when distance_type='proportional' "
+                      f"(0 = the path's start, 1 = its end), got {v} - Fusion raises on a value "
+                      f"outside that range. For a length along the path use distance_type="
+                      f"'absolute', which reads 'at' in 'units'.")
+    return v, None
 
 
-def _offset_report(offset):
-    """The 'offset' echoed back: an expression string as-is, else the rounded literal number."""
-    if _looks_like_expression(offset):
-        return offset.strip()
-    try:
-        return round(float(offset), 6)
-    except (TypeError, ValueError):
-        return offset
+def _on_path_distance(comp, design, k, path_raw, at_raw, dtype_raw, m):
+    """(path, PathDistanceTypes member, distance ValueInput, payload extra, error) for setByPath -
+    'absolute' reads 'at' as a length in 'units', 'proportional' as a unitless ratio."""
+    # 'proportional' when omitted, which is NOT a schema default: 'to_object' refuses a supplied
+    # distance_type, so sending 'proportional' is not the same call as omitting it.
+    dtype, derr = _DISTANCE_TYPE.resolve(dtype_raw or "proportional")
+    if derr:
+        return None, None, None, None, derr
+    if dtype == "absolute":
+        if at_raw is None or at_raw == "":
+            return None, None, None, None, (f"mode='{m}' needs 'at' - the distance along 'path' from "
+                                            f"its start, in 'units' (distance_type='absolute').")
+        val, _at_cm, verr = _inputs.length_value_input(at_raw, k, design, "at")
+        if verr:
+            return None, None, None, None, verr
+        member = adsk.fusion.PathDistanceTypes.PhysicalPathDistanceType
+        extra = {"at_distance": _inputs.expression_report(at_raw), "path_extrapolates": True}
+    else:
+        v, aerr = _at_fraction(at_raw, m)
+        if aerr:
+            return None, None, None, None, aerr
+        member = adsk.fusion.PathDistanceTypes.ProportionalPathDistanceType
+        val, extra = adsk.core.ValueInput.createByReal(v), {"at_ratio": v}
+    left_out = []
+    path, label, perr = _inputs.build_path(comp, path_raw, left_out=left_out)
+    if perr:
+        return None, None, None, None, perr
+    extra["path"] = label
+    extra["distance_type"] = dtype
+    warning = _path_common.path_chain_warning(
+        safe(lambda: path.count), _path_common.path_sketch_curve_count(comp, path_raw), "datum", left_out)
+    if warning:
+        extra["path_warning"] = warning
+    return path, member, val, extra, None
+
+
+def _path_length_cm(path):
+    """A Path's total length in cm, or None if any part of it cannot be read. adsk.fusion.Path
+    carries no length member, so each entity's curve is measured through its evaluator."""
+    n = safe(lambda: path.count, 0) or 0
+    if not n:
+        return None
+    total = 0.0
+    # EVERY segment must measure or the length is withdrawn (None), so this stays a positional walk:
+    # iter_collection drops an unreadable entity, which would publish a SHORT total as the path length.
+    for i in range(n):
+        ev = safe(lambda i=i: path.item(i).curve.evaluator)
+        if ev is None:
+            return None
+        ext = safe(lambda: ev.getParameterExtents())
+        if not (isinstance(ext, (list, tuple)) and len(ext) == 3 and ext[0]):
+            return None
+        res = safe(lambda: ev.getLengthAtParameter(ext[1], ext[2]))
+        if not (isinstance(res, (list, tuple)) and len(res) == 2 and res[0] and res[1] is not None):
+            return None
+        total += res[1]
+    return total
+
+
+def _path_extent_report(obj, path, inv_k, with_offset=False):
+    """Where a PHYSICAL placement landed along 'path' against the path's own length, both in display
+    units - {} when any part is unreadable. A to-object plane's position is the target's along-path
+    distance PLUS its signed offset, which the definition carries as two separate parameters."""
+    defn = safe(lambda: obj.definition)
+    length = _common.measured(lambda: _path_length_cm(path), inv_k)
+    along = _common.measured(lambda: defn.distance.value, inv_k)
+    if with_offset:
+        shift = _common.measured(lambda: defn.offset.value, inv_k)
+        along = None if along is None or shift is None else round(along + shift, 6)
+    if length is None or along is None:
+        return {}
+    return {"path_length": length, "along_path": along,
+            "beyond_path": bool(along < 0.0 or along > length)}
+
+
+def _landed_path_report(obj):
+    """The on-path placement read back off the CREATED datum: the distance (and a to-object plane's
+    separate offset) as ModelParameter expressions, plus those parameters' names for param_set. A
+    key is absent when the property does not read - a point's path definition carries no offset."""
+    defn = safe(lambda: obj.definition)
+    if defn is None:
+        return {}
+    landed, params = {}, {}
+    for key in ("distance", "offset"):
+        p = safe(lambda key=key: getattr(defn, key))
+        if p is None:
+            continue
+        expr = safe(lambda p=p: p.expression)
+        if expr is not None:
+            landed[key] = expr
+        nm = safe(lambda p=p: p.name)
+        if nm:
+            params[key] = nm
+    out = {"landed": landed} if landed else {}
+    if params:
+        out["model_parameters"] = params
+    return out
 
 
 def _offset_parameter(obj):
@@ -208,11 +512,79 @@ def _offset_parameter(obj):
     return safe(lambda: p.name) if p is not None else None
 
 
-def _geometry_readback(knd, obj, inv_k):
-    """A cheap post-creation read of the CREATED datum's real geometry (not an echo of the input) -
-    construction geometry has no healthState to poll, so this is the closest rung-3 style check: the
-    object exists AND has the shape/position the mode implies."""
-    g = safe(lambda: obj.geometry)
+def _offset_value_cm(obj):
+    """The offset an OFFSET construction plane REPORTS in internal cm, or None. The offset
+    ModelParameter reads SIGNED, so the sign is part of the answer and a magnitude-only compare
+    would pass a plane built on the wrong side of its base."""
+    defn = safe(lambda: obj.definition)
+    if defn is None:
+        return None
+    got = safe(lambda: defn.offset.value)
+    if isinstance(got, (int, float)) and not isinstance(got, bool):
+        return float(got)
+    return None
+
+
+_ANGLE_MATCH_TOL_RAD = 1e-9
+
+
+def _angle_value_input(raw, design):
+    """(ValueInput, radians, error) for 'angle' in degrees or as an angle expression, passed as an
+    expression string either way."""
+    # createByReal rounds the landed expression (4.0909090909 deg reads '4.1 deg'); an expression
+    # string keeps every digit.
+    if _inputs.looks_like_expression(raw):
+        expr = raw.strip()
+        um = safe(lambda: design.unitsManager)
+        try:
+            rad = um.evaluateExpression(expr, "deg")
+        except Exception as e:
+            return None, None, (f"'angle' expression '{expr}' did not evaluate - use an angle like "
+                                f"'4.5 deg' or 'Tilt/2' and confirm the parameter names exist "
+                                f"(param_get): {e}")
+        ok_num = isinstance(rad, (int, float)) and not isinstance(rad, bool)
+        return adsk.core.ValueInput.createByString(expr), (float(rad) if ok_num else None), None
+    try:
+        deg = float(raw)
+    except (TypeError, ValueError):
+        return None, None, f"'angle' must be a number of degrees or an angle expression, got {raw!r}."
+    if not math.isfinite(deg):
+        return None, None, f"'angle' must be finite, got {deg}."
+    return adsk.core.ValueInput.createByString(f"{deg!r} deg"), math.radians(deg), None
+
+
+def _landed_angle(obj, want_rad, asked, m):
+    """(payload, error): the angle read off the created plane's own angle parameter; a value off the
+    request by more than _ANGLE_MATCH_TOL_RAD is the error."""
+    p = safe(lambda: obj.definition.angle)
+    got = safe(lambda: p.value) if p is not None else None
+    if not isinstance(got, (int, float)) or isinstance(got, bool) or not math.isfinite(got):
+        got = None
+    expr = safe(lambda: p.expression) if p is not None else None
+    out = {"angle_expression": expr,
+           "angle_deg": round(math.degrees(got), 10) if got is not None else None}
+    pname = safe(lambda: p.name) if p is not None else None
+    if pname:
+        out["model_parameters"] = {"angle": pname}
+    if got is None:
+        out["angle_unread"] = True
+    if got is not None and want_rad is not None and abs(got - want_rad) > _ANGLE_MATCH_TOL_RAD:
+        return None, (f"mode='{m}': Fusion reported success but the plane it created reads back an "
+                      f"angle of {expr} ({math.degrees(got)} deg), not the requested "
+                      f"{_inputs.expression_report(asked)} ({math.degrees(want_rad)} deg). The "
+                      f"datum '{safe(lambda: obj.name)}' was added and is still in the design - "
+                      f"remove it with design_delete_feature.")
+    return out, None
+
+
+def _geometry_readback(knd, design, obj, inv_k):
+    """The created datum's geometry in caller space, or {} when it cannot be read."""
+    if knd == "axis":
+        g, _ = _inputs._datum_world_line(
+            safe(lambda: obj.name) or "created axis", obj,
+            occurrence=safe(lambda: design.activeOccurrence))
+    else:
+        g = _datum_geometry(design, obj)
     if g is None:
         return {}
     if knd == "plane":
@@ -226,18 +598,35 @@ def _geometry_readback(knd, obj, inv_k):
 
 # ── per-kind builders: (mode, ...) -> (obj, extra_payload, error) ────────────────────────────────
 
-def _plane_datum(m, comp, design, k, plane_raw, plane2_raw, offset, edges_raw, angle, face_raw, points_raw):
+def _plane_datum(m, comp, design, k, units, plane_raw, plane2_raw, offset, edges_raw, angle,
+                 face_raw, points_raw, path_raw, at_raw, dtype_raw, to_object_raw, ops):
     if m == "offset":
         base, err = _PLANE.resolve(plane_raw)
         if err:
             return None, None, err
-        val, verr = _offset_value_input(offset, k, design)
+        val, offset_cm, verr = _inputs.length_value_input(offset, k, design, "offset")
         if verr:
             return None, None, verr
         cpi = comp.constructionPlanes.createInput()
-        cpi.setByOffset(base, val)
+        if not cpi.setByOffset(base, val):
+            return None, None, ("mode='offset': Fusion rejected these inputs (setByOffset returned "
+                                "false).")
         obj = comp.constructionPlanes.add(cpi)
-        extra = {"offset_from": (plane_raw or "xy").strip().lower(), "offset": _offset_report(offset)}
+        # OFFSET read-back: the definition's own offset parameter is the only thing that can
+        # contradict a plane the API reported as created, and it is withheld when either number is
+        # unreadable. The on_path forms store a separate 'distance' parameter and are not judged here.
+        landed_cm = _offset_value_cm(obj)
+        if (offset_cm is not None and landed_cm is not None
+                and abs(landed_cm - offset_cm) > _common.EXTENT_MATCH_TOL_CM):
+            asked = f"{round(offset_cm / k, 6)} {units}"
+            if _inputs.looks_like_expression(offset):
+                asked += f" (what the expression '{str(offset).strip()}' evaluates to)"
+            return None, None, (f"mode='offset': Fusion reported success but the plane it created "
+                                f"reads back an offset of {round(landed_cm / k, 6)} {units}, not "
+                                f"the requested {asked}. The datum "
+                                f"'{safe(lambda: obj.name)}' was added and is still in the design - "
+                                f"remove it with design_delete_feature.")
+        extra = {"offset_from": _inputs.surface_ref_label(base), "offset": _inputs.expression_report(offset)}
         dparam = _offset_parameter(obj)
         if dparam:
             extra["model_parameters"] = {"offset": dparam}
@@ -253,35 +642,177 @@ def _plane_datum(m, comp, design, k, plane_raw, plane2_raw, offset, edges_raw, a
         cerr = _need(eds, 1, "edges", m)
         if cerr:
             return None, None, cerr
-        base_normal = _geom.unit_vector(safe(lambda: base.geometry.normal))
+        val, want_rad, verr = _angle_value_input(angle, design)
+        if verr:
+            return None, None, verr
         cpi = comp.constructionPlanes.createInput()
-        # setByAngle(linearEntity, angle radians, planarEntity) rotates planarEntity about
-        # linearEntity by angle (live API doc).
-        if not cpi.setByAngle(eds[0], adsk.core.ValueInput.createByReal(math.radians(float(angle))), base):
+        # setByAngle(linearEntity, angle, planarEntity) rotates planarEntity about linearEntity by
+        # angle (live API doc).
+        if not cpi.setByAngle(eds[0], val, base):
             return None, None, (f"mode='at_angle': Fusion rejected these inputs (setByAngle returned "
                                 "false).")
         obj = comp.constructionPlanes.add(cpi)
-        extra = {"angle_deg": float(angle)}
-        new_normal = _geom.unit_vector(safe(lambda: obj.geometry.normal)) if obj else None
-        dot = _dot3(base_normal, new_normal)
+        extra, merr = _landed_angle(obj, want_rad, angle, m)
+        if merr:
+            return None, None, merr
+        # Both normals through _datum_geometry: 'plane' resolves either to a NATIVE construction
+        # plane (component-local, lifted here) or to a proxy-resolved face (already world), so the
+        # dot compares one space against itself.
+        base_normal = _geom.unit_vector(safe(lambda: _datum_geometry(design, base).normal))
+        new_normal = _geom.unit_vector(safe(lambda: _datum_geometry(design, obj).normal)) if obj else None
+        dot = _geom.dot(base_normal, new_normal)
         if dot is not None:
             extra["normal_changed"] = bool(dot < 0.999999)
+        elif _space_unread(design, base) or _space_unread(design, obj):
+            extra["normal_changed"] = None
+            extra["space_unread"] = True
+        return obj, extra, None
+
+    if m == "at_angle_on_face":
+        base, err = _PLANE.resolve(plane_raw)
+        if err:
+            return None, None, err
+        face, err = _FACE.resolve(face_raw)
+        if err:
+            return None, None, err
+        cerr = _need_val(face, "face", m)
+        if cerr:
+            return None, None, cerr
+        cerr = _require_curved_face(face, m)
+        if cerr:
+            return None, None, cerr
+        val, want_rad, verr = _angle_value_input(angle, design)
+        if verr:
+            return None, None, verr
+        cpi = comp.constructionPlanes.createInput()
+        # setByAngleOnCurvedFace(curvedFace, angle, planarEntity) rotates about the axis INFERRED
+        # from the curved face - there is no axis argument. angle=0 lands the plane parallel to
+        # planarEntity (measured).
+        if not cpi.setByAngleOnCurvedFace(face, val, base):
+            return None, None, ("mode='at_angle_on_face': Fusion rejected these inputs "
+                                "(setByAngleOnCurvedFace returned false).")
+        # A 'plane' whose NORMAL is parallel to the inferred axis leaves the angle undefined:
+        # setByAngleOnCurvedFace returns true and add() then raises '3 : reference planarEntity must
+        # not be perpendicular with axis input', which names its own offender, so no pre-guard.
+        obj = comp.constructionPlanes.add(cpi)
+        extra, merr = _landed_angle(obj, want_rad, angle, m)
+        if merr:
+            return None, None, merr
+        extra["angle_from"] = _inputs.surface_ref_label(base)
+        g = _datum_geometry(design, obj)
+        dot = _geom.dot(_geom.unit_vector(safe(lambda: g.normal), decimals=_GATE_DECIMALS),
+                    _geom.unit_vector(safe(lambda: face.geometry.axis), decimals=_GATE_DECIMALS))
+        # Cylinder/Cone .origin is the centre of the base, i.e. a point ON the inferred axis - so
+        # the plane contains the whole axis when the axis direction lies in it and that point does.
+        on_axis = _on_plane(*_plane_offset(safe(lambda: g.normal), safe(lambda: g.origin),
+                                           safe(lambda: face.geometry.origin)))
+        if dot is not None and on_axis is not None:
+            extra["contains_face_axis"] = bool(abs(dot) <= _COINCIDENT_REL_TOL and on_axis)
+        elif _space_unread(design, obj):
+            extra["contains_face_axis"] = None
+            extra["space_unread"] = True
+        return obj, extra, None
+
+    if m == "offset_through_point":
+        base, err = _PLANE.resolve(plane_raw)
+        if err:
+            return None, None, err
+        pts, err = _point_operands(points_raw, 1, m, comp, design, ops)
+        if err:
+            return None, None, err
+        cpi = comp.constructionPlanes.createInput()
+        if not cpi.setByOffsetThroughPoint(base, pts[0]):
+            return None, None, ("mode='offset_through_point': Fusion rejected these inputs "
+                                "(setByOffsetThroughPoint returned false).")
+        obj = comp.constructionPlanes.add(cpi)
+        # The point DEFINES the offset, so the created plane passes through it exactly (measured) -
+        # a non-zero distance means the plane that landed is not the one that was asked for.
+        g = _datum_geometry(design, obj)
+        dist, lever = _point_plane_offset(g, ops[-1].get("world_cm"))
+        on = _on_plane(dist, lever)
+        if on is False:
+            return None, None, (f"mode='offset_through_point': Fusion reported success but the "
+                                f"plane it created misses the point by {abs(dist):.6f} cm - an "
+                                f"offset-through-point plane passes through it exactly. The datum "
+                                f"'{safe(lambda: obj.name)}' was added and is still in the design.")
+        if on:
+            return obj, {"passes_through_point": True}, None
+        if _space_unread(design, obj):
+            return obj, {"passes_through_point": None, "space_unread": True}, None
+        return obj, {}, None
+
+    if m == "on_path":
+        to_obj, err = _TO_OBJECT.resolve(to_object_raw)
+        if err:
+            return None, None, err
+        if to_obj is not None:
+            if at_raw not in (None, "") or (dtype_raw or "").strip():
+                return None, None, ("mode='on_path': 'to_object' places the plane AT that point "
+                                    "(shifted by 'offset'), so it cannot be combined with 'at' or "
+                                    "'distance_type' - pass one or the other.")
+            lifted, err = _lifted("to_object", [to_obj], comp, design, ops)
+            if err:
+                return None, None, err
+            to_obj = lifted[0]
+            val, _offset_cm, verr = _inputs.length_value_input(offset, k, design, "offset")
+            if verr:
+                return None, None, verr
+            left_out = []
+            path, label, perr = _inputs.build_path(comp, path_raw, left_out=left_out)
+            if perr:
+                return None, None, perr
+            cpi = comp.constructionPlanes.createInput()
+            # setByPathToObject lands the plane at toObject's own along-path position plus a SIGNED
+            # along-path offset; the two arrive as SEPARATE ModelParameters on the definition.
+            if not cpi.setByPathToObject(path, to_obj, val):
+                return None, None, ("mode='on_path': Fusion rejected these inputs "
+                                    "(setByPathToObject returned false).")
+            obj = comp.constructionPlanes.add(cpi)
+            # A to-object placement is physical too, and its offset can carry the plane past the
+            # path end as readily as a raw distance can (measured) - so it gets the same extent
+            # reading and the same off-path disclosure.
+            extra = {"path": label, "to_object": True, "offset": _inputs.expression_report(offset),
+                     "path_extrapolates": True}
+            warning = _path_common.path_chain_warning(
+                safe(lambda: path.count), _path_common.path_sketch_curve_count(comp, path_raw),
+                "datum", left_out)
+            if warning:
+                extra["path_warning"] = warning
+            extra.update(_landed_path_report(obj))
+            extra.update(_path_extent_report(obj, path, 1.0 / k, with_offset=True))
+            return obj, extra, None
+        path, dtype, val, extra, perr = _on_path_distance(comp, design, k, path_raw, at_raw,
+                                                          dtype_raw, m)
+        if perr:
+            return None, None, perr
+        cpi = comp.constructionPlanes.createInput()
+        # setByPath orients the plane normal to the path at the placement point (measured).
+        if not cpi.setByPath(path, dtype, val):
+            return None, None, ("mode='on_path': Fusion rejected these inputs (setByPath returned "
+                                "false).")
+        obj = comp.constructionPlanes.add(cpi)
+        extra.update(_landed_path_report(obj))
+        if extra["distance_type"] == "absolute":
+            extra.update(_path_extent_report(obj, path, 1.0 / k))
         return obj, extra, None
 
     if m == "three_points":
-        pts, err = _POINTS.resolve(points_raw)
+        pts, err = _point_operands(points_raw, 3, m, comp, design, ops)
         if err:
             return None, None, err
-        cerr = _need(pts, 3, "points", m)
-        if cerr:
-            return None, None, cerr
         cpi = comp.constructionPlanes.createInput()
         # Fails if the points do not form a triangle (two coincident, or all three collinear) - live API doc.
         if not cpi.setByThreePoints(pts[0], pts[1], pts[2]):
             return None, None, ("mode='three_points': Fusion rejected these points (setByThreePoints "
                                 "returned false) - they must form a triangle (no two coincident, not "
                                 "all three collinear).")
-        return comp.constructionPlanes.add(cpi), {"point_count": 3}, None
+        obj = comp.constructionPlanes.add(cpi)
+        # A plane through three points holds all three, so its normal follows from them too.
+        miss = _points_off(ops, _off_plane(_datum_geometry(design, obj)))
+        if miss is not None and miss > _INCIDENCE_TOL_CM:
+            return None, None, _missed(m, obj, "plane", miss, units, k)
+        return obj, {"point_count": 3, "passes_through_points": (True if miss is not None
+                                                                 else None)}, None
 
     if m == "midplane":
         p1, err = _PLANE.resolve(plane_raw)
@@ -311,25 +842,20 @@ def _plane_datum(m, comp, design, k, plane_raw, plane2_raw, offset, edges_raw, a
         cerr = _require_curved_face(face, m)
         if cerr:
             return None, None, cerr
-        pts, err = _POINTS.resolve(points_raw)
+        pts, err = _point_operands(points_raw, 1, m, comp, design, ops)
         if err:
             return None, None, err
-        cerr = _need(pts, 1, "points", m)
-        if cerr:
-            return None, None, cerr
         cpi = comp.constructionPlanes.createInput()
         if not cpi.setByTangentAtPoint(face, pts[0]):
             return None, None, ("mode='tangent_at_point': Fusion rejected these inputs "
                                 "(setByTangentAtPoint returned false).")
-        return comp.constructionPlanes.add(cpi), {}, None
+        obj = comp.constructionPlanes.add(cpi)
+        return obj, _through_report(ops, _off_plane(_datum_geometry(design, obj)), k), None
 
     if m == "two_edges":
-        eds, err = _EDGES.resolve(edges_raw)
+        eds, err = _line_operands(edges_raw, m, comp, design, ops)
         if err:
             return None, None, err
-        cerr = _need(eds, 2, "edges", m)
-        if cerr:
-            return None, None, cerr
         cpi = comp.constructionPlanes.createInput()
         # Fails if the two linear entities are not coplanar - live API doc.
         if not cpi.setByTwoEdges(eds[0], eds[1]):
@@ -337,18 +863,158 @@ def _plane_datum(m, comp, design, k, plane_raw, plane2_raw, offset, edges_raw, a
                                 "returned false) - the two entities must be coplanar and linear.")
         return comp.constructionPlanes.add(cpi), {}, None
 
+    if m == "perpendicular_to_plane":
+        base, err = _PLANE.resolve(plane_raw)
+        if err:
+            return None, None, err
+        through = points_raw not in (None, "", [])
+        offset_given = _inputs.looks_like_expression(offset) or bool(offset)
+        if through and offset_given:
+            return None, None, ("mode='perpendicular_to_plane' is placed by 'offset' OR through "
+                                "one of 'points', not both. Drop one.")
+        cpi = comp.constructionPlanes.createInput()
+        offset_cm = None
+        if through:
+            pts, err = _point_operands(points_raw, 1, m, comp, design, ops)
+            if err:
+                return None, None, err
+            done = cpi.setByPerpendicularToPlane(base, None, pts[0])
+        elif offset_given:
+            val, offset_cm, verr = _inputs.length_value_input(offset, k, design, "offset")
+            if verr:
+                return None, None, verr
+            done = cpi.setByPerpendicularToPlane(base, val)
+        else:
+            done = cpi.setByPerpendicularToPlane(base)
+        if not done:
+            return None, None, ("mode='perpendicular_to_plane': Fusion rejected these inputs "
+                                "(setByPerpendicularToPlane returned false).")
+        obj = comp.constructionPlanes.add(cpi)
+        left = (f" The datum '{safe(lambda: obj.name)}' was added and is still in the design - "
+                "remove it with design_delete_feature.")
+        g = _datum_geometry(design, obj)
+        dot = _geom.dot(
+            _geom.unit_vector(safe(lambda: _datum_geometry(design, base).normal),
+                              decimals=_GATE_DECIMALS),
+            _geom.unit_vector(safe(lambda: g.normal), decimals=_GATE_DECIMALS))
+        if dot is not None and abs(dot) > _COINCIDENT_REL_TOL:
+            return None, None, ("mode='perpendicular_to_plane': Fusion reported success but the "
+                                f"plane it created is not perpendicular to 'plane' (the unit "
+                                f"normals' dot product reads {dot:.9f}, not 0)." + left)
+        extra = {"perpendicular_to": _inputs.surface_ref_label(base),
+                 "perpendicular": True if dot is not None else None}
+        if dot is None and (_space_unread(design, base) or _space_unread(design, obj)):
+            extra["space_unread"] = True
+        if through:
+            dist, lever = _point_plane_offset(g, ops[-1].get("world_cm"))
+            on = _on_plane(dist, lever)
+            if on is False:
+                return None, None, ("mode='perpendicular_to_plane': Fusion reported success but "
+                                    f"the plane it created misses the point by {abs(dist):.6f} cm."
+                                    + left)
+            extra["passes_through_point"] = on
+        if offset_cm is not None:
+            landed = safe(lambda: obj.definition.distance.value)
+            if isinstance(landed, (int, float)) and not isinstance(landed, bool):
+                if abs(landed - offset_cm) > _common.EXTENT_MATCH_TOL_CM:
+                    return None, None, ("mode='perpendicular_to_plane': Fusion reported success "
+                                        f"but the plane reads back an offset of "
+                                        f"{round(landed / k, 6)} {units}, not the requested "
+                                        f"{round(offset_cm / k, 6)} {units}." + left)
+                extra["offset"] = round(landed / k, 6)
+                pname = safe(lambda: obj.definition.distance.name)
+                if pname:
+                    extra["model_parameters"] = {"offset": pname}
+            else:
+                extra["offset"] = None
+                extra["offset_requested"] = _inputs.expression_report(offset)
+        return obj, extra, None
+
+    if m == "tangent":
+        face, err = _FACE.resolve(face_raw)
+        if err:
+            return None, None, err
+        cerr = _need_val(face, "face", m)
+        if cerr:
+            return None, None, cerr
+        if safe(lambda: face.geometry.surfaceType) != adsk.core.SurfaceTypes.CylinderSurfaceType:
+            return None, None, ("mode='tangent' needs a CYLINDRICAL 'face' (got a "
+                                f"{_surface_label(face)} face). plane mode 'tangent_at_point' takes "
+                                "a cone, at a point on it.")
+        base, err = _PLANE.resolve(plane_raw)
+        if err:
+            return None, None, err
+        axis = _geom.unit_vector(safe(lambda: face.geometry.axis), decimals=_GATE_DECIMALS)
+        base_normal = _geom.unit_vector(safe(lambda: _datum_geometry(design, base).normal),
+                                        decimals=_GATE_DECIMALS)
+        lined_up = _geom.dot(axis, base_normal)
+        # The square-to-the-axis refusal is established for a face read in its own component; on
+        # a face placed through an occurrence Fusion's own answer is passed on below.
+        placed = safe(lambda: face.assemblyContext) is not None
+        if (not placed and lined_up is not None
+                and abs(abs(lined_up) - 1.0) <= _COINCIDENT_REL_TOL):
+            return None, None, ("mode='tangent': 'plane' is square to the cylinder's axis, so no "
+                                "angle can be measured from it. Pass a reference plane the axis "
+                                "lies along (one whose normal is perpendicular to the axis).")
+        val, want_rad, verr = _angle_value_input(angle, design)
+        if verr:
+            return None, None, verr
+        cpi = comp.constructionPlanes.createInput()
+        if not cpi.setByTangent(face, val, base):
+            return None, None, ("mode='tangent': Fusion rejected these inputs (setByTangent "
+                                "returned false).")
+        try:
+            obj = comp.constructionPlanes.add(cpi)
+        except Exception as e:
+            return None, None, (f"mode='tangent': Fusion refused this face and reference plane "
+                                f"({e}). Nothing was created. Try another reference 'plane'"
+                                + ("; for a cylinder in a placed component the accepted planes "
+                                   "differ from those of an unplaced one." if placed else "."))
+        extra, merr = _landed_angle(obj, want_rad, angle, m)
+        if merr:
+            return None, None, merr
+        extra["angle_from"] = _inputs.surface_ref_label(base)
+        # Tangent to a cylinder: the plane's normal is square to the axis and the plane sits one
+        # radius from a point on the axis (Cylinder.origin).
+        g = _datum_geometry(design, obj)
+        square = _geom.dot(_geom.unit_vector(safe(lambda: g.normal), decimals=_GATE_DECIMALS), axis)
+        dist, _lever = _plane_offset(safe(lambda: g.normal), safe(lambda: g.origin),
+                                     safe(lambda: face.geometry.origin))
+        radius = safe(lambda: face.geometry.radius)
+        if None in (square, dist, radius):
+            extra["tangent_to_face"] = None
+            if _space_unread(design, obj):
+                extra["space_unread"] = True
+            return obj, extra, None
+        gap = abs(abs(dist) - radius)
+        if abs(square) > _COINCIDENT_REL_TOL or gap > _INCIDENCE_TOL_CM:
+            return None, None, ("mode='tangent': Fusion reported success but the plane it created "
+                                f"is not tangent to the cylinder: it sits {round(abs(dist) / k, 6)} "
+                                f"{units} from the axis against a radius of "
+                                f"{round(radius / k, 6)} {units}. The datum "
+                                f"'{safe(lambda: obj.name)}' was added and is still in the design "
+                                "- remove it with design_delete_feature.")
+        extra["tangent_to_face"] = True
+        return obj, extra, None
+
     return None, None, f"Unhandled plane mode '{m}'."
 
 
-def _axis_datum(m, comp, design, k, x, y, z, axis_raw, plane_raw, plane2_raw, face_raw, points_raw):
+def _axis_datum(m, comp, design, k, units, x, y, z, axis_raw, plane_raw, plane2_raw, face_raw,
+                points_raw, ops):
     if m in ("", "edge", "world"):
         ax, aerr = _AXIS.resolve(axis_raw)
         if aerr:
             return None, None, aerr
         if ax[0] == "edge":
+            line, lerr = _lifted("axis", [ax[1]], comp, design, ops)
+            if lerr:
+                return None, None, lerr
             # Edge-defined axis: setByEdge is parametric-LEGAL (setByLine is not) - confirmed live.
             cai = comp.constructionAxes.createInput()
-            cai.setByEdge(ax[1])
+            if not cai.setByEdge(line[0]):
+                return None, None, ("mode='edge': Fusion rejected this edge (setByEdge returned "
+                                    "false).")
             obj = comp.constructionAxes.add(cai)
         else:
             blocked = _direct_only_block(design, "axis")
@@ -358,7 +1024,9 @@ def _axis_datum(m, comp, design, k, x, y, z, axis_raw, plane_raw, plane2_raw, fa
             origin = adsk.core.Point3D.create(float(x) * k, float(y) * k, float(z) * k)
             line = adsk.core.InfiniteLine3D.create(origin, adsk.core.Vector3D.create(vx, vy, vz))
             cai = comp.constructionAxes.createInput()
-            cai.setByLine(line)
+            if not cai.setByLine(line):
+                return None, None, ("mode='world': Fusion rejected this world axis (setByLine "
+                                    "returned false).")
             obj = comp.constructionAxes.add(cai)
         return obj, {"through": {"x": float(x), "y": float(y), "z": float(z)},
                     "axis": (axis_raw or "z").strip().lower()}, None
@@ -373,32 +1041,57 @@ def _axis_datum(m, comp, design, k, x, y, z, axis_raw, plane_raw, plane2_raw, fa
         cerr = _require_curved_face(face, m)
         if cerr:
             return None, None, cerr
-        face_axis = _geom.unit_vector(safe(lambda: face.geometry.axis))
         cai = comp.constructionAxes.createInput()
         if not cai.setByCircularFace(face):
             return None, None, ("mode='circular_face': Fusion rejected this face "
                                 "(setByCircularFace returned false).")
         obj = comp.constructionAxes.add(cai)
         extra = {}
-        new_dir = _geom.unit_vector(safe(lambda: obj.geometry.direction)) if obj else None
-        dot = _dot3(face_axis, new_dir)
+        # Both directions are read AFTER the add: it recomputes the design, and an uncaptured
+        # occurrence move reverts on that recompute (measured), so a face axis read before it
+        # would be compared against a placement the call no longer leaves in the document.
+        face_axis = _geom.unit_vector(safe(lambda: face.geometry.axis))
+        # The face proxy's axis reads WORLD; ConstructionAxis.geometry never does (measured, even
+        # through createForAssemblyContext), so the face's OWN occurrence's matrix lifts the new
+        # axis's local direction/origin into that same WORLD frame before the two are dotted.
+        occ = safe(lambda: face.assemblyContext)
+        g = _datum_geometry(design, obj, comp, occ) if obj else None
+        new_dir = _geom.unit_vector(safe(lambda: g.direction)) if g is not None else None
+        if g is not None:
+            extra["frame"] = "world"
+            extra["geometry"] = {"direction": new_dir,
+                                 "origin": _common.ptxyz(safe(lambda: g.origin), 1.0 / k)}
+        else:
+            extra["frame"] = "component"
+        dot = _geom.dot(face_axis, new_dir)
         if dot is not None:
             extra["aligned_to_face_axis"] = bool(abs(dot) > 0.999999)
+        elif g is None:
+            extra["aligned_to_face_axis"] = None
+            extra["axis_frame_unresolved"] = True
         return obj, extra, None
 
     if m == "two_points":
-        pts, err = _POINTS.resolve(points_raw)
+        pts, err = _point_operands(points_raw, 2, m, comp, design, ops)
         if err:
             return None, None, err
-        cerr = _need(pts, 2, "points", m)
-        if cerr:
-            return None, None, cerr
         cai = comp.constructionAxes.createInput()
         # Fails if the two points are coincident - live API doc.
         if not cai.setByTwoPoints(pts[0], pts[1]):
             return None, None, ("mode='two_points': Fusion rejected these points (setByTwoPoints "
                                 "returned false) - they must not be coincident.")
-        return comp.constructionAxes.add(cai), {}, None
+        obj = comp.constructionAxes.add(cai)
+        # The axis reads component-LOCAL (see circular_face), so it is lifted by the placement.
+        g = _datum_geometry(design, obj, comp, safe(lambda: design.activeOccurrence))
+        miss = _points_off(ops, _off_line(g)) if g is not None else None
+        if miss is not None and miss > _INCIDENCE_TOL_CM:
+            return None, None, _missed(m, obj, "axis", miss, units, k)
+        extra = {"passes_through_points": True if miss is not None else None,
+                 "frame": "world" if g is not None else "component"}
+        if g is not None:
+            extra["geometry"] = {"direction": _geom.unit_vector(safe(lambda: g.direction)),
+                                 "origin": _common.ptxyz(safe(lambda: g.origin), 1.0 / k)}
+        return obj, extra, None
 
     if m == "two_planes":
         p1, err = _PLANE.resolve(plane_raw)
@@ -424,12 +1117,9 @@ def _axis_datum(m, comp, design, k, x, y, z, axis_raw, plane_raw, plane2_raw, fa
         cerr = _need_val(face, "face", m)
         if cerr:
             return None, None, cerr
-        pts, err = _POINTS.resolve(points_raw)
+        pts, err = _point_operands(points_raw, 1, m, comp, design, ops)
         if err:
             return None, None, err
-        cerr = _need(pts, 1, "points", m)
-        if cerr:
-            return None, None, cerr
         face_normal = _geom.unit_vector(safe(lambda: face.geometry.normal))
         cai = comp.constructionAxes.createInput()
         if not cai.setByPerpendicularAtPoint(face, pts[0]):
@@ -437,16 +1127,45 @@ def _axis_datum(m, comp, design, k, x, y, z, axis_raw, plane_raw, plane2_raw, fa
                                 "(setByPerpendicularAtPoint returned false).")
         obj = comp.constructionAxes.add(cai)
         extra = {}
-        new_dir = _geom.unit_vector(safe(lambda: obj.geometry.direction)) if obj else None
-        dot = _dot3(face_normal, new_dir)
+        # Same space split as circular_face: the face reads WORLD, the fresh axis reads LOCAL.
+        new_dir = _geom.unit_vector(safe(lambda: _datum_geometry(design, obj).direction)) if obj else None
+        dot = _geom.dot(face_normal, new_dir)
         if dot is not None:
             extra["aligned_to_face_normal"] = bool(abs(dot) > 0.999999)
+        elif _space_unread(design, obj):
+            extra["aligned_to_face_normal"] = None
+            extra["space_unread"] = True
+        g = _datum_geometry(design, obj, comp, safe(lambda: design.activeOccurrence))
+        extra.update(_through_report(ops, _off_line(g), k) if g is not None
+                     else {"passes_through_point": None})
         return obj, extra, None
 
     return None, None, f"Unhandled axis mode '{m}'."
 
 
-def _point_datum(m, comp, design, k, x, y, z, plane_raw, plane2_raw, plane3_raw, edges_raw):
+def _point_datum(m, comp, design, k, units, x, y, z, plane_raw, plane2_raw, plane3_raw, edges_raw,
+                 path_raw, at_raw, dtype_raw, to_object_raw, points_raw, ops):
+    if m == "at_point":
+        pts, err = _point_operands(points_raw, 1, m, comp, design, ops)
+        if err:
+            return None, None, err
+        cpi = comp.constructionPoints.createInput()
+        if not cpi.setByPoint(pts[0]):
+            return None, None, ("mode='at_point': Fusion rejected this point (setByPoint returned "
+                                "false).")
+        obj = comp.constructionPoints.add(cpi)
+        # A datum point's .geometry reads in its component's space; the placement lifts it.
+        at = _inputs.placed_point_cm(obj, safe(lambda: design.activeOccurrence))
+        want = ops[-1].get("world_cm")
+        if at is None or not want:
+            return obj, {"at_operand": None}, None
+        miss = sum((a - b) ** 2 for a, b in zip(at, want)) ** 0.5
+        if miss > _INCIDENCE_TOL_CM:
+            return None, None, _missed(m, obj, "point", miss, units, k)
+        return obj, {"at_operand": True, "world": {"x": round(at[0] / k, 6),
+                                                   "y": round(at[1] / k, 6),
+                                                   "z": round(at[2] / k, 6)}}, None
+
     if m == "coordinate":
         # setByPoint(Point3D) is direct-edit-only - the ModeGuard refuses cleanly BEFORE the doomed
         # mutation (and gives the correct-direction remedy).
@@ -454,7 +1173,9 @@ def _point_datum(m, comp, design, k, x, y, z, plane_raw, plane2_raw, plane3_raw,
         if blocked:
             return None, None, blocked
         cpi = comp.constructionPoints.createInput()
-        cpi.setByPoint(adsk.core.Point3D.create(float(x) * k, float(y) * k, float(z) * k))
+        if not cpi.setByPoint(adsk.core.Point3D.create(float(x) * k, float(y) * k, float(z) * k)):
+            return None, None, ("mode='coordinate': Fusion rejected this coordinate (setByPoint "
+                                "returned false).")
         obj = comp.constructionPoints.add(cpi)
         return obj, {"at": {"x": float(x), "y": float(y), "z": float(z)}}, None
 
@@ -474,12 +1195,9 @@ def _point_datum(m, comp, design, k, x, y, z, plane_raw, plane2_raw, plane3_raw,
         return comp.constructionPoints.add(cpi), {}, None
 
     if m == "two_edges":
-        eds, err = _EDGES.resolve(edges_raw)
+        eds, err = _line_operands(edges_raw, m, comp, design, ops)
         if err:
             return None, None, err
-        cerr = _need(eds, 2, "edges", m)
-        if cerr:
-            return None, None, cerr
         cpi = comp.constructionPoints.createInput()
         if not cpi.setByTwoEdges(eds[0], eds[1]):
             return None, None, ("mode='two_edges': Fusion rejected these edges (setByTwoEdges "
@@ -527,12 +1245,37 @@ def _point_datum(m, comp, design, k, x, y, z, plane_raw, plane2_raw, plane3_raw,
                                 "plane.")
         return comp.constructionPoints.add(cpi), {}, None
 
+    if m == "on_path":
+        # ConstructionPointInput carries setByPath but NOT setByPathToObject (measured) - to-object
+        # placement exists for the plane kind only, so the point kind refuses it instead of
+        # silently dropping the input.
+        if (to_object_raw or "").strip():
+            return None, None, ("mode='on_path' with kind='point': 'to_object' is plane-only - "
+                                "ConstructionPointInput has no setByPathToObject. Use kind='plane', "
+                                "or place the point with 'at' and distance_type='absolute'.")
+        path, dtype, val, extra, perr = _on_path_distance(comp, design, k, path_raw, at_raw,
+                                                          dtype_raw, m)
+        if perr:
+            return None, None, perr
+        cpi = comp.constructionPoints.createInput()
+        # Same (path, distanceType, distance) triple as the plane kind; the created point's
+        # coordinates come back in the payload's 'geometry'.
+        if not cpi.setByPath(path, dtype, val):
+            return None, None, ("mode='on_path': Fusion rejected these inputs (setByPath returned "
+                                "false).")
+        obj = comp.constructionPoints.add(cpi)
+        extra.update(_landed_path_report(obj))
+        if extra["distance_type"] == "absolute":
+            extra.update(_path_extent_report(obj, path, 1.0 / k))
+        return obj, extra, None
+
     return None, None, f"Unhandled point mode '{m}'."
 
 
 def handler(kind: str = "point", mode: str = "", x: float = 0.0, y: float = 0.0, z: float = 0.0,
             axis: str = "z", plane: str = "xy", plane2: str = "", plane3: str = "",
-            edges=None, points=None, face: str = "", angle: float = 0.0,
+            edges=None, points=None, face: str = "", angle=0.0,
+            path=None, at=None, distance_type: str = "", to_object: str = "",
             offset: float = 0.0, units: str = "mm", name: str = "") -> dict:
     """See TOOL_DESCRIPTION."""
     k = scale(units)
@@ -545,85 +1288,145 @@ def handler(kind: str = "point", mode: str = "", x: float = 0.0, y: float = 0.0,
     if merr:
         return error(merr)
 
-    design = _common.design()
-    if not design:
-        return error("No active design. Create or open a document first (see doc_new).")
+    design, design_refusal = _common.require_design()
+    if design_refusal is not None:
+        return design_refusal
     comp = target_component(design)
 
+    ops = []           # every operand's frame and owner, in the order resolved
     try:
         if knd == "point":
-            obj, extra, berr = _point_datum(m, comp, design, k, x, y, z, plane, plane2, plane3, edges)
+            obj, extra, berr = _point_datum(m, comp, design, k, units, x, y, z, plane, plane2,
+                                            plane3, edges, path, at, distance_type, to_object,
+                                            points, ops)
         elif knd == "axis":
-            obj, extra, berr = _axis_datum(m, comp, design, k, x, y, z, axis, plane, plane2, face, points)
+            obj, extra, berr = _axis_datum(m, comp, design, k, units, x, y, z, axis, plane, plane2,
+                                           face, points, ops)
         else:
-            obj, extra, berr = _plane_datum(m, comp, design, k, plane, plane2, offset, edges, angle, face, points)
+            obj, extra, berr = _plane_datum(m, comp, design, k, units, plane, plane2, offset, edges,
+                                            angle, face, points, path, at, distance_type, to_object,
+                                            ops)
         if berr:
-            return error(berr)
+            return error(berr + _through_clause(ops))
     except Exception as e:
-        return _env_error(e)
+        return _env_error(e, _through_clause(ops))
 
     if not obj:
         return error(f"Construction {knd} creation returned nothing.")
-    nm = (name or "").strip()
-    if nm:
-        safe(lambda: setattr(obj, "name", nm))
+    elsewhere = _common.same_component(safe(lambda: obj.component), comp)
+    if elsewhere is False:
+        return error(f"Fusion reported success but the datum '{safe(lambda: obj.name)}' reads "
+                     f"component '{safe(lambda: obj.component.name)}', not "
+                     f"'{safe(lambda: comp.name)}' where it was built. It is still in the design - "
+                     "remove it with design_delete_feature.")
+    # apply_rename, not a swallowed setattr: a declined/deduped datum rename is disclosed.
+    datum_name, rename_warning = _common.apply_rename(obj, name)
 
+    # The datum's own entityToken, so the next call can point AT what was just created - it is what
+    # AxisRef/PlaneRef resolve a datum handle through. Published null, never omitted, when unread.
+    handle = safe(lambda: obj.entityToken) or None
     out = {
     "created": True,
     "kind": knd,
     "mode": m,
-    "name": safe(lambda: obj.name),
+    "name": datum_name,
     "component": safe(lambda: comp.name),
     "units": units,
-    "geometry": _geometry_readback(knd, obj, 1.0 / k),
+    "handle": handle,
+    "geometry": _geometry_readback(knd, design, obj, 1.0 / k),
     "note": "Construction datum created - snap joints/sketches to it (e.g. joint_create_origin).",
     }
+    if rename_warning:
+        out["rename_warning"] = rename_warning
+    if handle:
+        out["note"] += " " + _HANDLE_NOTE[knd]
+    if knd == "plane":
+        out["note"] += _SKETCH_ORIGIN_NOTE
     out.update(extra or {})
+    if out.pop("path_warning", ""):
+        out["note"] += " " + extra["path_warning"]
+    # One disclosure for every null the active occurrence's space cost us - the mode's own claim
+    # (flagged by the builder) and/or the geometry read-back, which comes back empty for the same
+    # reason.
+    space_noted = out.pop("space_unread", False) or _space_unread(design, obj)
+    if space_noted:
+        out["note"] += _UNREAD_SPACE_NOTE
+    if out.pop("axis_frame_unresolved", False):
+        out["note"] += _AXIS_FRAME_UNRESOLVED_NOTE
+    if "offset_requested" in out:
+        out["note"] += (" offset is null: the created plane's distance parameter did not read "
+                        "back, so 'offset_requested' was not compared with what landed.")
+    if out.pop("angle_unread", False):
+        out["note"] += (" angle_deg is null: the created plane's angle parameter did not read back, "
+                        "so the landed angle was not compared to the request.")
+    # An absolute placement measured to be INSIDE the path needs no warning at all - 'path_length'
+    # and 'along_path' already say where it sits. The warning is for the one that landed outside,
+    # and the generic form for the path whose length could not be measured.
+    if out.pop("path_extrapolates", False):
+        if out.get("beyond_path"):
+            out["note"] += _OFF_PATH_NOTE
+        elif "beyond_path" not in out:
+            out["note"] += _PATH_EXTRAPOLATE_NOTE
     if out.get("model_parameters"):
-        out["note"] += (" The offset is a model parameter (see 'model_parameters') - param_set it to "
-                        "an expression to drive this plane parametrically.")
+        out["note"] += (" The names in 'model_parameters' are this datum's own model parameters - "
+                        "param_set one to an expression to drive the datum parametrically.")
+    if out.get("passes_through_point") is False:
+        out["note"] += (" passes_through_point is false: the created datum misses the operand "
+                        "point by 'point_offset', in 'units'.")
+    unread = [key for key in ("passes_through_point", "passes_through_points", "at_operand")
+              if key in out and out[key] is None]
+    if unread and not space_noted:
+        out["note"] += (f" {unread[0]} is null: the datum's or an operand's world position did "
+                        "not read, so the two were not compared.")
+    if ops:
+        out["operands"] = _published_operands(ops, 1.0 / k)
+        out["note"] += (" 'operands' is where each input sat in WORLD space when it was used, with "
+                        "its owner and the occurrence it was read through.")
+        if any(op.get("world_cm") is None for op in ops):
+            out["note"] += (" An operand's world position did not read, so its datum was not "
+                            "checked against it.")
     return ok(out)
 
 
 TOOL_DESCRIPTION = (
-    "Add construction geometry (reference datums) in the active component. 'kind': point|axis|"
-    "plane; 'mode' picks the method within kind (default: legacy - offset/edge-or-world/"
-    "coordinate). Modes + extra inputs:\n"
-    "plane: offset (plane, offset) | at_angle (1 edge, angle, plane) | three_points (3 points) | "
-    "midplane (plane, plane2) | tangent_at_point (face, 1 point) | two_edges (2 edges).\n"
-    "axis: edge/world (axis, unchanged) | circular_face (face) | two_points (2 points) | "
-    "two_planes (plane, plane2) | perpendicular_at_point (face, 1 point).\n"
-    "point: coordinate (x, y, z) | circle_center (1 edge) | two_edges (2 edges) | three_planes "
-    "(plane, plane2, plane3) | edge_plane (1 edge, plane).\n"
-    "'edges'/'points' are find_geometry handle LISTS (edge/vertex, not sketch/construction "
-    "points); 'face' a find_geometry face handle. Coordinates/offset in 'units' (mm default), "
-    "'angle' in degrees. IMPORTANT: only a bare coordinate point / world-axis-through-a-point "
-    "needs DIRECT-modeling; every geometry-based mode is parametric-legal. 'name' optionally "
-    "names the result."
+    "Add a construction point, axis or plane; each 'mode' reads its own inputs."
 )
 
 construction_tool = (
     Tool.create_simple(name="model_construction", description=TOOL_DESCRIPTION)
-    .add_input_property(*_inputs.Choice("kind", ["point", "axis", "plane"], default="point",
-        description="The construction datum kind.").as_property())
+    .add_input_property(*_inputs.Choice("kind", ["point", "axis", "plane"],
+        default="point").as_property())
     .add_input_property(*_MODE.as_property())
-    .add_input_property("x", {"type": "number", "description": "X in 'units' (point/axis location)."})
-    .add_input_property("y", {"type": "number", "description": "Y in 'units' (point/axis location)."})
-    .add_input_property("z", {"type": "number", "description": "Z in 'units' (point/axis location)."})
+    .add_input_property("x", {"type": "number"})
+    .add_input_property("y", {"type": "number"})
+    .add_input_property("z", {"type": "number"})
     .add_input_property(*_AXIS.as_property())
     .add_input_property(*_PLANE.as_property())
-    .add_input_property(*_PLANE2.as_property())
-    .add_input_property(*_PLANE3.as_property())
+    .add_input_property(*_PLANE2.as_property(brief=True))
+    .add_input_property(*_PLANE3.as_property(brief=True))
     .add_input_property(*_EDGES.as_property())
     .add_input_property(*_POINTS.as_property())
     .add_input_property(*_FACE.as_property())
-    .add_input_property("angle", {"type": "number", "description": "Angle in degrees (mode=at_angle)."})
-    .add_input_property("offset", {"type": ["number", "string"], "description": "mode=offset: offset distance in 'units', OR a parameter EXPRESSION string ('StockZ/2', '25 mm') that ties the plane to a live parameter (retargetable via param_set)."})
+    .add_input_property("angle", {"type": ["number", "string"], "description": "Degrees."})
+    .add_input_property("path", {"type": ["string", "array"], "items": {"type": "string"},
+            "description": "An edge 'handle' (chains across TANGENT connections only; the 'path' "
+                           "count is the truth), or 'sketch:<name>'."})
+    .add_input_property("at", {"type": ["number", "string"]})
+    .add_input_property(*_DISTANCE_TYPE.as_property())
+    .add_input_property(*_TO_OBJECT.as_property(brief=True))
+    .add_input_property("offset", {"type": ["number", "string"],
+            "description": "Plane offset, or 'to_object' shift."})
     .add_input_property(*_inputs.UNITS.as_property())
-    .add_input_property("name", {"type": "string", "description": "Optional name for the datum."})
+    .add_input_property("name", {"type": "string"})
     .strict_schema()
 )
-construction_item = Item.create_tool_item(tool=construction_tool, write="write", handler=handler, run_on_main_thread=True)
+construction_item = Item.create_tool_item(
+    tool=construction_tool, write="write", handler=handler, run_on_main_thread=True,
+    verification=Verification(
+        kind="effect",
+        rung="value",
+        evidence_test="tests/unit/test_model_construction.py::TestOffsetReadBack"
+                      "::test_a_mismatched_read_back_errors_naming_both_values"))
 
 
 def register_tool():

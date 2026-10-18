@@ -1,23 +1,17 @@
-"""Lint: every WRITE/DESTRUCTIVE tool declares postconditions - or carries a reasoned exemption.
+"""Check write verification kinds, evidence references, pollers and recorded gap identifiers."""
 
-The postcondition kernel (tools/_assert.py) is the third kind system: _inputs types what a tool is
-GIVEN, _outputs types what it RETURNS, _assert types what it DID (capture -> mutate -> verify).
-Verifying the effect INLINE, in the handler, is the audited NORM here - most write tools construct
-their payload fields or author their error text from a live read-back, so the verify logic stays
-where the values it reads feed straight into the response (the _EXEMPT table below is that audit's
-ledger, one line per tool naming which class its inline verification falls into). The kernel
-DECLARATION (``postconditions=[...]``) is for a DETACHABLE effect - one a shared _assert.Postcondition
-kind can capture/verify without touching handler-local payload assembly. This lint makes the choice a
-structural requirement either way: a write tool either passes postconditions=[...] to
-Item.create_tool_item, or appears in _EXEMPT with a one-line audited reason. The table only ever
-SHRINKS (an entry is deleted by declaring postconditions); adding a new write tool to it needs the
-same deliberation as adding a naming-vocabulary verb.
-"""
-
-import inspect
+import json
+import os
 import re
+import subprocess
+import sys
+import tempfile
 
-from conftest import load_tool, register_all_tools
+import pytest
+
+from conftest import is_write_tool, load_tool, register_all_tools
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
 def _postconditions_of(item):
@@ -33,139 +27,27 @@ def _postconditions_of(item):
     return None
 
 
-# Write tools WITHOUT a kernel declaration. Format: name -> the audited reason it lacks one.
-# Each reason carries its class from a per-handler audit of the actual verify code:
-#   inline: - real verification lives in the handler because it constructs payload fields or
-#             authors error text (the inseparability rule). Appropriate permanently. Machine-checked:
-#             TestInlineExemptionsActuallyReadBack requires the read-back SHAPE in the handler source.
-#   effect: - the payload's own claim IS a live read-back of the mutated state; nothing further
-#             to independently verify.
-#   gap:    - NO effective read-back exists; the platform can report success while changing
-#             nothing and the tool returns ok. Each is a defect awaiting an inline gate or a
-#             new kernel kind, not an accepted state.
-# A few async/system entries keep bespoke reasons. This table only shrinks.
-_EXEMPT = {
-    'appearance_set': 'inline: each appearance assignment is read back; a mismatch lands in failed or errors',
-    'assembly_capture_position': 'inline: snaps.add() is gated and the snapshot count must advance',
-    'assembly_constrain': 'inline: constraint healthState is read after add(); a failed solve is an error',
-    'assembly_ground': 'inline: isGroundToParent is re-read after the set and gates the claim',
-    'assembly_move': 'inline: the transform is re-read; an unchanged pose errors, position is the actual',
-    'assembly_rigid_group': 'inline: rg.occurrences count is read back against the requested member set',
-    'cam_activate_setup': 'inline: target.isActive is re-read after activate() and gates the claim',
-    'cam_apply_template': 'inline: allOperations is recounted around the apply; no growth is an error',
-    'cam_create_operation': 'inline: operations recounted around add(); stale post-launch reads are omitted',
-    'cam_create_setup': 'inline: cam.setups is re-listed after add() to confirm the setup landed',
-    'cam_delete': 'inline: deleteMe() bool is read at the call site and authors the named decline error',
-    'cam_edit_folders': 'inline: rename/move gate on read-backs; create trusts addFolder returning a live object',
-    'cam_edit_operation': 'inline: params re-read for .error post-set (unevaluated -> rollback+error); the observed value is the payload',
-    'cam_edit_setup': 'inline: params re-read for .error post-set (unevaluated -> rollback+error); machine/stock/fixture/wcs writes each re-read and gated',
-    'cam_edit_tools': 'inline: add/remove/create re-fetch the library from its url after persist',
-    'cam_generate': 'effect: the launch handle is the effect; cam_get_status confirms completion separately',
-    'cam_reorder': 'inline: moveBefore/moveAfter bool is read and reported as a named error on false',
-    'cam_save_template': 'inline: the template is re-fetched at new_url (templateAtURL) after the import',
-    'cam_select_geometry': 'inline: selection count is gated post-set; generation is pumped to completion first',
-    'cam_show_toolpath': 'inline: isLightBulbOn is re-read after every set; failed toggles error or are listed',
-    'cam_set_nc_comment': 'inline: each program comment/name is re-read post-set; before/after is the payload',
-    'data_create_folder': 'inline: the parent folder is re-listed to confirm the new folder landed',
-    'data_create_project': 'inline: dataProjects is re-queried to confirm the new project landed',
-    'data_delete_file': 'inline: deleteMe() bool is read at the call site and authors the decline message',
-    'data_delete_folder': 'inline: folder.deleteMe() bool is read at the call site and authors the decline message',
-    'data_switch_hub': 'inline: activeHub is re-read after assignment; a mismatch authors the getter-only error',
-    'data_upload_file': 'inline: a synchronous uploadState=failed errors; completion is the poller (data_get_upload_status)',
-    'design_activate_component': 'inline: activeComponent is re-read and compared to the target after activate()',
-    'design_configure': 'inline: every cell write and the activate are read back; a mismatch is an error',
-    'design_delete_feature': 'inline: timeline health is diffed before/after and authors the downstream warning',
-    'design_delete_occurrence': 'inline: timeline health is diffed before/after and authors the downstream warning',
-    'design_recompute': 'inline: timeline health is diffed around computeAll; new errors are named in new_errors',
-    'design_set_mode': 'inline: designType is re-read after assignment and gates the converted claim',
-    'doc_activate': 'activation is ASYNC - is_active cannot be confirmed synchronously (doc_get confirms)',
-    'doc_close': 'inline: close() bool per document feeds the closed/errors lists and the combined message',
-    'doc_copy': 'inline: post-copy rename reads copied.name back and authors the rename_warning field',
-    'doc_insert_derive': 'inline: healthState/documentReference.isOutOfDate/isDerived and the user-parameter delta are all read back and gate or annotate the payload',
-    'doc_insert_occurrence': 'inline: addByInsert return is gated, the occurrence is checked isValid, and the reference link is verified isReferencedComponent',
-    'doc_new': 'creation is its own evidence - the new doc IS the active document the guard stamps',
-    'doc_open': 'open is ASYNC - the note directs to workspace_orient for confirmation',
-    'doc_restore_version': 'inline: a findFileById re-fetch authors the pending/note fields; cloud promote lags',
-    'doc_save_as': 'inline: the cloud id is ASYNC; the urn prefix check builds document_id in the handler',
-    'doc_update_xref': 'inline: each ref isOutOfDate is re-read after refresh; a still-stale ref is an error',
-    'drawing_create': 'inline: df.id is read back and a missing file_id authors the specific failure text',
-    'joint_at_geometry': 'inline: joint healthState/errorOrWarningMessage build the healthy flag and health_warning, and the moving occurrence origin is diffed before/after to author moved_by',
-    'joint_create_origin': 'inline: a computed anchor is read back and rolled back via deleteMe() past 0.001cm error',
-    'joint_drive': 'inline: rotationValue/slideValue are re-read so value_now reports the clamped actual',
-    'joint_edit': 'inline: post-edit computeAll() + a timeline health walk build timeline_errors_after and note',
-    'joint_motion_link': 'inline: setMotionData failure rolls the link back via deleteMe() and authors the ratio error',
-    'mesh_combine': 'inline: target triangle+body counts are diffed; an unchanged target mesh is an error',
-    'mesh_generate_face_groups': 'inline: faceGroups.count is read back and zero authors the no-groups failure',
-    'mesh_insert': 'inline: the imported mesh_list count is gated and zero authors the empty-import error',
-    'mesh_plane_cut': 'inline: mesh body count is diffed before/after and gates became_split for split_body',
-    'mesh_reduce': 'inline: triangle counts are diffed before/after; an unreduced mesh is an error',
-    'mesh_remesh': 'inline: triangle counts are diffed before/after; an unchanged count is flagged in the payload',
-    'mesh_to_brep': 'inline: BRep body tokens are diffed before/after and author the no-body-produced error',
-    'model_base_feature': 'inline: startEdit/finishEdit bools are checked; a failed start deletes the orphan scope',
-    'model_construction': 'effect: the created datum name + its real geometry (normal/direction/position, read back per kind) are live; construction geometry has no healthState',
-    'model_create_component': 'inline: rename mismatch is read back as name_warning; activate() bool reported as-is',
-    'model_draft': 'inline: healthState is re-read post-add to author the error; faces_drafted reads the feature',
-    'model_set_material': 'inline: each body material name is read back; mismatches land in failed, all-fail errors',
-    'model_shell': 'inline: body volume/faces are diffed before/after and an unchanged body is an error',
-    'model_split': 'inline: healthState and resulting body/face counts are gated; a no-op split is an error',
-    'model_stitch': 'inline: each result body isSolid is read back; became_solid reports the observed truth',
-    'model_sweep': 'inline: a new-body sweep with no result bodies is an error; is_solid drives the note',
-    'param_add': 'inline: timeline health is diffed before/after; a regression rolls back via deleteMe()',
-    'param_delete': 'inline: timeline health is diffed before/after and a regression is a named error',
-    'param_set': 'inline: the summary is re-read post-set; unchanged-with-a-new-expression is an error',
-    'param_set_favorite': 'effect: the payload favorite field IS the live isFavorite re-read after the set',
-    'save_as_mesh': 'inline: meshBodies count is diffed around the add; a body that did not land is an error',
-    'sketch_add_3d_line': 'inline: the created line start/end geometry is read back; constraint failures surface',
-    'sketch_add_geometry': 'inline: each draw call return object is checked and a None authors the no-entity error',
-    'sketch_constrain': 'inline: isFixed is read back for fix/unfix; other kinds gate on the add call return',
-    'sketch_create': 'inline: sketches.add return is gated; the new sketch name/frame is read back into payload',
-    'sketch_delete_entity': 'inline: the curve/point/constraint collection count is read before/after; no drop is an error',
-    'sketch_dimension': 'inline: the reported value is dim.parameter.expression read back after the set',
-    'sketch_project': 'inline: addressable entity counts are diffed before/after; no new entities is an error',
-    'sketch_set_text': 'inline: sketchTexts count is diffed on create; expression before/after read on edit',
-    'surface_delete_face': 'inline: face counts are diffed before/after and author bodies_consumed and the warning',
-    'surface_reverse_normal': 'inline: isParamReversed counts are diffed before/after into reversed_confirmed',
-    'surface_untrim': 'inline: face area is diffed before/after into extent_grew and the conditional note',
-    'sys_execute_script': 'arbitrary user code - there is no declared effect to verify',
-    'sys_reload_addin': 'restarts the server itself - nothing left in-process to verify',
-    'sys_request_selection': 'effect is a user interaction, not a model mutation',
-    'view_set': 'camera/visibility state actions - inline read-backs; not model mutations',
-    'view_section': 'section analyses are view state; clear() has inline count read-back',
-    'view_switch_workspace': 'workspace state read-back is inline; camera/UI state, not model state',
-}
+def _verification_of(item):
+    """The registration's verification classification, or None (mcp_primitives/item.py)."""
+    return getattr(item, "verification", None)
 
 
 class TestPostconditionsDeclared:
-    def test_every_write_tool_declares_or_is_exempt(self):
+    def test_every_write_tool_declares_how_its_effect_is_verified(self):
         missing = []
         for it in register_all_tools():
-            ann = it.primitive.annotations
-            if ann is None or ann.read_only is not False:
+            if not is_write_tool(it):
                 continue                      # read tools mutate nothing to verify
             if _postconditions_of(it):
                 continue
-            if it.get_name() in _EXEMPT:
+            if _verification_of(it) is not None:
                 continue
             missing.append(it.get_name())
         assert not missing, (
-            "write tools with neither postconditions=[...] nor a reasoned _EXEMPT entry:\n  "
-            + "\n  ".join(sorted(missing)))
-
-    def test_exemptions_only_name_real_undeclared_write_tools(self):
-        # a stale exemption (tool removed, renamed, or since migrated) must be deleted, not linger.
-        items = {it.get_name(): it for it in register_all_tools()}
-        stale = []
-        for name in _EXEMPT:
-            it = items.get(name)
-            if it is None:
-                stale.append(f"{name} (no such tool)")
-                continue
-            ann = it.primitive.annotations
-            if ann is None or ann.read_only is not False:
-                stale.append(f"{name} (not a write tool)")
-            elif _postconditions_of(it):
-                stale.append(f"{name} (already migrated - drop the exemption)")
-        assert not stale, "stale _EXEMPT entries:\n  " + "\n  ".join(stale)
+            "a write tool declares how its effect is proven: postconditions=[...] for a detachable "
+            "effect, else verification=Verification(kind=...) - one of inline / effect / deferred / "
+            "external / dynamic / gap, each carrying the reference this lint resolves (see the "
+            "Verification kinds in item.py). These declare neither:\n  " + "\n  ".join(sorted(missing)))
 
     def test_declared_postconditions_are_postcondition_kinds(self):
         kernel = load_tool("_assert")
@@ -174,108 +56,308 @@ class TestPostconditionsDeclared:
             for p in posts or []:
                 assert isinstance(p, kernel.Postcondition), (
                     f"{it.get_name()}: postconditions must be _assert.Postcondition kinds, got {type(p)}")
+                assert p.rung in kernel.RUNGS, f"{it.get_name()}: {p.name} declares rung {p.rung!r}"
 
 
-# ── the inline: shape check - an 'inline:' claim is machine-checked, not taken on faith ─────────
-#
-# An entry classed 'inline:' asserts the handler verifies its effect in its own body. The check
-# below requires the READ-BACK SHAPE in the handler's source (plus the same-module helpers it
-# directly calls - action= dispatchers put the verify in _do_*/_slice_* helpers): BOTH
-#   (a) an error(...) call - a gate that can convert the read-back into a failure, AND
-#   (b) a state re-read idiom - a safe() read, a live-object property re-read (.count/.healthState/
-#       .isValid/.value/.expression/...), a timeline_health diff, or a deleteMe() rollback.
-# Deliberately simple, reviewable text heuristics (the no-first-match lint's approach), not AST
-# guessing: every one of these tokens is a read of MUTATED state feeding either a comparison that
-# can error(...) or a payload field. A tool the detector cannot confirm is either reclassified to
-# 'gap:' (with a named defect) or gets a real read-back - the detector is never weakened to pass it.
+# The minimum a write VERB's read-back has to prove, on the _assert.RUNGS ladder. A verb that adds or
+# removes material or moves geometry is held to GEOMETRY (the right shape changed); one that sets,
+# names, creates or deletes a thing is held to VALUE (the right thing read back); the rest to EXISTS.
+# A name matches on its longest listed prefix; a write verb listed nowhere is held to EXISTS.
+_MINIMUM_RUNG = {
+    "geometry": ("model_", "surface_", "form_", "mesh_", "sketch_add", "sketch_move",
+                 "sketch_copy", "sketch_project", "sketch_edit", "sketch_insert", "sketch_dimension",
+                 "joint_drive", "assembly_move", "design_move_occurrence"),
+    "value": ("cam_", "data_", "doc_", "design_", "drawing_", "joint_", "param_", "pmi_",
+              "appearance_", "assembly_", "save_", "sketch_create", "sketch_add_3d_line",
+              "sketch_add_3d_spline", "sketch_constrain", "sketch_set_text", "sketch_delete",
+              "model_set_material", "model_create_component", "model_construction",
+              "mesh_delete", "mesh_insert", "mesh_export"),
+    "exists": ("view_", "sys_", "model_base_feature", "cam_show_toolpath", "cam_generate",
+               "cam_activate_setup", "design_activate_component"),
+}
+# The kinds whose handler reads an effect back in the call; a deferred kind's rung is the POLLER's
+# read, made later, so it is recorded but never counted toward the verb's minimum.
+_IN_CALL_KINDS = ("inline", "effect")
 
-_ERROR_CALL = re.compile(r"\berror\(")
-_READBACK = re.compile(
-    r"\bsafe\(|\.count\b|\.healthState\b|timeline_health|\.isValid\b|\.isOutOfDate\b|"
-    r"\.isActive\b|\.isGroundToParent\b|\.isLightBulbOn\b|\.isFavorite\b|\.isReferencedComponent\b|"
-    r"\.deleteMe\(\)|computeAll|\.appearance\b|\.expression\b|\.value\b|\.name\b|"
-    r"verify_written|latestVersionNumber|versionNumber|\.area\b|\.volume\b|entityToken")
-_CALLED_NAME = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+# Tools whose read-back stops short of their verb's minimum, each with the reason - a platform
+# that offers no stronger read, a request that carries no value to compare, or a kind not yet
+# built (the ledger id names the row). Shrink-only: an entry leaves when the read-back lands.
+_RUNG_SHORT = {
+    "mesh_generate_face_groups": "a landed generation can leave the face-group count and the "
+                                 "group ids unchanged, so no read can convict",
+    "cam_apply_template": "CAMTemplate exposes no operation list to compare; the setup's own "
+                          "census (count grew, each added op read) is the strongest read",
+    "data_delete_file": "post-delete resolvability of a URN is unmeasured (DATADELETE-RESOLVE-1)",
+    "data_delete_folder": "post-delete resolvability of a folder id is unmeasured "
+                          "(DATADELETE-RESOLVE-1)",
+    "doc_new": "the request carries no value: a new document exists and is active",
+    "design_recompute": "the request carries no value: the timeline health after the rebuild is "
+                        "the only observation",
+    "drawing_dimension": "a placed dimension's kind reads off the sheet's collection, but no "
+                         "value or points do, so the count and kind census is the strongest read",
+    "drawing_add_symbol": "a placed symbol reads only its kind off the returned object - no text "
+                          "or points - so the count and kind are the strongest read",
+}
 
 
-def _original_handler(item):
-    """Unwrap the write-guard/assert chain (__wrapped__) to the tool module's own handler."""
-    h = item.handler
-    seen = set()
-    while h is not None and id(h) not in seen:
-        seen.add(id(h))
-        nxt = getattr(h, "__wrapped__", None)
-        if nxt is None:
-            return h
-        h = nxt
-    return h
+def _minimum_rung_for(name):
+    """The rung a tool's verb is held to: its longest matching prefix in _MINIMUM_RUNG."""
+    best, best_len = "exists", -1
+    for rung, prefixes in _MINIMUM_RUNG.items():
+        for prefix in prefixes:
+            if name.startswith(prefix) and len(prefix) > best_len:
+                best, best_len = rung, len(prefix)
+    return best
 
 
-def _handler_surface(item):
-    """The source text the shape check scans: the handler itself PLUS every same-module function it
-    directly calls (depth 1). Dispatch handlers (action= routers) verify inside their _do_*/leaf
-    helpers, so the handler body alone would under-read them. Returns None when no source exists."""
-    h = _original_handler(item)
-    try:
-        handler_src = inspect.getsource(h)
-    except (OSError, TypeError):
+def _declared_rung(item, kernel):
+    """The strongest rung a tool's IN-CALL declarations reach - the kernel kinds and, beside them,
+    an inline/effect verification's own rung - or None when nothing is read back in the call."""
+    rungs = [p.rung for p in (_postconditions_of(item) or [])]
+    v = _verification_of(item)
+    if v is not None and v.kind in _IN_CALL_KINDS and v.rung:
+        rungs.append(v.rung)
+    if not rungs:
         return None
-    module_globals = getattr(h, "__globals__", {})
-    parts = [handler_src]
-    for called in set(_CALLED_NAME.findall(handler_src)):
-        fn = module_globals.get(called)
-        if (callable(fn) and getattr(fn, "__module__", None) == h.__module__
-                and called != h.__name__):
-            try:
-                parts.append(inspect.getsource(fn))
-            except (OSError, TypeError):
-                pass
-    return "\n".join(parts)
+    return max(rungs, key=kernel.RUNGS.index)
 
 
-def _has_readback_shape(surface):
-    """True when the source surface carries the read-back SHAPE: a post-mutation state re-read AND an
-    error(...) gate that can fail the call on it."""
-    return (surface is not None
-            and bool(_ERROR_CALL.search(surface))
-            and bool(_READBACK.search(surface)))
+class TestRungMeetsTheVerb:
+    def test_every_read_back_declares_its_rung(self):
+        silent = []
+        for it in register_all_tools():
+            v = _verification_of(it)
+            if v is not None and v.kind in _IN_CALL_KINDS + ("deferred",) and not v.rung:
+                silent.append(f"{it.get_name()}: {v.kind} with no rung")
+        assert not silent, (
+            "a verification that reads an effect back says how much the read proves - declare "
+            "rung= (count | exists | value | geometry) on each of these:\n  " + "\n  ".join(silent))
 
-
-class TestInlineExemptionsActuallyReadBack:
-    def test_every_inline_entry_has_the_readback_shape(self):
-        items = {it.get_name(): it for it in register_all_tools()}
-        unconfirmed = []
-        for name, reason in _EXEMPT.items():
-            if not reason.startswith("inline:"):
+    def test_every_write_reads_back_at_least_what_its_verb_demands(self):
+        kernel = load_tool("_assert")
+        short = []
+        for it in register_all_tools():
+            if not is_write_tool(it):
                 continue
-            item = items.get(name)
-            if item is None:
-                continue    # test_exemptions_only_name_real_undeclared_write_tools reports it
-            if not _has_readback_shape(_handler_surface(item)):
-                unconfirmed.append(name)
-        assert not unconfirmed, (
-            "these _EXEMPT entries are classed 'inline:' (the handler verifies its effect in its own "
-            "body), but the detector CANNOT confirm a read-back shape - no error(...) gate plus a "
-            "post-mutation state re-read in the handler or its directly-called helpers. For each: "
-            "either make the read-back real, or reclassify the entry to 'gap:' with a named defect. "
-            "Do NOT weaken this detector to pass it:\n  " + "\n  ".join(sorted(unconfirmed)))
+            declared = _declared_rung(it, kernel)
+            if declared is None:
+                continue                      # deferred / external / dynamic / gap: nothing read in-call
+            need = _minimum_rung_for(it.get_name())
+            if kernel.RUNGS.index(declared) < kernel.RUNGS.index(need):
+                if it.get_name() in _RUNG_SHORT:
+                    continue
+                short.append(f"{it.get_name()}: declares {declared}, its verb needs {need}")
+        assert not short, (
+            "a write's read-back proves less than its verb demands (count < exists < value < "
+            "geometry). Raise the read-back - a kernel kind of the needed rung, or the handler "
+            "reading the right value/geometry back with rung= declared on its verification - or "
+            "add the tool to _RUNG_SHORT with the reason it cannot:\n  " + "\n  ".join(sorted(short)))
 
-    def test_the_shape_check_bites(self):
-        # (a) against a REAL registered handler with no read-back: sys_reload_addin restarts the
-        # server and reads nothing back - if it were classed 'inline:' the lint must fire.
+
+# An evidence node id is spendable only when normal project discovery collects it. A bounded child
+# collection records pytest's structured session.items without executing tests.
+
+_DYNAMIC_TOOL = "sys_execute_script"          # the one caller-authored effect (the script hatch)
+_NODE_ID = re.compile(r"^tests/[\w/]+\.py(?:::\w+){1,2}$")
+_RECEIPT_REF = re.compile(r"^tests/live/[\w.]+\.md#\w+$")
+_DEFECT_ID = re.compile(r"^[A-Z][A-Z0-9]*-\d+$")
+# A receipt bucket that records the ABSENCE of an observation. A reference to one of these names a
+# row that exists but proves nothing, which is what a gap is for (the receipt's own header classes a
+# skipped row "Not verified - excused").
+_EMPTY_BUCKETS = ("skipped", "pending")
+_COLLECTOR_PLUGIN = '''import json
+import os
+
+
+def pytest_collection_finish(session):
+    with open(os.environ["FUSION_EVIDENCE_NODE_IDS"], "w", encoding="utf-8") as stream:
+        json.dump([item.nodeid for item in session.items], stream)
+'''
+
+
+def _collected_node_ids():
+    """The node ids normal project discovery collects, or a bounded collection failure."""
+    with tempfile.TemporaryDirectory(prefix="fusion-evidence-collection-") as temporary:
+        plugin_path = os.path.join(temporary, "_fusion_evidence_collector.py")
+        result_path = os.path.join(temporary, "node_ids.json")
+        with open(plugin_path, "w", encoding="utf-8", newline="\n") as stream:
+            stream.write(_COLLECTOR_PLUGIN)
+        env = os.environ.copy()
+        env.pop("PYTEST_ADDOPTS", None)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["FUSION_EVIDENCE_NODE_IDS"] = result_path
+        env["PYTHONPATH"] = temporary + (
+            os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        command = [sys.executable, "-m", "pytest", "--collect-only", "-q", "--color=no",
+                   "-p", "no:cacheprovider", "-p", "_fusion_evidence_collector", "tests"]
+        try:
+            result = subprocess.run(command, cwd=REPO_ROOT, env=env, capture_output=True,
+                                    encoding="utf-8", errors="replace", timeout=120)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return frozenset(), f"pytest collection could not finish: {exc}"
+        detail = (result.stdout + "\n" + result.stderr).strip()
+        if result.returncode not in (0, 5):
+            return frozenset(), (f"pytest collection exited {result.returncode}: "
+                                 + (detail[-1200:] or "no diagnostic output"))
+        try:
+            with open(result_path, encoding="utf-8") as stream:
+                node_ids = json.load(stream)
+        except (OSError, ValueError) as exc:
+            return frozenset(), f"pytest collection produced no readable node-id record: {exc}"
+        if not isinstance(node_ids, list) or not all(isinstance(node, str) for node in node_ids):
+            return frozenset(), "pytest collection produced a malformed node-id record"
+        return frozenset(node.replace("\\", "/") for node in node_ids), ""
+
+
+def _resolve_node_id(node_id, collected=None, collection_problem=""):
+    """'' when normal pytest discovery collects the evidence node id, else why it does not."""
+    if not _NODE_ID.match(node_id):
+        return "not a 'tests/<file>.py::[Class::]test_name' node id"
+    path = os.path.join(REPO_ROOT, *node_id.split("::", 1)[0].split("/"))
+    if not os.path.isfile(path):
+        return f"no such test file: {node_id.split('::', 1)[0]}"
+    if collected is None:
+        collected, collection_problem = _collected_node_ids()
+    if collection_problem:
+        return collection_problem
+    if node_id in collected or any(node.startswith(node_id + "[") for node in collected):
+        return ""
+    return "pytest did not collect this node id under the project's normal tests/ discovery"
+
+
+def _resolve_receipt(ref):
+    """'' when the reference names a receipt row that records an OBSERVATION, else why it does not.
+
+    The row must be a real TABLE row - the tool named in the first cell, not merely mentioned in
+    the file's prose - and its bucket cell must not be one of _EMPTY_BUCKETS: a skipped or pending
+    row says the tool was not driven, so pointing a verification at it would cite the absence of
+    evidence as evidence."""
+    if not _RECEIPT_REF.match(ref):
+        return "not a 'tests/live/<receipt>.md#<tool>' reference"
+    rel, _, anchor = ref.partition("#")
+    path = os.path.join(REPO_ROOT, *rel.split("/"))
+    if not os.path.isfile(path):
+        return f"no such receipt: {rel}"
+    with open(path, encoding="utf-8") as fh:
+        text = fh.read()
+    row = re.search(r"^\|\s*" + re.escape(anchor) + r"\s*\|([^|]*)\|", text, re.M)
+    if row is None:
+        return f"{rel} carries no row for '{anchor}'"
+    bucket = row.group(1).strip().lower()
+    if bucket.startswith(_EMPTY_BUCKETS):
+        return (f"{rel}'s row for '{anchor}' reads '{row.group(1).strip()}' - it records no "
+                "observation, so it is not evidence of anything")
+    return ""
+
+
+def _poller_problem(items, poller_name):
+    """Why a deferred declaration's named poller cannot confirm the effect, or ''."""
+    poller = items.get(poller_name)
+    if poller is None:
+        return f"poller '{poller_name}' is not a registered tool"
+    if is_write_tool(poller):
+        return f"poller '{poller_name}' is a write, not a read that confirms"
+    return ""
+
+
+def _duplicate_evidence_claims(items):
+    """node id -> the tools claiming it, for every node id claimed more than once."""
+    claimed = {}
+    for it in items:
+        v = _verification_of(it)
+        if v is None or not v.evidence_test:
+            continue
+        claimed.setdefault(v.evidence_test, []).append(it.get_name())
+    return {node: sorted(tools) for node, tools in claimed.items() if len(tools) > 1}
+
+
+class TestVerificationDeclarations:
+    """The declaration side: a closed kind whose every reference resolves."""
+
+    def test_every_declaration_is_a_verification_kind(self):
+        items = register_all_tools()        # also bootstraps the mcpServer package path
+        from mcpServer.mcp_primitives.item import Verification
+        wrong = []
+        for it in items:
+            v = _verification_of(it)
+            if v is None:
+                continue
+            if not isinstance(v, Verification):
+                wrong.append(f"{it.get_name()}: {type(v)}")
+            elif v.kind not in Verification.KINDS:
+                wrong.append(f"{it.get_name()}: kind {v.kind!r}")
+        assert not wrong, ("verification= must be a Verification kind from the closed set "
+                           f"{list(Verification.KINDS)}:\n  " + "\n  ".join(wrong))
+
+    def test_every_declared_evidence_test_resolves(self):
+        declared = [(it.get_name(), _verification_of(it).evidence_test)
+                    for it in register_all_tools()
+                    if (_verification_of(it) is not None
+                        and _verification_of(it).evidence_test)]
+        collected, collection_problem = _collected_node_ids()
+        if collection_problem:
+            pytest.fail("evidence_test node ids could not be collected: " + collection_problem)
+        broken = []
+        for tool_name, node_id in declared:
+            why = _resolve_node_id(node_id, collected, collection_problem)
+            if why:
+                broken.append(f"{tool_name} -> {node_id}: {why}")
+        assert not broken, (
+            "these tools name an evidence_test that does not resolve - the test was renamed, moved "
+            "or deleted, so the declaration claims a proof nobody can run. Point the declaration at "
+            "the test that now carries the obligation, or write one:\n  " + "\n  ".join(broken))
+
+    def test_no_evidence_test_is_claimed_by_two_tools(self):
+        shared = _duplicate_evidence_claims(register_all_tools())
+        assert not shared, (
+            "one test cannot carry two tools' obligations - each needs its own biting proof:\n  "
+            + "\n  ".join(f"{node}: {', '.join(t)}" for node, t in sorted(shared.items())))
+
+    def test_a_deferred_declaration_names_a_registered_read_tool_as_its_poller(self):
         items = {it.get_name(): it for it in register_all_tools()}
-        assert not _has_readback_shape(_handler_surface(items["sys_reload_addin"])), (
-            "sys_reload_addin has no read-back, yet the detector confirmed one - the shape check "
-            "no longer bites")
-        # (b) the two halves are independently required: an error() gate alone, or a re-read alone,
-        # is NOT the shape.
-        assert not _has_readback_shape("def handler():\n    return error('bad input')\n")
-        assert not _has_readback_shape("def handler():\n    n = safe(lambda: body.count)\n")
-        assert _has_readback_shape(
-            "def handler():\n"
-            "    feature.deleteMe()\n"
-            "    n = safe(lambda: body.count)\n"
-            "    if n == before:\n"
-            "        return error('nothing was deleted')\n")
-        # (c) missing source (a builtin) is never confirmed.
-        assert not _has_readback_shape(None)
+        bad = []
+        for name, it in items.items():
+            v = _verification_of(it)
+            if v is None or v.kind != "deferred":
+                continue
+            why = _poller_problem(items, v.poller)
+            if why:
+                bad.append(f"{name} -> {why}")
+        assert not bad, ("a deferred effect is confirmed by a NAMED read tool the payload sends "
+                         "the caller to:\n  " + "\n  ".join(sorted(bad)))
+
+    def test_an_external_receipt_names_a_row_of_a_live_receipt(self):
+        broken = []
+        for it in register_all_tools():
+            v = _verification_of(it)
+            if v is None or not v.evidence_receipt:
+                continue
+            why = _resolve_receipt(v.evidence_receipt)
+            if why:
+                broken.append(f"{it.get_name()} -> {v.evidence_receipt}: {why}")
+        assert not broken, ("an evidence_receipt points at the receipt row that carries the tool's "
+                            "live evidence:\n  " + "\n  ".join(broken))
+
+    def test_dynamic_reaches_only_the_script_hatch(self):
+        others = sorted(it.get_name() for it in register_all_tools()
+                        if (_verification_of(it) is not None
+                            and _verification_of(it).kind == "dynamic"
+                            and it.get_name() != _DYNAMIC_TOOL))
+        assert not others, (
+            f"kind='dynamic' says the requested effect is CALLER-AUTHORED, which is true of "
+            f"{_DYNAMIC_TOOL} alone - every other tool declares its own effect and can be held to "
+            "it. A second consumer is a redesign decision, not a classification:\n  "
+            + "\n  ".join(others))
+
+    def test_a_gap_declaration_names_a_well_formed_defect_id(self):
+        bad = []
+        for it in register_all_tools():
+            v = _verification_of(it)
+            if v is None or v.kind != "gap":
+                continue
+            if not _DEFECT_ID.fullmatch(v.defect_id or ""):
+                bad.append(f"{it.get_name()} -> {v.defect_id!r}")
+        assert not bad, ("a verification gap names a defect id like 'DRAW-1':\n  "
+                         + "\n  ".join(sorted(bad)))
+
+

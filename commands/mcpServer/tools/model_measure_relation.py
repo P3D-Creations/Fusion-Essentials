@@ -3,17 +3,9 @@
 
 """MCP building block: ASSERT a named geometric relation between two entities, with the evidence.
 
-  model_measure_relation -> pass/fail for one named predicate (coaxial / concentric / parallel /
-                            perpendicular / flush / clearance / touching) over two targets, WITH the measured numbers
-                            (angle, axis offset, min distance) and the tolerance it judged against.
-                            Turns "call model_measure_between twice and eyeball the numbers" into one
-                            verified verdict. Read-only.
-
-The coaxial trap this exists to catch: two axes at angle 0 are PARALLEL, not COAXIAL - coaxial also
-needs the axis lines to coincide (zero perpendicular offset). This checks BOTH.
-
-Geometry sources: measureMinimumDistance/measureAngle plus adsk.core Cylinder.axis/origin and
-Plane.normal/origin.
+  model_measure_relation -> pass/fail for one predicate (coaxial / concentric / parallel /
+      perpendicular / flush / clearance / touching) over two targets, with the measured numbers and
+      the tolerance. Two axes at angle 0 are PARALLEL, not COAXIAL: coaxial needs a zero offset too.
 """
 
 import math
@@ -25,7 +17,9 @@ from ..mcp_primitives.tool import Tool
 from ..mcp_primitives.item import Item
 from ..mcp_primitives.registry import register
 from ._common import ok, error, safe
+from ._geom import _coords as _v
 from . import _common
+from . import _geom
 from . import _inputs
 from . import _outputs
 
@@ -47,46 +41,18 @@ _DEFAULT_TOL_DEG = 0.5
 # or planar faces.
 _A = _inputs.TargetRef("entity_a", required=True, allow=("body", "face", "edge", "occurrence", "component"))
 _B = _inputs.TargetRef("entity_b", required=True, allow=("body", "face", "edge", "occurrence", "component"))
-_REL = _inputs.Choice("relation", list(_RELATIONS), required=True, description=(
-    "The relation to assert. "
-    "coaxial: two axes (cylindrical faces) parallel within tolerance_deg AND their axis lines within "
-    "'tolerance' apart (angle=0 alone is only parallel, NOT coaxial). "
-    "parallel: the two directions (a cylinder axis or a planar-face normal) parallel within tolerance_deg. "
-    "perpendicular: those directions within tolerance_deg of 90 deg. "
-    "flush: two planar faces coplanar - normals parallel within tolerance_deg AND plane offset <= 'tolerance'. "
-    "clearance: minimum distance between the two entities >= 'tolerance' (they clear). "
-    "touching: minimum distance <= 'tolerance' (a 0 distance is touching OR overlapping - see note). "
-    "concentric: two CIRCULAR entities (a circular/arc edge, or a cylindrical face) whose CENTER POINTS "
-    "coincide within 'tolerance'. Unlike coaxial (which compares the infinite axis LINES), two circles "
-    "offset ALONG a shared axis are coaxial but NOT concentric."))
-_TOL = _inputs.Distance("tolerance", allow_zero=True, allow_negative=False, description=(
-    "Linear tolerance for the offset/gap part (coaxial/flush offset, clearance/touching distance). "
-    "Omit for a per-relation default of 0.1 mm."))
+_REL = _inputs.Choice("relation", list(_RELATIONS), required=True)
+_TOL = _inputs.Distance("tolerance", allow_zero=True, allow_negative=False)
 
 
 # ── pure vector math (plain tuples in cm; no adsk objects, so it is unit-testable) ────────────────
-
-def _v(p):
-    """A Point3D/Vector3D as an (x, y, z) tuple, or None."""
-    if p is None:
-        return None
-    return (safe(lambda: p.x, 0.0), safe(lambda: p.y, 0.0), safe(lambda: p.z, 0.0))
-
 
 def _sub(a, b):
     return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
 
 
-def _dot(a, b):
-    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-
-
-def _cross(a, b):
-    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
-
-
 def _mag(a):
-    return math.sqrt(_dot(a, a))
+    return math.sqrt(_geom.dot(a, a))
 
 
 def _unit(a):
@@ -100,7 +66,7 @@ def _line_angle_deg(u, v):
     uu, vv = _unit(u), _unit(v)
     if uu is None or vv is None:
         return None
-    d = max(-1.0, min(1.0, abs(_dot(uu, vv))))
+    d = max(-1.0, min(1.0, abs(_geom.dot(uu, vv))))
     return math.degrees(math.acos(d))
 
 
@@ -112,13 +78,13 @@ def _line_offset(p1, d1, p2, d2):
     if u1 is None or u2 is None:
         return None
     w = _sub(p2, p1)
-    cr = _cross(u1, u2)
+    cr = _geom.cross(u1, u2)
     m = _mag(cr)
     if m < 1e-9: # parallel: drop the component of w along the shared direction
-        proj = _dot(w, u1)
+        proj = _geom.dot(w, u1)
         perp = _sub(w, (u1[0] * proj, u1[1] * proj, u1[2] * proj))
         return _mag(perp)
-    return abs(_dot(w, cr)) / m
+    return abs(_geom.dot(w, cr)) / m
 
 
 # ── geometry extraction (what each resolved entity offers; guard-friendly) ────────────────────────
@@ -167,9 +133,7 @@ def _axis(ent, kind):
 
 
 def _circle_center(ent, kind):
-    """(center_cm, label) for a CIRCULAR entity - a circular/arc edge (its center) or a cylindrical/
-    conical face (its axis base point) - else (None, None). Reads Circle3D/Arc3D.center +
-    Cylinder/Cone.origin."""
+    """(center_cm, label) for a circular/arc edge or a cylindrical/conical face, else (None, None)."""
     if kind == "edge":
         g = safe(lambda: ent.geometry)
         ct = safe(lambda: g.curveType)
@@ -233,9 +197,16 @@ def _fmt(x):
 def _rel_coaxial(ea, ka, eb, kb, tol_cm, tol_deg, inv, units):
     oa, da, la = _axis(ea, ka)
     ob, db, lb = _axis(eb, kb)
-    if da is None or db is None:
+    # The LABEL says the entity was the right KIND; the numbers say whether it could be read. Split
+    # so a cylindrical face whose axis will not read is reported as unreadable, not as "not a
+    # cylinder" - and never scored against a tolerance on fabricated coordinates.
+    if la is None or lb is None:
         return _needs("coaxial", "an axis on EACH entity (a cylindrical face)",
-                      ea, ka, eb, kb, da is None, db is None)
+                      ea, ka, eb, kb, la is None, lb is None)
+    if oa is None or da is None or ob is None or db is None:
+        return error("coaxial: an axis origin or direction did not read as three numbers, so the "
+                     "axis lines cannot be compared - the relation is UNKNOWN, not a pass. Re-run "
+                     "find_geometry for fresh handles and retry.")
     ang = _line_angle_deg(da, db)
     offs = _line_offset(oa, da, ob, db)
     if ang is None or offs is None:
@@ -264,9 +235,12 @@ def _rel_coaxial(ea, ka, eb, kb, tol_cm, tol_deg, inv, units):
 def _rel_parallel(ea, ka, eb, kb, tol_cm, tol_deg, inv, units):
     da, la = _direction(ea, ka)
     db, lb = _direction(eb, kb)
-    if da is None or db is None:
+    if la is None or lb is None:
         return _needs("parallel", "a direction on EACH entity (a cylinder axis or a planar-face normal)",
-                      ea, ka, eb, kb, da is None, db is None)
+                      ea, ka, eb, kb, la is None, lb is None)
+    if da is None or db is None:
+        return error("parallel: a direction did not read as three numbers, so the directions "
+                     "cannot be compared - the relation is UNKNOWN, not a pass.")
     ang = _line_angle_deg(da, db)
     if ang is None:
         return error("parallel: a direction was degenerate (zero-length); cannot compare.")
@@ -285,9 +259,12 @@ def _rel_parallel(ea, ka, eb, kb, tol_cm, tol_deg, inv, units):
 def _rel_perpendicular(ea, ka, eb, kb, tol_cm, tol_deg, inv, units):
     da, la = _direction(ea, ka)
     db, lb = _direction(eb, kb)
-    if da is None or db is None:
+    if la is None or lb is None:
         return _needs("perpendicular", "a direction on EACH entity (a cylinder axis or a planar-face normal)",
-                      ea, ka, eb, kb, da is None, db is None)
+                      ea, ka, eb, kb, la is None, lb is None)
+    if da is None or db is None:
+        return error("perpendicular: a direction did not read as three numbers, so the directions "
+                     "cannot be compared - the relation is UNKNOWN, not a pass.")
     ang = _line_angle_deg(da, db)
     if ang is None:
         return error("perpendicular: a direction was degenerate (zero-length); cannot compare.")
@@ -307,13 +284,16 @@ def _rel_perpendicular(ea, ka, eb, kb, tol_cm, tol_deg, inv, units):
 def _rel_flush(ea, ka, eb, kb, tol_cm, tol_deg, inv, units):
     oa, na, la = _plane(ea, ka)
     ob, nb, lb = _plane(eb, kb)
-    if na is None or nb is None:
-        return _needs("flush", "two PLANAR faces", ea, ka, eb, kb, na is None, nb is None)
+    if la is None or lb is None:
+        return _needs("flush", "two PLANAR faces", ea, ka, eb, kb, la is None, lb is None)
+    if oa is None or na is None or ob is None or nb is None:
+        return error("flush: a face plane's origin or normal did not read as three numbers, so the "
+                     "planes cannot be compared - the relation is UNKNOWN, not a pass.")
     ang = _line_angle_deg(na, nb)
     un = _unit(na)
     if ang is None or un is None:
         return error("flush: a face normal was degenerate; cannot compare.")
-    offs = abs(_dot(_sub(ob, oa), un)) # distance from plane B's origin to plane A, along A's normal
+    offs = abs(_geom.dot(_sub(ob, oa), un)) # distance from plane B's origin to plane A, along A's normal
     is_parallel = ang <= tol_deg
     is_coincident = offs <= tol_cm
     passed = bool(is_parallel and is_coincident)
@@ -341,15 +321,70 @@ def _min_distance_cm(ea, eb):
     mr, err = _common.min_distance(ea, eb)
     if err:
         return None, None, err
-    return safe(lambda: mr.value, 0.0), mr, None
+    # None, never 0.0: every caller compares this against a tolerance, and a fabricated 0 would
+    # score an unreadable gap as CONTACT - the one answer a relation check must never invent.
+    value = safe(lambda: mr.value)
+    # bool is excluded ahead of the number test - it is an int subclass, so False would be scored
+    # against the tolerance as a 0 cm gap and pass every caller's CONTACT test. The same deliberate
+    # exclusion _common.measured/counted make; the refusal names what was read instead.
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None, None, error(
+            f"The minimum distance read as {value!r}, not a number, so the relation is UNKNOWN - it "
+            "is not reported as touching. Re-run find_geometry for fresh handles and retry.")
+    return value, mr, None
+
+
+def _distance_evidence(mr, inv, units):
+    """The evidence block the two distance relations share: the units and the measurement API's own
+    closest-point pair. The distance itself lands after _plane_bound has had its say on it."""
+    return {"units": units,
+            "closest_point_on_a": _common.ptxyz(safe(lambda: mr.positionOne), inv),
+            "closest_point_on_b": _common.ptxyz(safe(lambda: mr.positionTwo), inv)}
+
+
+def _plane_bound(ea, ka, eb, kb, d_cm, inv, units, measured):
+    """(the distance in cm to judge the relation on, the sentence to append to the note) for a pair
+    that may be two PARALLEL PLANAR faces, folding that pair's evidence into `measured`. Their
+    measured distance can be the separation of the PLANES rather than the gap between the bounded
+    faces, which _geom.parallel_plane_facts proves and words; anything else is left as measured."""
+    if ka != "face" or kb != "face":
+        return d_cm, ""
+    facts = _geom.parallel_plane_facts(ea, eb, d_cm, inv, units)
+    if facts is None:
+        return d_cm, ""
+    measured["plane_separation"] = _fmt(facts["separation_cm"] * inv)
+    if not facts["bounded"]:
+        measured["plane_separation_only"] = True
+        if facts["lateral_offset_untested"]:
+            measured["lateral_offset_untested"] = True
+        return d_cm, " " + facts["note"]
+    measured["min_distance_is_lower_bound"] = True
+    measured["closest_point_on_a"] = None
+    measured["closest_point_on_b"] = None
+    return facts["distance_cm"], " " + facts["note"]
+
+
+def _subtree_tail(ea, ka, eb, kb, measured, inv, units):
+    """The sentence to append to the note for a pair where either target holds child occurrences,
+    folding what was read about them into `measured` - and "" for a pair with nothing nested. An
+    occurrence is measured on its OWN bodies, so a clearance verdict on a parent PASSES on a subtree
+    that does not clear; _geom.subtree_facts measures each child on its own to say so."""
+    facts = _geom.subtree_facts((("entity_a", ea, ka), ("entity_b", eb, kb)), inv, units)
+    if facts is None:
+        return ""
+    measured["targets_with_children"] = facts["targets"]
+    return " " + facts["note"]
 
 
 def _rel_concentric(ea, ka, eb, kb, tol_cm, tol_deg, inv, units):
     ca, la = _circle_center(ea, ka)
     cb, lb = _circle_center(eb, kb)
-    if ca is None or cb is None:
+    if la is None or lb is None:
         return _needs("concentric", "a CIRCULAR entity on EACH side (a circular/arc edge or a "
-                      "cylindrical face)", ea, ka, eb, kb, ca is None, cb is None)
+                      "cylindrical face)", ea, ka, eb, kb, la is None, lb is None)
+    if ca is None or cb is None:
+        return error("concentric: a center point did not read as three numbers, so the centers "
+                     "cannot be compared - the relation is UNKNOWN, not a pass.")
     d = _mag(_sub(cb, ca))
     passed = bool(d <= tol_cm)
     verdict = "PASS" if passed else "FAIL"
@@ -359,6 +394,10 @@ def _rel_concentric(ea, ka, eb, kb, tol_cm, tol_deg, inv, units):
     else:
         note += (" The centers do not coincide. NOTE: two circles offset ALONG a shared axis are "
                  "coaxial, not concentric - try relation='coaxial' for a shared axis LINE.")
+        if "face center" in la and "face center" in lb:
+            note += (" Both centers came off a FACE, whose center is where its profile plane "
+                     "crosses the axis - faces built on different sketch planes read offset "
+                     "centers. Compare circular EDGES instead.")
     return ok({
         "relation": "concentric",
         "passed": passed,
@@ -374,6 +413,10 @@ def _rel_clearance(ea, ka, eb, kb, tol_cm, tol_deg, inv, units):
     d_cm, mr, err = _min_distance_cm(ea, eb)
     if err:
         return err
+    measured = _distance_evidence(mr, inv, units)
+    d_cm, tail = _plane_bound(ea, ka, eb, kb, d_cm, inv, units, measured)
+    tail += _subtree_tail(ea, ka, eb, kb, measured, inv, units)
+    measured["min_distance"] = _fmt(d_cm * inv)
     passed = bool(d_cm >= tol_cm)
     verdict = "PASS" if passed else "FAIL"
     body = (f"parts clear by {_fmt(d_cm * inv)} {units}" if passed
@@ -381,11 +424,9 @@ def _rel_clearance(ea, ka, eb, kb, tol_cm, tol_deg, inv, units):
     return ok({
         "relation": "clearance",
         "passed": passed,
-        "measured": {"min_distance": _fmt(d_cm * inv), "units": units,
-                     "closest_point_on_a": _common.ptxyz(safe(lambda: mr.positionOne), inv),
-                     "closest_point_on_b": _common.ptxyz(safe(lambda: mr.positionTwo), inv)},
+        "measured": measured,
         "tolerance_used": {"min_clearance": _fmt(tol_cm * inv), "units": units},
-        "note": f"{verdict}: {body} (required clearance {_fmt(tol_cm * inv)} {units}).",
+        "note": f"{verdict}: {body} (required clearance {_fmt(tol_cm * inv)} {units})." + tail,
     })
 
 
@@ -393,6 +434,10 @@ def _rel_touching(ea, ka, eb, kb, tol_cm, tol_deg, inv, units):
     d_cm, mr, err = _min_distance_cm(ea, eb)
     if err:
         return err
+    measured = _distance_evidence(mr, inv, units)
+    d_cm, tail = _plane_bound(ea, ka, eb, kb, d_cm, inv, units, measured)
+    tail += _subtree_tail(ea, ka, eb, kb, measured, inv, units)
+    measured["min_distance"] = _fmt(d_cm * inv)
     passed = bool(d_cm <= tol_cm)
     verdict = "PASS" if passed else "FAIL"
     note = (f"{verdict}: gap is {_fmt(d_cm * inv)} {units} (tol {_fmt(tol_cm * inv)} for touching).")
@@ -404,11 +449,9 @@ def _rel_touching(ea, ka, eb, kb, tol_cm, tol_deg, inv, units):
     return ok({
         "relation": "touching",
         "passed": passed,
-        "measured": {"min_distance": _fmt(d_cm * inv), "units": units,
-                     "closest_point_on_a": _common.ptxyz(safe(lambda: mr.positionOne), inv),
-                     "closest_point_on_b": _common.ptxyz(safe(lambda: mr.positionTwo), inv)},
+        "measured": measured,
         "tolerance_used": {"max_gap": _fmt(tol_cm * inv), "units": units},
-        "note": note,
+        "note": note + tail,
     })
 
 
@@ -426,9 +469,9 @@ _DISPATCH = {
 def handler(entity_a: str = "", entity_b: str = "", relation: str = "",
             tolerance=None, tolerance_deg=None, units: str = "mm") -> dict:
     """See TOOL_DESCRIPTION."""
-    design = _common.design()
-    if not design:
-        return error("No active design. Open or create a document first (see doc_new).")
+    design, design_refusal = _common.require_design()
+    if design_refusal is not None:
+        return design_refusal
 
     rel, rerr = _REL.resolve(relation)
     if rerr:
@@ -467,15 +510,7 @@ def handler(entity_a: str = "", entity_b: str = "", relation: str = "",
 
 
 TOOL_DESCRIPTION = (
-    "Assert a named geometric RELATION between two entities and get pass/fail WITH the evidence - the "
-    "measured angle / axis offset / min distance and the tolerance it judged against, never a bare "
-    "boolean. relation = coaxial | parallel | perpendicular | flush | clearance | touching | "
-    "concentric. Each entity is a find_geometry handle (a cylindrical face gives an axis; a planar "
-    "face gives a plane/normal; a circular edge gives a center for concentric) or a "
-    "body/occurrence/component name. 'tolerance' is the linear tolerance in 'units' "
-    "(default 0.1 mm); 'tolerance_deg' the angular one (default 0.5 deg). coaxial checks BOTH parallel "
-    "AND zero axis offset - the trap model_measure_between alone can't catch. For the raw distance or "
-    "angle, use model_measure_between. Read-only.\n"
+    "Judge a geometric relation between two entities.\n"
     + _outputs.produces_block(RETURNS)
 )
 
@@ -485,9 +520,7 @@ tool = (
     .add_input_property(*_B.as_property())
     .add_input_property(*_REL.as_property())
     .add_input_property(*_TOL.as_property())
-    .add_input_property("tolerance_deg", {"type": "number",
-            "description": "Angular tolerance in DEGREES for coaxial/parallel/perpendicular/flush "
-                           "(default 0.5). Ignored by clearance/touching."})
+    .add_input_property("tolerance_deg", {"type": "number"})
     .add_input_property(*_inputs.UNITS.as_property())
     .add_required_input("entity_a")
     .add_required_input("entity_b")

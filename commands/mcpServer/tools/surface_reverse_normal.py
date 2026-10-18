@@ -11,7 +11,7 @@ import adsk.core
 import adsk.fusion
 
 from ..mcp_primitives.tool import Tool
-from ..mcp_primitives.item import Item
+from ..mcp_primitives.item import Item, Verification
 from ..mcp_primitives.registry import register
 from ._common import error, ok, safe, target_component
 from . import _common
@@ -28,9 +28,7 @@ RETURNS = [
                           "whether the isParamReversed read-back confirms every face flipped"),
 ]
 
-_BODIES = _inputs.SurfaceBodyRefList(
-    "bodies", required=True,
-    description="The OPEN surface body/bodies whose normals to flip (ALL faces of each are reversed).")
+_BODIES = _inputs.SurfaceBodyRefList("bodies", required=True)
 
 
 def _count_reversed(bodies):
@@ -41,19 +39,18 @@ def _count_reversed(bodies):
     reversed_ct = 0
     for b in bodies:
         faces = safe(lambda b=b: b.faces)
-        n = int(safe(lambda: faces.count, 0) or 0) if faces else 0
-        for i in range(n):
-            total += 1
-            if bool(safe(lambda i=i, faces=faces: faces.item(i).isParamReversed)):
+        total += int(safe(lambda: faces.count, 0) or 0) if faces else 0
+        for f in _common.iter_collection(faces):
+            if bool(safe(lambda f=f: f.isParamReversed)):
                 reversed_ct += 1
     return total, reversed_ct
 
 
 def reverse_normal_handler(bodies=None) -> dict:
     """Reverse the normals of one or more open surface bodies - flip which side is 'out'."""
-    design = _common.design()
-    if not design:
-        return error("No active design. Create or open a document first (see doc_new).")
+    design, design_refusal = _common.require_design()
+    if design_refusal is not None:
+        return design_refusal
     comp = target_component(design)
 
     surf_bodies, berr = _BODIES.resolve(bodies) # validates each isSolid == false before mutating
@@ -76,7 +73,7 @@ def reverse_normal_handler(bodies=None) -> dict:
         return error(f"Reverse normal failed: {e}. (Pass OPEN surface bodies - a solid has no free "
                      "normal to flip.)")
     if not feature:
-        return error("Reverse normal returned no feature - nothing was changed.")
+        return error(_common.no_feature_error(design, "Reverse normal"))
 
     # AFTER: read the flip back off the feature's OWN result bodies (fresh references; the input
     # references can go invalid once the parametric feature rebuilds the bodies).
@@ -114,11 +111,7 @@ def reverse_normal_handler(bodies=None) -> dict:
 
 
 _DESC = (
-"Reverse the normal direction of OPEN surface bodies - for a stitch/thicken/offset that solidified "
-"toward the wrong side. 'bodies' is one or more open surface bodies (a solid is rejected). "
-"ReverseNormalFeatures flips ALL faces of each body - it has no per-face option. Reports "
-"'reversed_confirmed', a BRepFace.isParamReversed read-back of whether every face actually flipped; a "
-"reversed normal looks identical in a screenshot, so trust that flag over appearance.\n"
+"Reverse the normals of open surface bodies; ALL faces of each are flipped.\n"
 + _outputs.produces_block(RETURNS)
 )
 
@@ -130,7 +123,12 @@ surface_reverse_normal_tool = (
 )
 surface_reverse_normal_item = Item.create_tool_item(
     tool=surface_reverse_normal_tool, write="write", handler=reverse_normal_handler,
-    run_on_main_thread=True)
+    run_on_main_thread=True,
+    verification=Verification(
+        kind="effect",
+        rung="geometry",
+        evidence_test="tests/unit/test_surface_reverse_normal.py"
+                      "::test_noop_reported_honestly_not_confirmed"))
 
 
 def register_tool():

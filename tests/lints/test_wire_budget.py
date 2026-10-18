@@ -1,134 +1,181 @@
-"""Wire budget: the tools/list payload an agent pays for every session stays under a ceiling.
+"""Wire budget: the tools/list payload is bounded per entry and across the fleet.
 
-Budgets are RATCHETS with named escape valves: lower them as the surface slims; a tool that
-legitimately needs more gets a _DESCRIPTION_OVERRIDES entry with a one-line audited reason
-(the same shrink-only convention as the other lint tables) - the bare globals are never bumped
-to absorb silent growth. A description that outgrows its ceiling should lose prose to a typed
-input or a result note (see tools/CLAUDE.md "What actually crosses the wire"). Measured baseline
-when set: 139 tools, 226,099 bytes total, longest description 1,295 chars. Sizes are measured on
-the canonical compact JSON encoding of the tools/list result (the token-cost driver), not the
-indented HTTP body.
+Two units, and no number here is comparable to another without naming which unit it is in:
 
-The total headroom is deliberately SNUG: a NEW tool that pushes the total over must be paid for by
-slimming existing prose in the same change, not by bumping the global (that is the ratchet working
-as intended). The per-tool count is the ratchet's granularity: if you add a tool, the total moving
-up should be roughly its own weight. A tool whose own CAPABILITY genuinely grows (not just its
-prose) earns the same treatment as a new tool: the global moves up by that tool's own measured
-weight, named here - model_extrude's extent coverage (through_all/to_face/two_side added to the
-prior distance/to_object pair) added +609 bytes measured (224,124->224,733) after trimming its own
-existing prose first; sys_request_selection's HOLD (wait_seconds + expect_document) together with
-sys_get_selection's handle-minting are the current largest joint contributor, +1,258 bytes measured
-(224,733->225,991) after trimming both descriptions first; sys_request_selection's
-nothing-to-select refusal + the announce-the-pick-first caller norm added +108 measured
-(225,991->226,099) after trimming the schema-restating clauses from the same description;
-doc_insert_derive's source-subset scoping (source_components/source_bodies + exclude_components/
-exclude_bodies, and the require-open contract) added +867 bytes measured (226,099->226,966) after
-trimming its own description first - the derive tool went from whole-design-only to any component/
-body granularity, the crux of the derive-scoping build.
+- TRANSPORT bytes - ``json.dumps(entry, indent=2)``, what mcp_server._send_json writes.
+  Pretty-printing costs a newline plus indentation per key, so it lands hardest on the entries with
+  the most keys - which is why the per-entry ceiling is measured here and not on the description
+  alone (test_prose_budget never sees inputSchema at all).
+- COMPACT bytes - ``json.dumps(entry, separators=(",", ":"))``. Every MCP client re-serializes each
+  definition into its own prompt format, so what a model pays for tracks the compact form. Both
+  FLEET limits are in this unit.
 
-assembly_get's joint_origins slice (the JOINT-ORIGIN SEAM read: include=['joint_origins'] +
-max_joint_origins, each Joint Origin surfaced as a referenceable, handle-bearing row so a machining
-WCS / joint binds to it by name-or-handle instead of a fragile box-point) added +537 bytes measured
-(226,966->227,503) after trimming its own description first - a whole new rich-read slice plus the
-first-class JointOrigin handle it mints.
-
-cam_edit_setup's wcs now accepts a Joint Origin (handle OR name), binding the WCS to it as a live
-associative reference (proven live: bound_entities=1, mode='point') - the CAM WCS<-JointOrigin binding
-that closes the run-08 gap (a setup could not bind to the self-centering stock origin). +175 bytes
-measured (227,503->227,678).
-
-model_construction's offset plane now accepts a parameter EXPRESSION ('StockZ/2', '25 mm') routed
-through createByString and NAMES the model parameter (dNN) it created (retargetable via param_set) -
-the same landed shape as model_extrude's distance fix. +129 bytes measured (227,678->227,807). The
-three live-verified honesty notes that rode the same batch (joint_create_origin lands on ROOT;
-sketch_create's frame is component-LOCAL; sketch_add_3d_line's z is along the sketch's LOCAL normal)
-were absorbed net-neutral by trimming redundant prose in those same descriptions.
-
-Three capability growths land together, +210 bytes measured (227,807->228,017) after trimming their
-own descriptions first: doc_copy's source_folder input (scopes the budget-bounded by-name walk - the
-main-thread stall fix's cheap escape path), view_set's hide/show accepting BODY targets (root-level
-bodies / one body of a multi-body component, per-body bulb read-back), and cam_edit_operation's
-expression-evaluation read-back claim (a non-evaluating expression rolls back all params).
-
-The watch-build disclosure batch lands +533 bytes measured (228,017->228,550) after trimming the
-same tools' own prose first: sketch_add_geometry's closed_path ~48-point solver limit + the
-polyline/repeated-point workaround and center_rectangle's no-implicit-constraints fact,
-sketch_dimension's lone-line length + point:0-is-origin facts, sketch_add_3d_line's new
-is_construction input, joint_create's free-part-moves warning, joint_drive's poses-do-not-survive-
-recompute warning, design_delete_feature's indices-shift warning, and joint_create_origin's
-model_parameters (dNN names) read-back.
-
-sys_get_status - a NEW tool: the non-blocking server+Fusion busy-state read (responsive / busy /
-active_command / queue_depth / main_thread_stalled), run off the main thread so it answers while
-every other tool would time out. +547 bytes measured (228,550->229,097) after trimming its own
-description first; it earns its own weight as a new capability (a client can tell a blocked server
-from a dead one, and poll for when Fusion is reachable again).
-"""
+The fleet limits are structural, so no tool is named in this file. The total is an allowance PER
+REGISTERED TOOL, keeping "the fleet grew" and "the tools got fatter" separate failures; the P90
+catches a heavy tail the mean absorbs. A failed limit prints the total, the P90, the entry the P90
+rank reads with those just above it, and the ten heaviest - all computed at failure time, so a
+slimmed or reworded description leaves nothing to re-pin here."""
 
 import json
+import math
 
 import pytest
 
 from conftest import load_mcp_server, register_all_tools
 
-# Snug watermark: current real total is 229,097. Ratchet DOWN as prose moves to errors/notes or a
-# description tightens; a new tool (or a tool whose capability genuinely grows) that needs the room
-# slims something else in the same change, or raises this by exactly its own measured weight.
-TOTAL_PAYLOAD_BUDGET_BYTES = 229_097
-PER_TOOL_BUDGET_BYTES = 4_500
+# The per-entry hard ceiling, in TRANSPORT bytes: the fleet's heaviest entry as measured, plus ~2%.
+# It bites on whichever entry is nearest it, so no single tool can fatten unnoticed.
+PER_TOOL_BUDGET_BYTES = 5_360
 
-# General per-description ceiling; a named override carries its own audited reason and is
-# dropped the moment the description fits the general ceiling again (a test enforces both).
-# Entry shape: "tool_name": <char limit>,  # one-line reason
-DESCRIPTION_BUDGET_CHARS = 1_300
-_DESCRIPTION_OVERRIDES = {}
+# The fleet limits, in COMPACT bytes, each its own measured statistic plus ~2%: the MEAN per
+# registered tool, and the NEAREST-RANK P90 (_rank_index - a size some entry really measures, never
+# an interpolation between two, so the ceiling and the number it is compared against are the same
+# statistic). Recalibrating either is the owner's decision - a red bar is answered by slimming the
+# entries the failure names, not by raising the number.
+FLEET_BYTES_PER_TOOL = 940
+FLEET_P90_BUDGET_BYTES = 1_560
+
+# The PROSE allowance per entry, in COMPACT bytes: what its descriptions - the tool's own and every
+# input's - may add beyond the entry's bare structure, as a base for the tool line plus a share per
+# input. An input's description states only what its type and enum cannot; teaching lives in the
+# error an agent meets when it matters.
+PROSE_BASE_BYTES = 200
+PROSE_BYTES_PER_INPUT = 40
 
 
 @pytest.fixture(scope="module")
 def wire_tools():
-    """The tools/list entries exactly as the REAL server sends them, all tools registered."""
+    """The tools/list entries exactly as the REAL server sends them, all tools registered - the
+    FULL wire: the bare-wire marker is an experiment switch, and a budget measured with it on
+    would pass anything."""
     mcp_server = load_mcp_server()
+    mcp_server.BARE_WIRE_MARKER = mcp_server.BARE_WIRE_MARKER + ".never"
     srv = mcp_server.SimpleMCPServer()
     for item in register_all_tools():
         srv.register(item)
     return srv._handle_tools_list(1)["result"]["tools"]
 
 
-def test_tools_list_payload_within_budget(wire_tools):
-    size = len(json.dumps({"tools": wire_tools}))
-    assert size <= TOTAL_PAYLOAD_BUDGET_BYTES, (
-        f"tools/list payload is {size:,} bytes (> {TOTAL_PAYLOAD_BUDGET_BYTES:,}). This is what an "
-        "agent loads before its first turn - slim a description or type an input instead of "
-        "raising the budget.")
+def _wire_bytes(entry):
+    """One entry's TRANSPORT size: json.dumps(..., indent=2), what the server sends. The ONE place
+    that unit is chosen, so the per-entry ceiling cannot drift onto the other one."""
+    return len(json.dumps(entry, indent=2))
+
+
+def _compact_bytes(entry):
+    """One entry's COMPACT size: what a client's own re-serialization tracks. The ONE place that
+    unit is chosen, so the fleet limits cannot drift onto the transport's."""
+    return len(json.dumps(entry, separators=(",", ":")))
+
+
+def _sizes(entries):
+    """(name, COMPACT size) for every entry, ascending by size."""
+    return sorted(((e["name"], _compact_bytes(e)) for e in entries), key=lambda kv: kv[1])
+
+
+def _rank_index(count, pct):
+    """The 0-based index the NEAREST-RANK percentile reads over `count` values: the
+    ceil(pct/100 * count)-th smallest, 1-indexed. -1 when there are no values at all."""
+    return max(1, math.ceil(pct / 100 * count)) - 1 if count else -1
+
+
+def _fleet(entries):
+    """(total, nearest-rank P90, the ten heaviest as (name, size)) over every COMPACT size."""
+    ordered = _sizes(entries)
+    rank = _rank_index(len(ordered), 90)
+    p90 = ordered[rank][1] if rank >= 0 else 0
+    return sum(size for _, size in ordered), p90, list(reversed(ordered[-10:]))
+
+
+def _fleet_report(entries):
+    """What a failed fleet limit prints. The P90 is one entry's own size, so slimming that entry
+    lifts the number to the NEXT one above it - naming the rank band is what makes the cheap fix
+    findable; the heaviest ten are the expensive fix."""
+    ordered = _sizes(entries)
+    total, p90, heaviest = _fleet(entries)
+    allowance = len(entries) * FLEET_BYTES_PER_TOOL
+    rank = _rank_index(len(ordered), 90)
+    band = ordered[rank:rank + 4] if rank >= 0 else []
+    return (f"fleet compact wire over {len(entries)} tools: total {total:,} bytes against an "
+            f"allowance of {allowance:,} ({len(entries)} x {FLEET_BYTES_PER_TOOL:,} per tool), "
+            f"P90 {p90:,} against a ceiling of {FLEET_P90_BUDGET_BYTES:,}.\n"
+            "  at the P90 rank, then the entries above it (slimming one lifts the P90 to the "
+            "next): " + ", ".join(f"{name}: {size:,}" for name, size in band) + "\n"
+            "  heaviest ten: " + ", ".join(f"{name}: {size:,}" for name, size in heaviest)
+            + "\n  slim these - move workflow prose to a result note, or type the input.")
+
+
+def _over_ceiling(entries):
+    """name -> TRANSPORT size, for every entry over the per-entry ceiling."""
+    return {e["name"]: n for e in entries if (n := _wire_bytes(e)) > PER_TOOL_BUDGET_BYTES}
 
 
 def test_no_single_tool_exceeds_wire_ceiling(wire_tools):
-    over = {t["name"]: len(json.dumps(t)) for t in wire_tools
-            if len(json.dumps(t)) > PER_TOOL_BUDGET_BYTES}
-    assert not over, (
-        f"tool entries over {PER_TOOL_BUDGET_BYTES:,} bytes on the wire: {over}")
+    over = _over_ceiling(wire_tools)
+    assert not over, (f"tool entries over {PER_TOOL_BUDGET_BYTES:,} transport bytes: {over} - "
+                      "slim the description, or type the input that carries the prose.")
 
 
-def test_no_description_exceeds_ceiling(wire_tools):
-    over = {}
-    for t in wire_tools:
-        limit = _DESCRIPTION_OVERRIDES.get(t["name"], DESCRIPTION_BUDGET_CHARS)
-        n = len(t.get("description", ""))
-        if n > limit:
-            over[t["name"]] = f"{n} > {limit}"
-    assert not over, (
-        f"descriptions over their ceiling: {over} - move workflow prose to a result note or the "
-        "server instructions, type the input, or add a NAMED override with an audited reason.")
+def test_the_fleet_total_stays_within_its_per_tool_allowance(wire_tools):
+    total, _, _ = _fleet(wire_tools)
+    assert total <= len(wire_tools) * FLEET_BYTES_PER_TOOL, _fleet_report(wire_tools)
 
 
-def test_override_table_matches_reality(wire_tools):
-    # an override for a tool that no longer exists, or that now fits the general ceiling, is a
-    # stale table entry - the same freshness rule the other lint tables follow.
-    by_name = {t["name"]: len(t.get("description", "")) for t in wire_tools}
-    stale = []
-    for name, limit in _DESCRIPTION_OVERRIDES.items():
-        if name not in by_name:
-            stale.append(f"{name}: tool gone")
-        elif by_name[name] <= DESCRIPTION_BUDGET_CHARS:
-            stale.append(f"{name}: fits the general ceiling now - drop the override")
-    assert not stale, "Stale _DESCRIPTION_OVERRIDES entries:\n" + "\n".join(stale)
+def test_the_fleet_p90_stays_under_its_ceiling(wire_tools):
+    _, p90, _ = _fleet(wire_tools)
+    assert p90 <= FLEET_P90_BUDGET_BYTES, _fleet_report(wire_tools)
+
+
+def _bare(node):
+    """`node` with every prose 'description' removed - the entry's structure alone. A schema
+    PROPERTY named 'description' (its value a dict) is structure and stays."""
+    if isinstance(node, dict):
+        return {k: _bare(v) for k, v in node.items()
+                if not (k == "description" and isinstance(v, str))}
+    if isinstance(node, list):
+        return [_bare(v) for v in node]
+    return node
+
+
+def _without_produces(entry):
+    """`entry` with the trailing 'Produces:' line cut from its description - that line is the
+    RETURNS declaration rendered, structure like an enum, not prose."""
+    desc = entry.get("description") or ""
+    cut = desc.rfind("\nProduces: ")
+    if cut < 0:
+        return entry
+    return {**entry, "description": desc[:cut]}
+
+
+def _input_count(schema):
+    """How many inputs a schema declares: its properties, plus the fields of every list entry
+    (an array whose items are an object) - each is a field an agent fills in."""
+    props = (schema or {}).get("properties") or {}
+    n = len(props)
+    for p in props.values():
+        items = p.get("items") if isinstance(p, dict) else None
+        if isinstance(items, dict) and items.get("type") == "object":
+            n += _input_count(items)
+    return n
+
+
+def _prose_over(entry):
+    """(prose bytes, allowance, family) for one entry: its COMPACT size less its bare structure,
+    against PROSE_BASE_BYTES plus PROSE_BYTES_PER_INPUT per declared input."""
+    inputs = _input_count(entry.get("inputSchema"))
+    entry = _without_produces(entry)
+    prose = _compact_bytes(entry) - _compact_bytes(_bare(entry))
+    return prose, PROSE_BASE_BYTES + PROSE_BYTES_PER_INPUT * inputs, entry["name"].split("_")[0]
+
+
+def test_each_tools_prose_stays_within_its_input_allowance(wire_tools):
+    over = []
+    for e in wire_tools:
+        prose, allow, _family = _prose_over(e)
+        if prose > allow:
+            over.append(f"{e['name']}: {prose:,} prose bytes against {allow:,}")
+    assert not over, ("description prose over the per-input allowance ("
+                      f"{PROSE_BASE_BYTES} + {PROSE_BYTES_PER_INPUT} per input, compact bytes):\n  "
+                      + "\n  ".join(sorted(over))
+                      + "\n  cut the input descriptions to what their type and enum cannot say; "
+                      "move teaching to the error an agent meets when it matters.")

@@ -1,4 +1,4 @@
-"""Unit tests for the polyline / closed_path sketch kind in sketch_core.py.
+"""Unit tests for the polyline / closed_path sketch kind in sketch_add_geometry.py.
 
 The gap: drawing a custom boundary from independent 'line' calls leaves each segment's endpoints
 DISCONNECTED — dragging a vertex tears the shape apart (no coincident constraints). A polyline draws
@@ -11,21 +11,23 @@ endSketchPoint (so endpoints are shared, not duplicated), and adds the closing s
 record which point object each segment started from, so we can assert the chaining.
 """
 
-from conftest import load_tool
+from conftest import FakeSketchPoint as _SharedSketchPoint, load_tool, make_sketch
 
-sk = load_tool("sketch_core")
+sk = load_tool("sketch_add_geometry")
 
 
-# ── fakes mimicking SketchLines / SketchLine / SketchPoint ──────────────────
+# ── the shared point, plus the SketchLine(s) / GeometricConstraints recorders ──
 
 _pid = [0]
 
 
-class FakeSketchPoint:
+class FakeSketchPoint(_SharedSketchPoint):
+    """The shared point holding its (x, y) as geometry, plus `id` - the identity that tells two
+    points at the same coordinates apart, which is what proves a chain SHARED one."""
     def __init__(self, x, y):
+        super().__init__(geometry=(x, y))
         _pid[0] += 1
         self.id = _pid[0]
-        self.x, self.y = x, y
 
 
 class FakeSketchLine:
@@ -54,15 +56,12 @@ class FakeConstraints:
         return ("coin", a, b)
 
 
-class FakeCurves:
-    def __init__(self):
-        self.sketchLines = FakeSketchLines()
-
-
-class FakeSketch:
-    def __init__(self):
-        self.sketchCurves = FakeCurves()
-        self.geometricConstraints = FakeConstraints()
+def _sketch():
+    """The shared Sketch fake, its sketchLines swapped for the recorder the chaining is read off."""
+    s = make_sketch()
+    s.sketchCurves.sketchLines = FakeSketchLines()
+    s.geometricConstraints = FakeConstraints()
+    return s
 
 
 def _pt(x, y, k):
@@ -83,40 +82,40 @@ def _patch_pt(monkeypatch):
 
 
 class TestPolylineChaining:
-    def _draw(self, points, close):
-        s = FakeSketch()
-        return s, sk._draw_polyline(s, points, k=0.1, close=close)
+    def _draw(self, points):
+        s = _sketch()
+        return s, sk._draw_polyline(s, points, k=0.1)
 
     def test_open_polyline_segment_count(self):
         # 4 points, open -> 3 segments
-        s, label = self._draw([(0, 0), (10, 0), (10, 10), (0, 10)], close=False)
+        s, label = self._draw([(0, 0), (10, 0), (10, 10), (0, 10)])
         assert len(s.sketchCurves.sketchLines.lines) == 3
 
-    def test_closed_polyline_segment_count(self):
-        # 4 points, closed -> 4 segments (last closes back to first)
-        s, label = self._draw([(0, 0), (10, 0), (10, 10), (0, 10)], close=True)
+    def test_repeated_first_point_closes_with_n_segments(self):
+        # a loop closes by repeating the first point as the last: 4 vertices + repeat -> 4 segments
+        s, label = self._draw([(0, 0), (10, 0), (10, 10), (0, 10), (0, 0)])
         assert len(s.sketchCurves.sketchLines.lines) == 4
 
     def test_consecutive_segments_share_endpoint(self):
         # THE KEY PROPERTY: segment N's start IS segment N-1's end (same point object) →
         # parametric, draggable. Not two separate coincident points. 4 pts open -> 3 segments.
-        s, _ = self._draw([(0, 0), (10, 0), (10, 10), (0, 10)], close=False)
+        s, _ = self._draw([(0, 0), (10, 0), (10, 10), (0, 10)])
         lines = s.sketchCurves.sketchLines.lines
         assert lines[1].startSketchPoint is lines[0].endSketchPoint
         assert lines[2].startSketchPoint is lines[1].endSketchPoint
 
-    def test_close_welds_last_to_first(self):
-        # the closing segment ends at the FIRST point of the loop (coincident close)
-        s, _ = self._draw([(0, 0), (10, 0), (10, 10)], close=True)
+    def test_closure_is_geometric_not_a_constraint(self):
+        # the closing segment ends AT the first point's coordinates, and NO explicit closing
+        # coincident constraint is added - that constraint is what the sketch solver rejects on
+        # many outlines (VCS_SKETCH_SOLVING_FAILED, live-verified); geometric closure forms the
+        # profile without it.
+        s, _ = self._draw([(0, 0), (10, 0), (10, 10), (0, 0)])
         lines = s.sketchCurves.sketchLines.lines
-        first_pt = lines[0].startSketchPoint
-        closing = lines[-1]
-        # closing segment starts at the last vertex and ends coincident with the first
-        assert (closing.endSketchPoint is first_pt) or \
-               ((first_pt, closing.endSketchPoint) in s.geometricConstraints.coincidents) or \
-               ((closing.endSketchPoint, first_pt) in s.geometricConstraints.coincidents)
+        first, closing_end = lines[0].startSketchPoint, lines[-1].endSketchPoint
+        assert closing_end.geometry == first.geometry
+        assert not s.geometricConstraints.coincidents
 
     def test_needs_at_least_two_points(self):
-        s = FakeSketch()
-        res = sk._draw_polyline(s, [(0, 0)], k=0.1, close=False)
+        s = _sketch()
+        res = sk._draw_polyline(s, [(0, 0)], k=0.1)
         assert res is None  # not enough points to draw anything

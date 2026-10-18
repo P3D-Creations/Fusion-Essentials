@@ -1,12 +1,11 @@
 # Copyright (c) Fusion-Essentials contributors
 # Dual-licensed under the MIT and Apache-2.0 licenses; see LICENSE-MIT and LICENSE-APACHE.
 
-"""MCP building block: is the server up, and is Fusion responsive or busy/blocked right now.
+"""MCP building block: is the server up, and is Fusion responsive or busy right now.
 
-This tool is deliberately run_on_main_thread=False - it reads only the plain-Python busy_tracker
-state, never adsk. That is the whole point: it answers instantly even while Fusion's main thread is
-frozen in a modal command, so a client can tell 'Fusion is busy, my call is queued' apart from 'the
-server is dead'. Every other main-thread tool would itself block in that situation.
+run_on_main_thread=False: it reads only the plain-Python busy_tracker, never adsk, so it answers
+instantly even while Fusion's main thread sits in a modal command - telling 'busy, your call is
+queued' apart from 'the server is dead'.
 """
 
 import time
@@ -35,10 +34,8 @@ def handler() -> dict:
 
 
 TOOL_DESCRIPTION = (
-    "Is the server up and Fusion responsive right now, or busy in a command so main-thread tools "
-    "will queue? Never blocks (does not touch the main thread), so it answers when other tools time "
-    "out. Returns responsive, busy, active_command, queue_depth, main_thread_stalled. Poll it to "
-    "see when Fusion is reachable again instead of blindly retrying a 30s-timeout call."
+    "Is Fusion idle, or busy in a command so other tools will queue? Never blocks, so it answers "
+    "when other tools time out. Poll it before retrying a timed-out call."
 )
 
 tool = (

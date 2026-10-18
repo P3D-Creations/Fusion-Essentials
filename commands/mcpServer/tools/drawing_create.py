@@ -1,23 +1,25 @@
 # Copyright (c) Fusion-Essentials contributors
 # Dual-licensed under the MIT and Apache-2.0 licenses; see LICENSE-MIT and LICENSE-APACHE.
 
-"""Create a 2D drawing document from the active design's saved cloud DataFile via the automatic
-generator (CreateDrawingInput + its automationPreferences tree; only automatic creation exists).
-The new drawing is a CLOUD file, returned as file_id (lineage URN) and NOT opened: a never-reviewed
-auto-drawing surfaces an interactive view pane that blocks a headless open - review it once in the
-Fusion UI first. WRITES a drawing.
+"""Create a 2D drawing document from the active design's saved cloud DataFile (CreateDrawingInput +
+its automationPreferences tree). The automatic generator lays the views out; manual creation needs a
+template carrying view-placeholder information. The new drawing is a CLOUD file, returned as file_id
+(lineage URN) and NOT opened - doc_open opens it, no Fusion UI step first (measured: a drawing never
+reviewed in the UI opens and drives on current builds). WRITES a drawing.
 """
 
 import adsk.core
 import adsk.drawing
 
 from ..mcp_primitives.tool import Tool
-from ..mcp_primitives.item import Item
+from ..mcp_primitives.item import Item, Verification
 from ..mcp_primitives.registry import register
 from ._common import ok, error, safe
 from . import _common
+from . import _drawing_common
 from . import _outputs
 from . import _inputs
+from ._data_common import _resolve_data_file
 
 app = adsk.core.Application.get()
 
@@ -27,28 +29,26 @@ RETURNS = [
     _outputs.ReturnsName("drawing_name", of="drawing document"),
 ]
 
-# ISO sizes only apply when standard=iso; ASME sizes only when standard=asme (the API silently ignores a
-# mismatch, so this tool GUARDS it). value -> (required_standard, SheetSizes member name).
-_SHEET_SIZE_MAP = {
-    "a4": ("iso", "A4ISOSheetSize"), "a3": ("iso", "A3ISOSheetSize"),
-    "a2": ("iso", "A2ISOSheetSize"), "a1": ("iso", "A1ISOSheetSize"), "a0": ("iso", "A0ISOSheetSize"),
-    "a": ("asme", "AASMESheetSize"), "b": ("asme", "BASMESheetSize"), "c": ("asme", "CASMESheetSize"),
-    "d": ("asme", "DASMESheetSize"), "e": ("asme", "EASMESheetSize"),
-}
-# Portrait is rejected by Fusion for the largest sheet of each standard (A0 ISO / E ASME).
-_NO_PORTRAIT = {("iso", "a0"), ("asme", "e")}
+# sheet_size value -> SheetSizes member, the shape _resolve_members resolves. 'default' is absent:
+# it is not a request, so nothing is set and Fusion picks the sheet.
+_SHEET_SIZE_MEMBERS = dict(
+    {key: member for key, (_std, member) in _drawing_common.SHEET_SIZE_MAP.items()},
+    custom="CustomSizeSheetSize")
+_CONTENT_MAP = {"full": "FullAssemblyDrawingContentType",
+                "visible": "VisibleOnlyDrawingContentType"}
+_SHEET_SCOPE_MAP = {"all_levels": "AllLevelsSheetCreationType",
+                    "first_level": "FirstLevelOnlySheetCreationType"}
+# baseDocumentType is a request only when a template_file resolved; a scratch drawing leaves the
+# property alone, so the map carries the template member only.
+_BASE_DOCUMENT_MAP = {"template": "FromTemplateBaseDocumentType"}
 
+# DrawingViewStyleTypes carries exactly these four members: the two shaded ones pair shading with
+# HIDDEN edges or with VISIBLE edges - there is no plain shaded member.
 _VIEW_STYLE_MAP = {
     "visible": "VisibleEdgesDrawingViewStyleType",
     "hidden": "VisibleAndHiddenEdgesDrawingViewStyleType",
-    "shaded": "ShadedDrawingViewStyleType",
-    "shaded_edges": "ShadedWithVisibleEdgesDrawingViewStyleType",
-}
-_DIM_STRATEGY_MAP = {
-    "overall": "OverallDimensionStrategyType",
-    "automatic": "AutomaticDimensionStrategyType",
-    "baseline": "BaselineDimensionStrategyType",
-    "chain": "ChainDimensionStrategyType",
+    "shaded_hidden": "ShadedAndHiddenEdgesDrawingViewStyleType",
+    "shaded_edges": "ShadedVisibleEdgesDrawingViewStyleType",
 }
 # sheet-type name -> GlobalPreferences toggle property.
 _SHEET_TYPE_ATTR = {
@@ -59,31 +59,74 @@ _SHEET_TYPE_ATTR = {
     "folded_model": "isFoldedModelSheetGenerated",
     "animation": "isAnimationSheetGenerated",
 }
+# Sheet-type paths whose autoDimensionPreferences (strategy + hole-annotation) this tool sets.
+_AUTODIM_PATHS = ("componentPreferences", "mainAssemblyPreferences", "subAssemblyPreferences",
+                  "flatPatternPreferences")
+# Sheet-type paths whose drawingViewPreferences (style + drafting-display) this tool sets.
+_VIEWSTYLE_PATHS = ("componentPreferences", "mainAssemblyPreferences", "subAssemblyPreferences")
 
-_STANDARD = _inputs.Choice("standard", ["iso", "asme"], default="iso",
-                           description="Drafting standard: ISO (first-angle) or ASME (third-angle).")
-_UNITS = _inputs.Choice("units", ["mm", "inch"], default="mm",
-                        description="Dimension display units for the drawing.")
-_CONTENT = _inputs.Choice("content", ["full", "visible"], default="full",
-                          description="Include the full assembly, or only currently-visible bodies/components.")
-_SHEET_SIZE = _inputs.Choice("sheet_size", ["default", "a4", "a3", "a2", "a1", "a0", "a", "b", "c", "d", "e"],
-                             default="default",
-                             description="Sheet size. ISO sizes a4-a0 require standard=iso; ASME sizes a-e "
-                                         "require standard=asme. 'default' lets Fusion pick (A3 ISO / A ASME).")
-_ORIENTATION = _inputs.Choice("orientation", ["landscape", "portrait"], default="landscape",
-                              description="Sheet orientation. Portrait is not available for the largest "
-                                          "sheet (A0 ISO / E ASME).")
-_SHEET_SCOPE = _inputs.Choice("sheet_scope", ["all_levels", "first_level"], default="all_levels",
-                              description="Generate sheets for all hierarchy levels, or first-level "
-                                          "components only (smaller file).")
-_AUTO_DIMENSION = _inputs.Choice("auto_dimension", ["default", "off", "overall", "automatic", "baseline", "chain"],
-                                 default="default",
-                                 description="Auto-dimensioning: 'off' disables it; a strategy name enables "
-                                             "it with that placement strategy; 'default' keeps Fusion's "
-                                             "default (on, overall).")
-_VIEW_STYLE = _inputs.Choice("view_style", ["default", "visible", "hidden", "shaded", "shaded_edges"],
-                             default="default",
-                             description="Rendering style for generated views. 'default' keeps visible-edges.")
+_TABLE_LOCATION_MAP = {
+    "top_left": "TopLeftTableLocationType", "top_right": "TopRightTableLocationType",
+    "bottom_left": "BottomLeftTableLocationType", "bottom_right": "BottomRightTableLocationType",
+}
+_HOLE_PREF_MAP = {
+    "both": "HoleAndThreadNoteHolePreferencesType",
+    "hole": "HoleNoteOnlyHolePreferencesType",
+    "thread": "ThreadNoteOnlyHolePreferencesType",
+    "none": "NoHoleAnnotationsHolePreferencesType",
+}
+_TANGENT_EDGE_MAP = {
+    "off": "OffTangentEdgeDisplayType", "full_length": "FullLengthTangentEdgeDisplayType",
+    "shortened": "ShortenedTangentEdgeDisplayType",
+}
+_STANDARD_MAP = {"iso": "ISODrawingStandardType", "asme": "ASMEDrawingStandardType"}
+_UNITS_MAP = {"mm": "MillimeterDrawingUnitType", "inch": "InchDrawingUnitType"}
+_ORIENTATION_MAP = {"landscape": "LandscapeSheetOrientationType",
+                    "portrait": "PortraitSheetOrientationType"}
+
+# Every adsk.drawing enum member this tool sets: input name -> (family, resolved value -> member name).
+# A value the map does not carry ('default', or auto_dimension 'off') is not a request.
+_ENUM_INPUTS = (
+    ("standard", "DrawingStandardTypes", _STANDARD_MAP),
+    ("units", "DrawingUnitTypes", _UNITS_MAP),
+    ("content", "DrawingContentTypes", _CONTENT_MAP),
+    ("sheet_size", "SheetSizes", _SHEET_SIZE_MEMBERS),
+    ("sheet_scope", "SheetCreationTypes", _SHEET_SCOPE_MAP),
+    ("base_document", "BaseDocumentTypes", _BASE_DOCUMENT_MAP),
+    ("orientation", "SheetOrientationTypes", _ORIENTATION_MAP),
+    ("view_style", "DrawingViewStyleTypes", _VIEW_STYLE_MAP),
+    ("auto_dimension", "DimensionStrategyTypes", _drawing_common.DIMENSION_STRATEGIES),
+    ("hole_annotations", "HolePreferencesTypes", _HOLE_PREF_MAP),
+    ("parts_list_location", "TableLocationTypes", _TABLE_LOCATION_MAP),
+    ("bend_table_location", "TableLocationTypes", _TABLE_LOCATION_MAP),
+    ("tangent_edges", "TangentEdgeDisplayTypes", _TANGENT_EDGE_MAP),
+)
+
+_STANDARD = _inputs.Choice("standard", ["iso", "asme"], default="iso")
+_UNITS = _inputs.Choice("units", ["mm", "inch"], default="mm")
+_CONTENT = _inputs.Choice("content", ["full", "visible"], default="full")
+_SHEET_SIZE = _inputs.Choice("sheet_size",
+                             ["default", "a4", "a3", "a2", "a1", "a0", "a", "b", "c", "d", "e", "custom"],
+                             default="default")
+_ORIENTATION = _inputs.Choice("orientation", ["landscape", "portrait"], default="landscape")
+_SHEET_SCOPE = _inputs.Choice("sheet_scope", ["all_levels", "first_level"], default="all_levels")
+_AUTO_DIMENSION = _inputs.Choice("auto_dimension",
+                                 ["default", "off"] + list(_drawing_common.DIMENSION_STRATEGIES),
+                                 default="off",
+                                 description="Enabling may require UI chooser.")
+_VIEW_STYLE = _inputs.Choice("view_style",
+                             ["default", "visible", "hidden", "shaded_hidden", "shaded_edges"],
+                             default="default")
+_CREATION_MODE = _inputs.Choice("creation_mode", ["automatic", "manual"], default="automatic")
+_PARTS_LIST_LOCATION = _inputs.Choice("parts_list_location",
+                             ["default", "top_left", "top_right", "bottom_left", "bottom_right"],
+                             default="default")
+_BEND_TABLE_LOCATION = _inputs.Choice("bend_table_location", ["default"] + list(_TABLE_LOCATION_MAP), default="default")
+_HOLE_ANNOTATIONS = _inputs.Choice("hole_annotations",
+                             ["default", "both", "hole", "thread", "none"],
+                             default="default")
+_TANGENT_EDGES = _inputs.Choice("tangent_edges", ["default", "off", "full_length", "shortened"],
+                             default="default")
 
 
 def _source_datafile(design):
@@ -98,66 +141,259 @@ def _source_datafile(design):
     return df, None
 
 
-def _apply_input_settings(di, cfg):
-    """Best-effort configuration of the CreateDrawingInput + its automationPreferences tree. Each setter
-    is wrapped in safe() (a property missing on this Fusion version must not sink the create); the
-    requested values are echoed to the caller as 'settings_requested' rather than read back."""
-    d = adsk.drawing
-    safe(lambda: setattr(di, "standard",
-         d.DrawingStandardTypes.ASMEDrawingStandardType if cfg["standard"] == "asme"
-         else d.DrawingStandardTypes.ISODrawingStandardType))
-    safe(lambda: setattr(di, "units",
-         d.DrawingUnitTypes.InchDrawingUnitType if cfg["units"] == "inch"
-         else d.DrawingUnitTypes.MillimeterDrawingUnitType))
-    safe(lambda: setattr(di, "content",
-         d.DrawingContentTypes.VisibleOnlyDrawingContentType if cfg["content"] == "visible"
-         else d.DrawingContentTypes.FullAssemblyDrawingContentType))
-    if cfg["sheet_size"] != "default":
-        member = _SHEET_SIZE_MAP[cfg["sheet_size"]][1]
-        safe(lambda m=member: setattr(di, "sheetSize", getattr(d.SheetSizes, m)))
-    safe(lambda: setattr(di, "orientationType",
-         d.SheetOrientationTypes.PortraitSheetOrientationType if cfg["orientation"] == "portrait"
-         else d.SheetOrientationTypes.LandscapeSheetOrientationType))
-    safe(lambda: setattr(di, "sheetCreationType",
-         d.SheetCreationTypes.FirstLevelOnlySheetCreationType if cfg["sheet_scope"] == "first_level"
-         else d.SheetCreationTypes.AllLevelsSheetCreationType))
+# The gate Fusion enforces on manual creation, in its own words. The failure was measured escaping
+# an enclosing try/except inside sys_execute_script, so the tool refuses the mode up front rather
+# than calling into it.
+_MANUAL_GATE = "Manual drawing creation requires a template with view placeholder information."
+
+
+# The bare sentence Fusion raises while the source design's cloud DataFile is still processing: a
+# design saved seconds earlier fails with exactly this, and the identical call succeeds about a
+# minute later. The handler never sleeps or retries - it runs on the main thread.
+_PROCESSING_LAG_SENTENCE = "Failed to create drawing document"
+
+
+def _processing_lag_hint(ex):
+    """The processing-lag remedy for Fusion's bare create refusal, or '' for any other failure."""
+    if _PROCESSING_LAG_SENTENCE not in str(ex):
+        return ""
+    return (" Nothing was created. A source design saved seconds ago fails with exactly this "
+            "sentence while its cloud DataFile is still processing; the same call succeeds about a "
+            "minute later. Wait about a minute, then retry this call unchanged.")
+
+
+# A create that outruns the CLIENT's call timeout still finishes and lands the drawing in the
+# project, findable there by name. So a timeout is not a verdict on this call, and a blind retry
+# mints a second drawing.
+_TIMEOUT_IS_NOT_A_VERDICT = (
+    "If a client call TIMES OUT on this tool, that is NOT a failure verdict - the create can still "
+    "land. Re-check before retrying: data_get with 'project' + 'file' (the drawing's name) lists "
+    "it if it was created, and doc_get reads it once it is open. A blind retry creates a SECOND "
+    "drawing.")
+
+
+# CreateDrawingInput.customSize hands out a DEFAULT CustomSheetSize that takes effect only when it
+# is assigned BACK through the setter; its width/height are unitless numbers in the drawing's own
+# display unit, and its two zone counts must each be at least 2. False refuses 'custom' outright.
+_CUSTOM_SIZE_ENABLED = True
+_CUSTOM_ZONES = 2
+
+_CUSTOM_DISABLED_REFUSAL = (
+    "sheet_size 'custom' is turned OFF in this tool, so nothing was created - a drawing emitted at "
+    "a preset size while this call reported 'custom' is the outcome that refusal prevents. Pass a "
+    "preset sheet_size (a4-a0 under ISO, a-e under ASME); a created drawing's sheet can also be "
+    "resized afterwards with drawing_edit_sheet action='set_size'.")
+
+
+def _apply_custom_size(di, cfg):
+    """Write the requested custom sheet size onto the input and assign it BACK through the setter:
+    '' or the refusal text (nothing is created on a refusal). The getter returns a COPY, so mutating
+    it alone changes nothing; width/height are unitless numbers in cfg's display unit, and both
+    zone counts must be at least 2 at creation."""
+    spec = cfg["custom_size"]
+    cs = safe(lambda: di.customSize)
+    if cs is None:
+        return ("This Fusion version's CreateDrawingInput carries no customSize, so a custom sheet "
+                "size cannot be applied and no drawing was created. Use a preset sheet_size.")
+    for prop in ("width", "height"):
+        value = spec[prop]
+        serr = _common.set_verified(cs, prop, value, f"custom sheet {prop} {value} {spec['unit']}",
+                                    "CustomSheetSize")
+        if serr:
+            return (f"{serr} It reads {safe(lambda p=prop: getattr(cs, p))!r} after the assignment. "
+                    "No drawing was created; use a preset sheet_size.")
+    for prop in ("horizontalZones", "verticalZones"):
+        current = safe(lambda p=prop: getattr(cs, p))
+        # A count the input already carries that meets the minimum is the caller's title-block
+        # layout and is left alone, so what the payload reports is READ BACK, never the constant.
+        if not (isinstance(current, int) and not isinstance(current, bool)
+                and current >= _CUSTOM_ZONES):
+            serr = _common.set_verified(cs, prop, _CUSTOM_ZONES, f"custom sheet {prop}",
+                                        "CustomSheetSize")
+            if serr:
+                return f"{serr} No drawing was created; use a preset sheet_size."
+    try:
+        # THE assignment the size hangs on - a failure here must surface, never be swallowed into a
+        # create that emits a differently-sized drawing labelled custom.
+        di.customSize = cs
+    except Exception as ex:
+        return (f"CreateDrawingInput.customSize could not be assigned ({ex}), so the custom size "
+                f"{spec['width']} x {spec['height']} {spec['unit']} would not have been applied. "
+                "No drawing was created; use a preset sheet_size.")
+    spec["width_applied"] = safe(lambda: cs.width)
+    spec["height_applied"] = safe(lambda: cs.height)
+    spec["horizontal_zones_applied"] = safe(lambda: cs.horizontalZones)
+    spec["vertical_zones_applied"] = safe(lambda: cs.verticalZones)
+    return ""
+
+
+def _resolve_members(cfg):
+    """Every enum member this tool sets, as {input name: member}, or (None, error). Resolved BEFORE
+    the create transaction: a family or member this Fusion version does not carry is reported as a
+    failure naming the input, never a setting dropped inside safe() while the call reports success."""
+    members = {}
+    for input_name, family, member_map in _ENUM_INPUTS:
+        value = cfg[input_name]
+        name = member_map.get(value)
+        if not name:
+            continue
+        # The family is probed separately from the member: the two are different failures on the
+        # wire (an absent family names adsk.drawing.<family>, an absent member names <family>.<name>).
+        fam = safe(lambda f=family: getattr(adsk.drawing, f))
+        member = None if fam is None else _drawing_common.enum_value(family, name)
+        if member is None:
+            missing = f"adsk.drawing.{family}" if fam is None else f"{family}.{name}"
+            return None, (f"{input_name} '{value}' needs {missing}, which is not available on this "
+                          f"Fusion version - the setting could not be applied, so no drawing was "
+                          f"created. Retry with a different {input_name}.")
+        members[input_name] = member
+    return members, None
+
+
+def _apply_input_settings(di, cfg, members, template_data_file=None):
+    """Apply drawing input settings; refuse if required settings do not read back."""
+    safe(lambda: setattr(di, "standard", members["standard"]))
+    safe(lambda: setattr(di, "units", members["units"]))
+    safe(lambda: setattr(di, "content", members["content"]))
+    # A resolved enum value can be 0, so every member is tested against None, never truthiness.
+    size_member = members.get("sheet_size")
+    if size_member is not None:
+        safe(lambda m=size_member: setattr(di, "sheetSize", m))
+    if cfg["sheet_size"] == "custom":
+        cerr = _apply_custom_size(di, cfg)
+        if cerr:
+            return cerr
+    safe(lambda: setattr(di, "orientationType", members["orientation"]))
+    safe(lambda: setattr(di, "sheetCreationType", members["sheet_scope"]))
+
+    # baseDocumentType and templateFile move together, and only when a template_file resolved: the
+    # base_document member exists exactly when cfg carries 'template', so this ONE gate holds both.
+    base_member = members.get("base_document")
+    if base_member is not None:
+        safe(lambda m=base_member: setattr(di, "baseDocumentType", m))
+        safe(lambda: setattr(di, "templateFile", template_data_file))
 
     gp = safe(lambda: di.automationPreferences.globalPreferences)
+    if gp is None and cfg["auto_dimension"] == "off":
+        return "Could not read drawing auto-dimension preferences; no drawing created."
     if gp is not None:
         if cfg["sheet_types"] is not None:
             want = set(cfg["sheet_types"])
             for key, attr in _SHEET_TYPE_ATTR.items():
                 safe(lambda a=attr, k=key: setattr(gp, a, k in want))
         if cfg["auto_dimension"] == "off":
-            safe(lambda: setattr(gp, "isAutoDimensionEnabled", False))
+            dim_error = _common.set_verified(gp, "isAutoDimensionEnabled", False,
+                                             "auto_dimension='off'", "DrawingInput")
+            if dim_error:
+                return f"{dim_error} No drawing created."
         elif cfg["auto_dimension"] != "default":
             safe(lambda: setattr(gp, "isAutoDimensionEnabled", True))
-            member = _DIM_STRATEGY_MAP[cfg["auto_dimension"]]
-            safe(lambda m=member: setattr(
-                di.automationPreferences.componentPreferences.autoDimensionPreferences,
-                "dimensionStrategyType", getattr(d.DimensionStrategyTypes, m)))
         safe(lambda: setattr(gp, "isDetectAndOmitFasteners", bool(cfg["omit_fasteners"])))
         if cfg["fastener_keywords"]:
             safe(lambda: setattr(gp, "omitComponentsWithKeywords", cfg["fastener_keywords"]))
 
-    if cfg["view_style"] != "default":
-        member = _VIEW_STYLE_MAP[cfg["view_style"]]
-        for path in ("componentPreferences", "mainAssemblyPreferences", "subAssemblyPreferences"):
-            safe(lambda p=path, m=member: setattr(
-                getattr(di.automationPreferences, p).drawingViewPreferences,
-                "style", getattr(d.DrawingViewStyleTypes, m)))
+    # Apply the requested strategy/hole-annotation to every sheet type's autoDimensionPreferences, not
+    # just componentPreferences.
+    strat_member = members.get("auto_dimension")
+    hole_member = members.get("hole_annotations")
+    if strat_member is not None or hole_member is not None:
+        for path in _AUTODIM_PATHS:
+            prefs = safe(lambda p=path: getattr(di.automationPreferences, p))
+            node = safe(lambda pr=prefs: pr.autoDimensionPreferences) if prefs is not None else None
+            if node is None:
+                continue
+            if strat_member is not None:
+                safe(lambda n=node, m=strat_member: setattr(n, "dimensionStrategyType", m))
+            if hole_member is not None:
+                safe(lambda n=node, m=hole_member: setattr(n, "holePreferencesType", m))
+
+    # Parts-list (BOM) inclusion/placement on both main- and sub-assembly sheet prefs (iso + orthogonal).
+    loc_member = members.get("parts_list_location")
+    if cfg["parts_list"] is not None or loc_member is not None:
+        for path in ("mainAssemblyPreferences", "subAssemblyPreferences"):
+            prefs = safe(lambda p=path: getattr(di.automationPreferences, p))
+            if prefs is None:
+                continue
+            for sheet_kind in ("isoViewSheetPreferences", "orthogonalViewSheetPreferences"):
+                node = safe(lambda pr=prefs, sk=sheet_kind: getattr(pr, sk))
+                if node is None:
+                    continue
+                if cfg["parts_list"] is not None:
+                    safe(lambda n=node: setattr(n, "isPartsListIncluded", cfg["parts_list"]))
+                if loc_member is not None:
+                    safe(lambda n=node, m=loc_member: setattr(n, "partsListLocationType", m))
+
+    # Per-view drafting display, on the same objects already reached for .style. A resolved enum value
+    # can be falsy, so every member is tested against None.
+    style_member = members.get("view_style")
+    te_member = members.get("tangent_edges")
+    if (style_member is not None or te_member is not None
+            or cfg["show_interference_edges"] is not None or cfg["show_thread_edges"] is not None):
+        for path in _VIEWSTYLE_PATHS:
+            node = safe(lambda p=path: getattr(di.automationPreferences, p).drawingViewPreferences)
+            if node is None:
+                continue
+            if style_member is not None:
+                safe(lambda n=node, m=style_member: setattr(n, "style", m))
+            if te_member is not None:
+                safe(lambda n=node, m=te_member: setattr(n, "tangentEdgesType", m))
+            if cfg["show_interference_edges"] is not None:
+                safe(lambda n=node: setattr(n, "isShowInterferenceEdges", cfg["show_interference_edges"]))
+            if cfg["show_thread_edges"] is not None:
+                safe(lambda n=node: setattr(n, "isShowThreadEdges", cfg["show_thread_edges"]))
 
     # Optional isometric view alongside the orthographic set on each component sheet.
     safe(lambda: setattr(
         di.automationPreferences.componentPreferences.sheetViewPreferences,
         "isIsometricViewAdded", bool(cfg["isometric"])))
+    return ""
+
+
+def _apply_flat_settings(di, cfg, members):
+    """Return the verified flat-sheet input preferences and a refusal, if any."""
+    wanted = {"isFoldedModelIsometricViewAdded": cfg.get("flat_isometric"),
+              "isBendTableIncluded": cfg.get("bend_table")}
+    location = members.get("bend_table_location")
+    if location is not None:
+        wanted["bendTableLocation"] = location
+    wanted = {key: value for key, value in wanted.items() if value is not None}
+    if not wanted:
+        return {}, None
+    node = safe(lambda: di.automationPreferences.flatPatternPreferences.orthogonalViewSheetPreferences)
+    if node is None:
+        return {}, "This build has no flat-sheet preferences. Omit the flat drawing options."
+    applied = {}
+    for prop, value in wanted.items():
+        try:
+            setattr(node, prop, value)
+            actual = getattr(node, prop)
+        except Exception as exc:
+            return applied, f"Flat drawing option {prop}={value!r} failed: {exc}. No drawing created."
+        if actual != value:
+            return applied, f"Flat drawing option {prop}={value!r} read back {actual!r}. No drawing created."
+        applied[prop] = actual
+    return applied, None
 
 
 def handler(standard: str = "iso", units: str = "mm", content: str = "full", isometric: bool = True,
             sheet_size: str = "default", orientation: str = "landscape", sheet_scope: str = "all_levels",
-            sheet_types=None, auto_dimension: str = "default", omit_fasteners: bool = False,
-            fastener_keywords: str = "", view_style: str = "default") -> dict:
+            sheet_types=None, auto_dimension: str = "off", omit_fasteners: bool = False,
+            fastener_keywords: str = "", view_style: str = "default", parts_list: bool = None,
+            parts_list_location: str = "default", template_file: str = "",
+            custom_width_mm: float = None, custom_height_mm: float = None,
+            hole_annotations: str = "default", tangent_edges: str = "default",
+            show_interference_edges: bool = None, show_thread_edges: bool = None,
+            creation_mode: str = "automatic", flat_isometric=None, bend_table=None,
+            bend_table_location: str = "default") -> dict:
     """See TOOL_DESCRIPTION."""
+    bend_loc, e = _BEND_TABLE_LOCATION.resolve(bend_table_location)
+    if e:
+        return error(e)
+    flat_requested = flat_isometric is not None or bend_table is not None or bend_loc != "default"
+    if flat_requested and "flat_pattern" not in (sheet_types or []):
+        return error("Flat drawing options require 'flat_pattern' in sheet_types; enable that sheet or omit the options.")
+    if bend_table is not True and bend_loc != "default":
+        return error("bend_table_location requires a bend table; omit the location or enable bend_table.")
     std, e = _STANDARD.resolve(standard)
     if e:
         return error(e)
@@ -182,17 +418,66 @@ def handler(standard: str = "iso", units: str = "mm", content: str = "full", iso
     style_v, e = _VIEW_STYLE.resolve(view_style)
     if e:
         return error(e)
+    loc_v, e = _PARTS_LIST_LOCATION.resolve(parts_list_location)
+    if e:
+        return error(e)
+    hole_v, e = _HOLE_ANNOTATIONS.resolve(hole_annotations)
+    if e:
+        return error(e)
+    te_v, e = _TANGENT_EDGES.resolve(tangent_edges)
+    if e:
+        return error(e)
+    mode_v, e = _CREATION_MODE.resolve(creation_mode)
+    if e:
+        return error(e)
 
     # Guard the two real constraints the API silently ignores rather than reports.
-    if size_v != "default":
-        need_std = _SHEET_SIZE_MAP[size_v][0]
+    if size_v not in ("default", "custom"):
+        need_std = _drawing_common.SHEET_SIZE_MAP[size_v][0]
         if need_std != std:
-            fam = [k for k, v in _SHEET_SIZE_MAP.items() if v[0] == std]
+            fam = [k for k, v in _drawing_common.SHEET_SIZE_MAP.items() if v[0] == std]
             return error(f"sheet_size '{size_v}' is a {need_std.upper()} size but standard is '{std}'. "
                          f"Use an {std.upper()} size ({', '.join(fam)}) or switch the standard.")
-        if orient_v == "portrait" and (std, size_v) in _NO_PORTRAIT:
+        if orient_v == "portrait" and (std, size_v) in _drawing_common.NO_PORTRAIT:
             return error(f"portrait orientation is not supported for the largest {std.upper()} sheet "
                          f"('{size_v}'); use landscape or a smaller sheet.")
+
+    custom_size = None
+    if size_v == "custom":
+        if not _CUSTOM_SIZE_ENABLED:
+            return error(_CUSTOM_DISABLED_REFUSAL)
+        if custom_width_mm is None or custom_height_mm is None:
+            return error("sheet_size 'custom' requires both custom_width_mm and custom_height_mm.")
+        try:
+            w_mm, h_mm = float(custom_width_mm), float(custom_height_mm)
+        except (TypeError, ValueError):
+            return error(f"custom_width_mm and custom_height_mm must be numbers (got "
+                         f"{custom_width_mm!r} / {custom_height_mm!r}).")
+        if w_mm <= 0 or h_mm <= 0:
+            return error(f"custom_width_mm and custom_height_mm must be positive (got {w_mm} / {h_mm}).")
+        # CustomSheetSize uses display units, independently of drawing coordinates.
+        unit = "in" if units_v == "inch" else "mm"
+        factor = _common.scale("mm") * _common.CM_TO_UNIT[unit]
+        custom_size = {"width": round(w_mm * factor, 6),
+                       "height": round(h_mm * factor, 6),
+                       "unit": unit, "zone_minimum": _CUSTOM_ZONES}
+    elif custom_width_mm is not None or custom_height_mm is not None:
+        return error("custom_width_mm/custom_height_mm only apply when sheet_size='custom'.")
+
+    template_df = None
+    tf_raw = (template_file or "").strip()
+    if tf_raw:
+        template_df, _resolved_tf, tried = _resolve_data_file(tf_raw)
+        if not template_df:
+            tried_s = ", ".join(tried) if tried else tf_raw
+            return error(f"template_file '{tf_raw}' could not be resolved to a file. Tried: {tried_s}. "
+                         "Pass a DataFile id/versionId or a fusionWebURL from data_get / "
+                         "design_get(include=['tree']).")
+
+    if mode_v == "manual" and template_df is None:
+        return error(f"creation_mode 'manual' requires template_file, which was empty. {_MANUAL_GATE} "
+                     "This call stops here without creating anything. Pass the template's DataFile "
+                     "id/URL as template_file, or use creation_mode 'automatic'.")
 
     types_v = None
     if sheet_types is not None:
@@ -205,9 +490,28 @@ def handler(standard: str = "iso", units: str = "mm", content: str = "full", iso
                          f"{', '.join(_SHEET_TYPE_ATTR)}.")
         types_v = list(sheet_types)
 
-    design = _common.design()
-    if not design:
-        return error("No active design to draw. Open or create a design first (see doc_new), then retry.")
+    cfg = {
+        "creation_mode": mode_v,
+        "standard": std, "units": units_v, "content": content_v, "isometric": bool(isometric),
+        "sheet_size": size_v, "orientation": orient_v, "sheet_scope": scope_v,
+        "flat_isometric": flat_isometric, "bend_table": bend_table, "bend_table_location": bend_loc,
+        "sheet_types": types_v, "auto_dimension": dim_v, "omit_fasteners": bool(omit_fasteners),
+        "fastener_keywords": (fastener_keywords or "").strip(), "view_style": style_v,
+        "parts_list": (bool(parts_list) if parts_list is not None else None),
+        "parts_list_location": loc_v,
+        "template_file": tf_raw,
+        "base_document": "template" if template_df is not None else None,
+        "custom_width_mm": custom_width_mm, "custom_height_mm": custom_height_mm,
+        "custom_size": custom_size,
+        "hole_annotations": hole_v, "tangent_edges": te_v,
+        "show_interference_edges": (bool(show_interference_edges) if show_interference_edges is not None
+                                     else None),
+        "show_thread_edges": (bool(show_thread_edges) if show_thread_edges is not None else None),
+    }
+
+    design, design_refusal = _common.require_design()
+    if design_refusal is not None:
+        return design_refusal
 
     src, serr = _source_datafile(design)
     if serr:
@@ -217,25 +521,31 @@ def handler(standard: str = "iso", units: str = "mm", content: str = "full", iso
     if not dm:
         return error("DrawingManager is unavailable in this Fusion session - cannot create a drawing.")
 
+    members, e = _resolve_members(cfg)
+    if e:
+        return error(e)
+
+    modes = adsk.drawing.DrawingCreationModes
+    mode_member = (modes.ManualDrawingCreationMode if mode_v == "manual"
+                   else modes.AutomaticDrawingCreationMode)
     try:
-        di = dm.createDrawingInput(src, adsk.drawing.DrawingCreationModes.AutomaticDrawingCreationMode)
+        di = dm.createDrawingInput(src, mode_member)
     except Exception as ex:
         return error(f"createDrawingInput failed: {ex}")
     if not di:
         return error("createDrawingInput returned null - Fusion could not start a drawing from this design.")
 
-    cfg = {
-        "standard": std, "units": units_v, "content": content_v, "isometric": bool(isometric),
-        "sheet_size": size_v, "orientation": orient_v, "sheet_scope": scope_v,
-        "sheet_types": types_v, "auto_dimension": dim_v, "omit_fasteners": bool(omit_fasteners),
-        "fastener_keywords": (fastener_keywords or "").strip(), "view_style": style_v,
-    }
-    _apply_input_settings(di, cfg)
+    aerr = _apply_input_settings(di, cfg, members, template_data_file=template_df)
+    if aerr:
+        return error(aerr)
 
+    flat_applied, flat_error = _apply_flat_settings(di, cfg, members)
+    if flat_error:
+        return error(flat_error)
     try:
         df = dm.createDrawing(di)
     except Exception as ex:
-        return error(f"createDrawing failed: {ex}")
+        return error(f"createDrawing failed: {ex}{_processing_lag_hint(ex)}")
     if not df:
         return error("createDrawing returned null - Fusion did not generate a drawing (nothing created).")
 
@@ -244,6 +554,23 @@ def handler(standard: str = "iso", units: str = "mm", content: str = "full", iso
         return error("createDrawing returned a drawing DataFile but no file_id could be read from it, "
                      "so the created drawing cannot be located for export. Treating this as a failure.")
 
+    note = ("Created as a CLOUD file (NOT opened). Use doc_open(file_id, force_api_open=true), "
+            "then drawing_export; no manual step is needed up front. If open fails or hangs, opening once "
+            "in the Fusion UI is a workaround. flat_settings_applied were read back on the input; "
+            "other settings_requested were applied best-effort. Inspect PDF; blank flat views may need "
+            "drawing_edit_sheet(action='tidy_up', sheet=...).")
+    if mode_v == "automatic":
+        note += (" Manual dimensions/annotations and custom title blocks beyond the automatic "
+                 "layout are not placed by this tool.")
+    else:
+        note += f" creation_mode was 'manual', which Fusion gates on the template: {_MANUAL_GATE}"
+    if custom_size is not None:
+        note += (f" Custom sheet size: {custom_size['width_applied']} x "
+                 f"{custom_size['height_applied']} {custom_size['unit']} (display unit), "
+                 f"{custom_size['horizontal_zones_applied']} x "
+                 f"{custom_size['vertical_zones_applied']} zones requested. The created sheet's "
+                 "own size is not read here: doc_open it, then drawing_get gives it in mm.")
+    note += " " + _TIMEOUT_IS_NOT_A_VERDICT
     return ok({
         "created": True,
         "drawing_name": safe(lambda: df.name),
@@ -251,63 +578,70 @@ def handler(standard: str = "iso", units: str = "mm", content: str = "full", iso
         "version_id": safe(lambda: df.versionId),
         "file_extension": safe(lambda: df.fileExtension),
         "settings_requested": cfg,
-        "note": ("Drawing created as a CLOUD file (NOT opened). Opening a never-reviewed auto-drawing "
-                 "surfaces an interactive view pane that blocks a headless open - open it ONCE in the "
-                 "Fusion UI to review the auto-layout and save; after that doc_open and drawing_export "
-                 "(PDF) work headlessly. settings_requested were applied best-effort to the generator "
-                 "(they configure generation and are not read back). Manual dimensions/annotations and "
-                 "custom title blocks beyond the automatic layout are not placed by this tool."),
+        "flat_settings_applied": flat_applied,
+        "note": note,
     })
 
 
 TOOL_DESCRIPTION = (
-    "Create a 2D DRAWING document from the active design - automatic drawing creation (the only mode the "
-    "API supports). Configures the auto-generator: 'standard' (ISO first-angle / ASME third-angle), "
-    "'units', 'content' (full assembly or visible-only), 'sheet_size', 'orientation', 'sheet_scope' "
-    "(first-level components only or all levels), 'sheet_types' (which sheet kinds to generate), "
-    "'auto_dimension' (off or a placement strategy), 'omit_fasteners' (+ 'fastener_keywords'), "
-    "'view_style', and 'isometric' (add an iso view). The source design MUST be saved to the cloud (it "
-    "is drawn from its DataFile) - an unsaved design is refused. The drawing is created as a CLOUD file "
-    "and is NOT opened; its file_id (lineage URN) is returned. IMPORTANT: opening a never-reviewed "
-    "auto-drawing surfaces an interactive view pane that blocks a headless open - open it ONCE in the "
-    "Fusion UI to review and save, after which doc_open / drawing_export work headlessly. Per-view "
-    "orientation/scale and hand-placed views are NOT API-controllable. Generation blocks and can exceed "
-    "a normal call, so this tool waits it out instead of false-failing on a timeout. WRITES a new "
-    "drawing document."
+    "Create cloud drawing. Generation may take minutes: use deferred=true, request_key and "
+    "expect_document=doc_get.active.document_handle; poll drawing_get_status. Completed -> doc_open "
+    "file_id, no UI step by default. TIMEOUT is not a verdict; for direct calls check data_get before retry."
 )
 
 FULL_DESCRIPTION = TOOL_DESCRIPTION + "\n" + _outputs.produces_block(RETURNS)
 
 tool = (
     Tool.create_simple(name="drawing_create", description=FULL_DESCRIPTION)
+    .add_input_property("flat_isometric", {"type": "boolean", "description": "Folded view on flat sheets."})
+    .add_input_property("bend_table", {"type": "boolean"})
+    .add_input_property(*_BEND_TABLE_LOCATION.as_property())
     .add_input_property(*_STANDARD.as_property())
     .add_input_property(*_UNITS.as_property())
     .add_input_property(*_CONTENT.as_property())
-    .add_input_property("isometric", {"type": "boolean",
-            "description": "Add an isometric view alongside the orthographic views (default true)."})
+    .add_input_property("isometric", {"type": "boolean"})
     .add_input_property(*_SHEET_SIZE.as_property())
     .add_input_property(*_ORIENTATION.as_property())
     .add_input_property(*_SHEET_SCOPE.as_property())
     .add_input_property("sheet_types", {"type": "array",
             "items": {"type": "string", "enum": list(_SHEET_TYPE_ATTR)},
-            "description": "Which sheet kinds to generate; only the listed kinds are enabled and the "
-                           "rest disabled. Omit to keep Fusion defaults (all except animation)."})
+            "description": "Others off."})
     .add_input_property(*_AUTO_DIMENSION.as_property())
-    .add_input_property("omit_fasteners", {"type": "boolean",
-            "description": "Auto-detect and omit fastener components from the drawing (default false)."})
-    .add_input_property("fastener_keywords", {"type": "string",
-            "description": "Comma-separated name keywords for fastener omission (used with "
-                           "omit_fasteners). Empty keeps Fusion's default set (Bolt,Screw,Nut,Washer)."})
+    .add_input_property("omit_fasteners", {"type": "boolean"})
+    .add_input_property("fastener_keywords", {"type": "string"})
     .add_input_property(*_VIEW_STYLE.as_property())
+    .add_input_property("parts_list", {"type": "boolean"})
+    .add_input_property(*_PARTS_LIST_LOCATION.as_property())
+    .add_input_property(*_CREATION_MODE.as_property())
+    .add_input_property("template_file", {"type": "string",
+            "description": "DataFile id/URL."})
+    .add_input_property("custom_width_mm", {"type": "number"})
+    .add_input_property("custom_height_mm", {"type": "number"})
+    .add_input_property(*_HOLE_ANNOTATIONS.as_property())
+    .add_input_property(*_TANGENT_EDGES.as_property())
+    .add_input_property("show_interference_edges", {"type": "boolean"})
+    .add_input_property("show_thread_edges", {"type": "boolean"})
     .strict_schema()
 )
 
-# enforce_timeout=False: createDrawing is a blocking, uninterruptible main-thread call that generates
-# views and commits a cloud DataFile - it can run past the server's call timeout even for a small
-# design. Timing it out would report a false failure for a drawing that WAS created, so this tool waits
-# for it (like sys_execute_script) rather than false-failing.
-item = Item.create_tool_item(tool=tool, write="write", handler=handler, run_on_main_thread=True,
-                             enforce_timeout=False)
+# enforce_timeout=False: createDrawing is a blocking, uninterruptible main-thread call that can run
+# past the server's call timeout even for a small design, and timing it out would report a false
+# failure for a drawing that WAS created.
+item = Item.create_tool_item(
+    tool=tool, write="write", handler=handler, run_on_main_thread=True, enforce_timeout=False,
+    # drawing_name / file_id / version_id / file_extension are read off the DataFile createDrawing
+    # returned, and a create that hands back nothing or no readable id is an error. settings_requested
+    # is the request, published under its own key and named as not read back in the note.
+    verification=Verification(
+        kind="effect", rung="value",
+        evidence_test="tests/unit/test_drawing_create.py::TestGuards"
+                      "::test_missing_file_id_on_created_drawing_errors"),
+    deferred_capable=True)
+# deferred=true only accepts a session: handle (from doc_get's document_handle) here - a name or
+# URN, which the shared expect_document description would suggest, is refused.
+tool.add_input_property("expect_document", {
+    "type": "string",
+    "description": "doc_get session: handle."})
 
 
 def register_tool():

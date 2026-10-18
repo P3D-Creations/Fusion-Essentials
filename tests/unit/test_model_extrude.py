@@ -9,109 +9,95 @@ passed in, without a real design.
 """
 
 import json
+import types
+import pytest
 
-from conftest import BRepBody, load_tool, _NamedCollection
+import adsk.fusion
+
+from conftest import (
+    BRepBody, BRepFace, FakeFeature as _SharedFeature, FakeModelParameter, FakeUnitsManager,
+    FakeValueInput, MakeComp, Profile, _NamedCollection, install, load_tool, make_bbox,
+    make_design, make_sketch, payload as _payload,
+)
 
 ex = load_tool("model_extrude")
 
 
 # ── fakes ───────────────────────────────────────────────────────────────────
 
-class FakeProfiles:
-    def __init__(self, n):
-        self._items = list(range(n))   # opaque profile tokens
+def _sketch(name, profile_count=1, curve_count=0, profiles=None, text_count=0,
+            compute_deferred=False):
+    """A sketch whose profiles are opaque tokens unless a test hands in ones carrying geometry.
 
-    @property
-    def count(self):
-        return len(self._items)
-
-    def item(self, i):
-        return ("profile", i)
-
-
-class FakeSketchCurves:
-    def __init__(self, n):
-        self._n = n
-    @property
-    def count(self):
-        return self._n
-    def item(self, i):
-        return ("curve", i)
-
-
-class FakeSketch:
-    def __init__(self, name, profile_count=1, curve_count=0):
-        self.name = name
-        self.profiles = FakeProfiles(profile_count)
-        self.sketchCurves = FakeSketchCurves(curve_count)
-
-
-class FakeSketches:
-    def __init__(self, sketches):
-        self._items = list(sketches)
-
-    @property
-    def count(self):
-        return len(self._items)
-
-    def item(self, i):
-        return self._items[i]
-
-    def itemByName(self, name):
-        for s in self._items:
-            if s.name == name:
-                return s
-        return None
+    sketchTexts is the 'text:<i>' address space; each text is tagged '<sketch>#<i>' so a test can
+    tell WHICH one resolved.
+    """
+    regions = (list(profiles) if profiles is not None
+               else [("profile", i) for i in range(profile_count)])
+    sk = make_sketch(name=name, profiles=regions, is_compute_deferred=compute_deferred,
+                     lines=[("curve", i) for i in range(curve_count)])
+    sk.sketchTexts = _NamedCollection([types.SimpleNamespace(tag=f"{name}#{i}")
+                                       for i in range(text_count)])
+    return sk
 
 
 class FakeExtrudeInput:
+    """Local double of ExtrudeFeatureInput, a type with no measured shape. It carries the supported
+    extent setters only, so a call to a retired setter raises AttributeError. DECLARED, not
+    measured: every setter answers true."""
     def __init__(self, profile, operation):
         self.profile = profile
         self.operation = operation
-        self.distance_extent = None     # (isSymmetric, ValueInput) captured
-        self.one_side = None
+        self.one_side = None            # (extent, direction, taper) captured
         self.symmetric_extent = None    # (distance, isFullLength, taper) captured
-        self.all_extent = None          # direction captured (extent=through_all)
-        self.two_sides_distance = None  # (distanceOne, distanceTwo) captured (extent=two_side)
+        self.two_sides_extent = None    # (sideOne, sideTwo, taperOne, taperTwo) captured
         self.participantBodies = None
         self.isSolid = True             # default solid; surface path sets this False
-        self.next_result = True         # setAllExtent/setTwoSidesDistanceExtent return this
-
-    def setDistanceExtent(self, isSymmetric, distance):
-        self.distance_extent = (isSymmetric, distance)
+        self.thin = None
+        self.startExtent = None
+        # EVERY extent setter is documented "Returns true if successful" - the fake returns the
+        # bool as live does, so a handler that ignores it has something to be caught ignoring.
+        self.next_result = True
 
     def setOneSideExtent(self, extent, direction, taper=None):
         self.one_side = (extent, direction, taper)
+        return self.next_result
 
     def setSymmetricExtent(self, distance, isFullLength, taper=None):
         self.symmetric_extent = (distance, isFullLength, taper)
-
-    def setAllExtent(self, direction):
-        self.all_extent = direction
         return self.next_result
 
-    def setTwoSidesDistanceExtent(self, distanceOne, distanceTwo):
-        self.two_sides_distance = (distanceOne, distanceTwo)
+    def setTwoSidesExtent(self, sideOne, sideTwo, taperOne=None, taperTwo=None):
+        self.two_sides_extent = (sideOne, sideTwo, taperOne, taperTwo)
+        return self.next_result
+
+    def setThinExtrude(self, *args):
+        self.thin = args
         return self.next_result
 
 
-class FakeFeature:
-    def __init__(self, name="Extrude1", is_solid=True):
-        self.name = name
+class _ThroughAll(list):
+    """A through-all definition: it compares as its marker and carries the side flag."""
+    def __init__(self):
+        super().__init__(["through_all"])
+        self.isPositiveDirection = True
+
+
+class FakeFeature(_SharedFeature):
+    """The shared feature plus isSolid - the solid/surface mode the read-back reports."""
+    def __init__(self, name="Extrude1", is_solid=True, start_extent=None):
+        super().__init__(name=name, bodies=[BRepBody("Body1", is_solid=is_solid)])
         self.isSolid = is_solid
-        class _Bodies:
-            count = 1
-            def item(self, i):
-                return type("B", (), {"name": "Body1"})()
-        self.bodies = _Bodies()
+        self.startExtent = start_extent
 
 
 class FakeExtrudeFeatures:
     def __init__(self):
         self.last_input = None
         self.added = False
-        self.next_result = True   # propagated onto each new input's setAllExtent/setTwoSidesDistanceExtent
+        self.next_result = True   # propagated onto every extent setter of each new input
         self.on_add = None        # optional callable(inp) - simulates a live body mutation from add()
+        self.landed_positive = "requested"  # a one-sided through_all's read-back side flag
 
     def createInput(self, profile, operation):
         self.last_input = FakeExtrudeInput(profile, operation)
@@ -123,87 +109,214 @@ class FakeExtrudeFeatures:
         if self.on_add:
             self.on_add(inp)
         # mirror the input's solid/surface mode onto the resulting feature (read back as is_solid)
-        return FakeFeature(is_solid=getattr(inp, "isSolid", True))
+        feature = FakeFeature(is_solid=getattr(inp, "isSolid", True),
+                              start_extent=getattr(inp, "startExtent", None))
+        if inp.thin is not None:
+            feature.isThinExtrude = True
+            feature.thinExtrudeWallLocationOne = inp.thin[0]
+            feature.thinExtrudeWallThicknessOne = types.SimpleNamespace(value=inp.thin[1][1])
+            if len(inp.thin) > 2:
+                feature.thinExtrudeWallLocationTwo = inp.thin[2]
+                feature.thinExtrudeWallThicknessTwo = types.SimpleNamespace(value=inp.thin[3][1])
+        side = inp.one_side[1] if inp.one_side and inp.one_side[0] == ["through_all"] else None
+        if side is not None:
+            # MEASURED: the landed side follows the definition's own flag; the direction
+            # argument alone leaves the extent on the positive side.
+            flag = (inp.one_side[0].isPositiveDirection if self.landed_positive == "requested"
+                    else self.landed_positive)
+            feature.extentOne = types.SimpleNamespace(
+                objectType="adsk::fusion::ThroughAllExtentDefinition", isPositiveDirection=flag)
+        elif inp.one_side is not None and hasattr(inp.one_side[0], "entity"):
+            feature.extentOne = inp.one_side[0]
+        elif inp.two_sides_extent is not None:
+            feature.extentOne = inp.two_sides_extent[0]
+            feature.extentTwo = inp.two_sides_extent[1]
+        if inp.two_sides_extent is not None and inp.two_sides_extent[3] is not None:
+            raw = inp.two_sides_extent[3][1]
+            feature.taperAngleTwo = types.SimpleNamespace(
+                name="taper2", value=__import__("math").radians(float(raw.removesuffix(" deg"))))
+        if inp.two_sides_extent is not None and inp.two_sides_extent[2] is not None:
+            raw = inp.two_sides_extent[2][1]
+            feature.taperAngleOne = types.SimpleNamespace(
+                name="taper1", value=__import__("math").radians(float(raw.removesuffix(" deg"))))
+        return feature
 
 
-class FakeRoot:
-    def __init__(self, sketches, ef):
-        self.sketches = FakeSketches(sketches)
-        self.features = type("F", (), {"extrudeFeatures": ef})()
-        self.open_profile_calls = []
+def _component(name, sketches=(), bodies=(), ef=None):
+    """A component holding `sketches`, plus the extrudeFeatures collection and the open-profile
+    factory when it is the one the handler builds in."""
+    comp = MakeComp(name=name, sketches=list(sketches), bodies=list(bodies))
+    if ef is not None:
+        comp.features = types.SimpleNamespace(extrudeFeatures=ef)
+        comp.createOpenProfile = lambda curves, chain: ("open_profile", curves, chain)
+    return comp
 
-    def createOpenProfile(self, curves, chain):
-        self.open_profile_calls.append((curves, chain))
-        return ("open_profile", curves, chain)
+
+def _wire_adsk():
+    """Model the geometry factories the handler reaches for - FeatureOperations arrives seeded."""
+    import adsk.fusion, adsk.core
+    adsk.fusion.BRepBody = BRepBody
+    adsk.fusion.BRepFace = BRepFace
+    adsk.core.ValueInput.createByReal = staticmethod(lambda v: ("real", v))
+    adsk.core.ValueInput.createByString = staticmethod(lambda s: ("str", s))
+    adsk.fusion.ToEntityExtentDefinition.create = staticmethod(
+        lambda face, chained: types.SimpleNamespace(entity=face, isMinimumSolution=False))
+    adsk.fusion.DistanceExtentDefinition.create = staticmethod(
+        lambda value: types.SimpleNamespace(distance=types.SimpleNamespace(name="distance", value=value)))
+    # A FRESH definition object per call, so a test can tell one shared object from two real ones.
+    adsk.fusion.ThroughAllExtentDefinition.create = staticmethod(_ThroughAll)
 
 
-class FakeDesign:
-    def __init__(self, sketches, ef):
-        self.rootComponent = FakeRoot(sketches, ef)
+def _install_start_offset_casts(monkeypatch):
+    import adsk.core
+    import adsk.fusion
+    monkeypatch.setattr(adsk.core.ValueInput, "cast", staticmethod(
+        lambda value: value if isinstance(value, FakeValueInput) else None), raising=False)
+    monkeypatch.setattr(adsk.fusion, "ModelParameter", type("ModelParameter", (), {
+        "cast": staticmethod(lambda value: value if isinstance(value, FakeModelParameter)
+                             else None)}), raising=False)
+
+
+def _start_offset_definition(value):
+    kind, raw = value
+    return types.SimpleNamespace(objectType="adsk::fusion::OffsetStartDefinition",
+                                 offset=(FakeValueInput(raw) if kind == "real"
+                                         else FakeValueInput(string=raw)))
 
 
 def _install(sketches):
     ef = FakeExtrudeFeatures()
-    design = FakeDesign(sketches, ef)
-    ex.app = type("A", (), {"activeProduct": design})()
-    ex._common.app = ex.app
-    import adsk.fusion, adsk.core
-    adsk.fusion.Design.cast = lambda x: x if isinstance(x, FakeDesign) else None
-    # FeatureOperations.* and ValueInput.createByReal must resolve.
-    fo = adsk.fusion.FeatureOperations
-    for n in ("NewBodyFeatureOperation", "JoinFeatureOperation",
-              "CutFeatureOperation", "IntersectFeatureOperation"):
-        setattr(fo, n, n)
-    adsk.core.ValueInput.createByReal = staticmethod(lambda v: ("real", v))
-    adsk.core.ValueInput.createByString = staticmethod(lambda s: ("str", s))
-
-    class _OC:
-        def __init__(self): self.items = []
-        def add(self, x): self.items.append(x)
-    adsk.core.ObjectCollection.create = staticmethod(_OC)
-    adsk.fusion.ToEntityExtentDefinition.create = staticmethod(lambda face, chained: ("to", face, chained))
+    install(ex, make_design(comp=_component("Root", sketches=sketches, ef=ef)))
+    _wire_adsk()
     return ef
 
 
-def _payload(result):
-    assert result["isError"] is False, result
-    return json.loads(result["content"][0]["text"])
+def _blind_distance(ef):
+    """The ValueInput the last input's one-sided distance definition was built from."""
+    return ef.last_input.one_side[0].distance.value
 
 
 # ── guards ───────────────────────────────────────────────────────────────────
 
 class TestGuards:
     def test_unknown_units(self):
-        _install([FakeSketch("S")])
+        _install([_sketch("S")])
         res = ex.handler(sketch_name="S", distance=5, units="furlongs")
         assert res["isError"] is True and "Unknown units" in res["message"]
 
     def test_zero_distance(self):
-        _install([FakeSketch("S")])
+        _install([_sketch("S")])
         res = ex.handler(sketch_name="S", distance=0)
         assert res["isError"] is True and "non-zero 'distance'" in res["message"]
 
     def test_unknown_operation(self):
-        _install([FakeSketch("S")])
+        _install([_sketch("S")])
         res = ex.handler(sketch_name="S", distance=5, operation="weld")
         assert res["isError"] is True and "Unknown operation" in res["message"]
 
     def test_no_sketch_named(self):
-        _install([FakeSketch("S")])
+        _install([_sketch("S")])
         res = ex.handler(sketch_name="Nope", distance=5)
         assert res["isError"] is True and "No sketch named 'Nope'" in res["message"]
 
+    def test_a_padded_name_reports_the_name_the_walk_searched_for(self):
+        # the resolver STRIPS the name before searching, so the miss quotes the stripped form -
+        # echoing the raw input names a sketch nothing ever looked for.
+        _install([_sketch("S")])
+        res = ex.handler(sketch_name="  Ghost  ", distance=5)
+        assert res["isError"] is True
+        assert "No sketch named 'Ghost'" in res["message"]
+        assert "'  Ghost  '" not in res["message"]
+
+    def test_a_blank_name_with_no_sketch_in_the_design_never_quotes_None(self):
+        # a blank name asks for the MOST RECENT sketch, so there is no requested name to quote:
+        # the named-miss branch would render the absent name as the literal string 'None'.
+        _install([])
+        res = ex.handler(distance=5)
+        assert res["isError"] is True
+        assert "'None'" not in res["message"]
+        assert res["message"] == "No sketch to extrude. Create one and draw a closed profile first."
+
+    def test_a_whitespace_only_name_takes_the_most_recent_sketch(self):
+        # ' ' strips to blank, which means the most recent sketch - searching for a space instead
+        # misses every sketch and reports a name no caller typed.
+        _install([_sketch("First"), _sketch("Last")])
+        res = ex.handler(sketch_name=" ", distance=5)
+        assert "No sketch named" not in json.dumps(res)
+        assert _payload(res)["sketch"] == "Last"
+
+    def test_a_shared_sketch_name_is_refused_with_its_owners(self, monkeypatch):
+        # Two components can each hold an "S". The refusal names them; calling that
+        # "No sketch named 'S'" states the opposite of what the design-wide walk read.
+        _install([_sketch("S")])
+        refusal = "2 sketches are named 'S' ('S' in Root, 'S' in Frame)"
+        monkeypatch.setattr(ex._sketch_detail, "scoped_or_recent_sketch",
+                            lambda d, n, c, input_name="component": (None, n, refusal))
+        res = ex.handler(sketch_name="S", distance=5)
+        assert res["isError"] is True
+        assert res["message"] == refusal and "No sketch named" not in res["message"]
+
+    def test_the_component_scope_is_declared_on_the_wire(self, monkeypatch):
+        # the schema is strict, so a handler parameter no property declares is refused before it
+        # reaches the handler - the scope would be unreachable and its refusal would name it anyway.
+        sd = load_tool("_sketch_detail")
+        assert ex.extrude_tool.input_schema["properties"]["component"] == sd.COMPONENT_SCOPE[1]
+
+    def test_the_component_scope_reaches_the_sketch_resolve(self, monkeypatch):
+        _install([_sketch("S")])
+        seen = {}
+
+        def _scoped(d, n, c, input_name="component"):
+            seen.update(component=c, input_name=input_name)
+            return None, n, "refused"
+
+        monkeypatch.setattr(ex._sketch_detail, "scoped_or_recent_sketch", _scoped)
+        ex.handler(sketch_name="S", distance=5, component="Frame")
+        assert seen == {"component": "Frame", "input_name": "component"}
+
     def test_profile_index_out_of_range(self):
-        _install([FakeSketch("S", profile_count=1)])
+        _install([_sketch("S", profile_count=1)])
         res = ex.handler(sketch_name="S", distance=5, profile_index=3)
         assert res["isError"] is True and "out of range" in res["message"]
 
     def test_no_profile_in_sketch(self):
         # No closed profile AND no curves -> an error that points at the surface path, not a
         # flat "no closed profile" dead-end.
-        _install([FakeSketch("S", profile_count=0)])
+        _install([_sketch("S", profile_count=0)])
         res = ex.handler(sketch_name="S", distance=5)
         assert res["isError"] is True and "no curves" in res["message"]
+
+    def test_an_index_into_a_deferred_sketch_is_refused(self):
+        # The bare-integer path indexes sketch.profiles directly and never reaches ProfileRef, so
+        # the refusal has to be raised here or the cut lands on a pre-deferral region in silence.
+        _install([_sketch("S", profile_count=3, compute_deferred=True)])
+        res = ex.handler(sketch_name="S", distance=5, profile_index=0)
+        assert res["isError"] is True
+        assert "isComputeDeferred=true" in res["message"] and "'S'" in res["message"]
+        assert "'profile_index'" in res["message"]
+        assert "sketch_add_geometry" in res["message"]
+
+    def test_an_index_into_a_sketch_computing_normally_still_extrudes(self):
+        _install([_sketch("S", profile_count=3)])
+        out = _payload(ex.handler(sketch_name="S", distance=5, profile_index=0))
+        assert out["sketch"] == "S"
+
+    def test_a_deferred_sketch_reading_zero_profiles_is_refused_not_auto_surfaced(self):
+        # The AUTO surface clause picks the FEATURE TYPE off pcount, and a sketch deferred while
+        # empty then drawn into reads 0 with curves present - so the caller would get an open
+        # SURFACE where a region was asked for, reported as a clean ok.
+        _install([_sketch("S", profile_count=0, curve_count=2, compute_deferred=True)])
+        res = ex.handler(sketch_name="S", distance=5, profile_index=0)
+        assert res["isError"] is True
+        assert "isComputeDeferred=true" in res["message"] and "'S'" in res["message"]
+        assert "surface" not in json.dumps(res).lower()
+
+    def test_a_forced_as_surface_still_runs_on_a_deferred_sketch(self):
+        # The other side: as_surface builds from the sketch's CURVES, which a deferral leaves
+        # current - so the explicit request is honoured rather than refused off the profile flag.
+        _install([_sketch("S", profile_count=0, curve_count=2, compute_deferred=True)])
+        out = _payload(ex.handler(sketch_name="S", distance=5, as_surface=True))
+        assert out["as_surface"] is True and out["is_solid"] is False
 
 
 # ── multi-profile selection (one extrude over N profiles, not N calls) ──
@@ -233,6 +346,16 @@ class TestProfileIndexResolution:
         idxs, err = ex._resolve_profile_indices("xyz", 6)
         assert idxs is None and "not an int" in err
 
+    def test_the_schema_declares_a_list_as_integer_indices(self):
+        # the handler reads a list as indices only, so the wire must not offer a list of strings.
+        prop = ex.extrude_tool.input_schema["properties"]["profile_index"]
+        assert prop["items"] == {"type": "integer"}
+
+    def test_a_handle_in_a_list_is_refused_naming_the_list_form(self):
+        handle = "A" * 48 + "|@profile:0,0,0"
+        idxs, err = ex._resolve_profile_indices([handle, 1], 6)
+        assert idxs is None and "a list takes integer indices" in err and "one handle alone" in err
+
 
 class TestProfileHandle:
     """profile_index may carry a profile HANDLE (entityToken from sketch_get) — _looks_like_handle
@@ -250,21 +373,319 @@ class TestProfileHandle:
         assert ex._looks_like_handle("all") is False
         assert ex._looks_like_handle([0, 1]) is False
 
+    def test_handle_uses_its_profile_before_the_newest_open_sketch(self, monkeypatch):
+        import adsk.fusion
+        monkeypatch.setattr(adsk.fusion, "Profile", Profile, raising=False)
+        token = "PROFILE_TOKEN_" + "x" * 40
+        profile = Profile("selected", entity_token=token)
+        older = _sketch("Selected", profiles=[profile])
+        profile.parentSketch = older
+        newer = _sketch("Newest", profile_count=0, curve_count=1)
+        ef = FakeExtrudeFeatures()
+        install(ex, make_design(comp=_component("Root", sketches=[older, newer], ef=ef),
+                                tokens={token: profile}))
+        _wire_adsk()
+
+        out = _payload(ex.handler(profile_index=token + "|@profile:0,0,0",
+                                  sketch_name="Newest", distance=5))
+        bare = _payload(ex.handler(profile_index=token, distance=5))
+
+        assert ef.last_input.profile is profile
+        assert out["sketch"] == "Selected" and out["as_surface"] is False
+        assert bare["sketch"] == "Selected" and bare["as_surface"] is False
+
+
+class TestAllIncludesEnclosedRegions:
+    """'all' takes every closed region with no containment analysis, so a region ENCLOSED by another
+    selected one is extruded too - measured: a frame sketch's 5 bays between the members filled in and
+    the frame came out a solid plate, reported as plain success. The result cannot show that, so the
+    note discloses it and points at the per-region selection."""
+
+    def test_all_over_several_profiles_discloses_the_enclosed_regions(self):
+        _install([_sketch("S", profile_count=6)])
+        out = _payload(ex.handler(sketch_name="S", distance=5, profile_index="all"))
+        note = out["note"]
+        assert "'all' selected every closed region in this sketch (6)" in note
+        assert "INCLUDING any region enclosed by another selected one" in note
+        assert "this new acted on them as well" in note
+        assert "sketch_get" in note and "handle" in note and "index list" in note
+
+    def test_the_disclosure_never_claims_what_a_cut_did_to_those_regions(self):
+        # a bay that FILLS on a 'new' extrude is material REMOVED on a cut - the sentence names the
+        # operation that ran instead of asserting the new-body outcome for all four
+        _install([_sketch("S", profile_count=6)])
+        out = _payload(ex.handler(sketch_name="S", distance=5, profile_index="all", operation="cut"))
+        disclosure = out["note"].split("'all' selected")[1]
+        assert "this cut acted on them as well" in disclosure
+        assert "solid" not in disclosure and "fill" not in disclosure
+
+    def test_a_single_profile_sketch_is_not_lectured(self):
+        # one region cannot enclose another - the sentence would be noise on every simple extrude
+        _install([_sketch("S", profile_count=1)])
+        out = _payload(ex.handler(sketch_name="S", distance=5, profile_index="all"))
+        assert "enclosed" not in out["note"]
+
+    def test_an_explicit_index_list_is_not_lectured(self):
+        # the caller named the regions one by one - it is 'all' that selects sight-unseen
+        _install([_sketch("S", profile_count=6)])
+        out = _payload(ex.handler(sketch_name="S", distance=5, profile_index=[0, 2, 4]))
+        assert "enclosed" not in out["note"]
+
+    def test_the_star_spelling_the_resolver_accepts_is_disclosed_too(self):
+        _install([_sketch("S", profile_count=3)])
+        out = _payload(ex.handler(sketch_name="S", distance=5, profile_index="*"))
+        assert "enclosed" in out["note"] and out["profiles_extruded"] == 3
+
+
+def _box(x0, y0, x1, y1, z0=0.0, z1=0.0):
+    """A region's bounding box in the (x, y) plane, or in (x, z) via _vbox."""
+    return make_bbox((x0, y0, z0), (x1, y1, z1))
+
+
+def _vbox(x0, z0, x1, z1):
+    """A box on a VERTICAL sketch plane (XZ): every region in such a sketch shares one constant y,
+    so containment there is decided by x and z."""
+    return _box(x0, 0.0, x1, 0.0, z0, z1)
+
+
+class _Loop:
+    """A ProfileLoop: isOuter plus the curves whose boxes give the loop its extent (a loop carries
+    no bounding box of its own, so several curves each cover part of it)."""
+    def __init__(self, *boxes, is_outer=False):
+        self.isOuter = is_outer
+        self.profileCurves = _NamedCollection(
+            [type("PC", (), {"boundingBox": b})() for b in boxes])
+
+
+def _profile(box, loops=()):
+    """A sketch region at `box`, bounded by `loops`."""
+    return Profile(bbox=box, loops=loops)
+
+
+def _frame(*bays):
+    """A frame outline whose material profile carries ONE inner loop per bay, plus the bay profiles
+    themselves - the sketch topology a frame drawn with double lines produces. Profile 0 is the
+    frame; profiles 1..N are the bays, in the order given."""
+    frame = _profile(_box(0, 0, 100, 50), [_Loop(_box(0, 0, 100, 50), is_outer=True)]
+                     + [_Loop(_box(*b)) for b in bays])
+    return [frame] + [_profile(_box(*b), [_Loop(_box(*b), is_outer=True)]) for b in bays]
+
+
+def _vframe(*bays):
+    """The same frame drawn on a VERTICAL plane: constant y, the regions spread over x and z. Each
+    bay is given as (x0, z0, x1, z1)."""
+    frame = _profile(_vbox(0, 0, 100, 50), [_Loop(_vbox(0, 0, 100, 50), is_outer=True)]
+                     + [_Loop(_vbox(*b)) for b in bays])
+    return [frame] + [_profile(_vbox(*b), [_Loop(_vbox(*b), is_outer=True)]) for b in bays]
+
+
+class TestEnclosedRegionCount:
+    """The 'all' disclosure COUNTS the regions that fill a hole of another selected region, so a
+    frame extruded solid says how many bays it swallowed instead of only that it might have."""
+
+    def test_the_note_counts_and_names_the_regions_that_filled_a_hole(self):
+        _install([_sketch("S", profiles=_frame((10, 10, 40, 40), (60, 10, 90, 40)))])
+        out = _payload(ex.handler(sketch_name="S", distance=5, profile_index="all"))
+        assert "INCLUDING 2 region(s) enclosed by another selected one (profile index 1, 2)" in out["note"]
+        assert out["enclosed_profile_indices"] == [1, 2]
+
+    def test_regions_that_enclose_nothing_are_told_apart_from_an_unknown_count(self):
+        # three side-by-side regions, no holes anywhere: the honest answer is 'none', not a warning
+        side_by_side = [_profile(_box(x, 0, x + 5, 5), [_Loop(_box(x, 0, x + 5, 5), is_outer=True)])
+                        for x in (0, 10, 20)]
+        _install([_sketch("S", profiles=side_by_side)])
+        out = _payload(ex.handler(sketch_name="S", distance=5, profile_index="all"))
+        assert "none of them sits inside another selected region" in out["note"]
+        assert "INCLUDING" not in out["note"] and "enclosed_profile_indices" not in out
+
+    def test_an_outer_loop_is_not_a_hole(self):
+        # the frame's OUTER loop spans every bay; counting it as an opening would call each bay
+        # enclosed even for a sketch with no openings at all
+        no_holes = [_profile(_box(0, 0, 100, 50), [_Loop(_box(0, 0, 100, 50), is_outer=True)]),
+                    _profile(_box(10, 10, 40, 40), [_Loop(_box(10, 10, 40, 40), is_outer=True)])]
+        _install([_sketch("S", profiles=no_holes)])
+        out = _payload(ex.handler(sketch_name="S", distance=5, profile_index="all"))
+        assert "none of them sits inside another selected region" in out["note"]
+
+    def test_a_region_that_overhangs_the_opening_is_not_counted(self):
+        # each overhang leaves the opening on ONE side: a containment test missing that axis (or
+        # that end of it) would report a region enclosed that sticks out of the frame
+        for box in ((10, 10, 60, 40), (10, 10, 40, 45), (5, 10, 40, 40), (10, 5, 40, 40)):
+            overhang = _frame((10, 10, 40, 40))
+            overhang[1] = _profile(_box(*box), [_Loop(_box(*box), is_outer=True)])
+            _install([_sketch("S", profiles=overhang)])
+            out = _payload(ex.handler(sketch_name="S", distance=5, profile_index="all"))
+            assert "none of them sits inside another selected region" in out["note"], box
+
+    def test_an_opening_drawn_as_several_curves_takes_their_whole_extent(self):
+        # a loop is a chain of curves, each covering part of the opening - reading one of them as
+        # the hole's extent shrinks the opening and loses the bay that fills it
+        split_loop = _profile(_box(0, 0, 100, 50),
+                              [_Loop(_box(0, 0, 100, 50), is_outer=True),
+                               _Loop(_box(10, 10, 25, 40), _box(25, 10, 40, 40))])
+        bay = _profile(_box(10, 10, 40, 40), [_Loop(_box(10, 10, 40, 40), is_outer=True)])
+        _install([_sketch("S", profiles=[split_loop, bay])])
+        out = _payload(ex.handler(sketch_name="S", distance=5, profile_index="all"))
+        assert "INCLUDING 1 region(s) enclosed by another selected one (profile index 1)" in out["note"]
+
+    def test_a_bay_matching_its_opening_exactly_still_counts(self):
+        # a bay's extent and the hole it fills are the SAME curves - an exclusive comparison would
+        # count zero on every real frame
+        same = (10.0, 10.0, 0.0, 40.0, 40.0, 0.0)
+        assert ex._within(same, same) is True
+
+    def test_a_profile_whose_geometry_cannot_be_read_yields_no_count(self):
+        # opaque profiles: the note must fall back to what it could not rule out, never to 'none'
+        _install([_sketch("S", profile_count=6)])
+        out = _payload(ex.handler(sketch_name="S", distance=5, profile_index="all"))
+        assert "INCLUDING any region enclosed by another selected one" in out["note"]
+        assert "none of them sits inside" not in out["note"]
+
+    def test_one_unreadable_profile_withdraws_the_verdict_for_the_whole_sketch(self):
+        mixed = _frame((10, 10, 40, 40))
+        mixed.append(("profile", 2))            # a region whose extent cannot be read
+        _install([_sketch("S", profiles=mixed)])
+        out = _payload(ex.handler(sketch_name="S", distance=5, profile_index="all"))
+        assert "INCLUDING any region enclosed by another selected one" in out["note"]
+
+    def test_a_vertical_plane_sketch_is_judged_on_all_three_axes(self):
+        # every region of a vertical-plane sketch shares one constant coordinate, so a containment
+        # test that skips an axis matches on the remaining interval alone: the tab parked far above
+        # the frame shares the bay's x span and would be called enclosed
+        vertical = _vframe((10, 10, 40, 40))
+        vertical.append(_profile(_vbox(10, 150, 40, 180),
+                                 [_Loop(_vbox(10, 150, 40, 180), is_outer=True)]))
+        _install([_sketch("S", profiles=vertical)])
+        out = _payload(ex.handler(sketch_name="S", distance=5, profile_index="all"))
+        assert "INCLUDING 1 region(s) enclosed by another selected one (profile index 1)" in out["note"]
+        assert out["enclosed_profile_indices"] == [1]
+
+    def test_an_unreadable_is_outer_withdraws_the_verdict(self):
+        # isOuter decides whether a loop IS an opening: read it as 'outer' on a raise and the hole
+        # vanishes, so the payload would claim nothing is enclosed while a bay sits in one
+        class _RaisingOuter:
+            profileCurves = _NamedCollection(
+                [type("PC", (), {"boundingBox": _box(10, 10, 40, 40)})()])
+
+            @property
+            def isOuter(self):
+                raise RuntimeError("3 : bad index parameter")
+
+        frame = _profile(_box(0, 0, 100, 50), [_Loop(_box(0, 0, 100, 50), is_outer=True),
+                                               _RaisingOuter()])
+        bay = _profile(_box(10, 10, 40, 40), [_Loop(_box(10, 10, 40, 40), is_outer=True)])
+        _install([_sketch("S", profiles=[frame, bay])])
+        out = _payload(ex.handler(sketch_name="S", distance=5, profile_index="all"))
+        assert "INCLUDING any region enclosed by another selected one" in out["note"]
+        assert "none of them sits inside" not in out["note"]
+        assert "enclosed_profile_indices" not in out
+
+    def test_a_loop_the_collection_will_not_hand_over_withdraws_the_verdict(self):
+        # the loop that raises IS the opening: skipping it drops the hole, and the payload would
+        # tell a caller nothing is enclosed while the bay sits inside that very loop
+        class _RaisingLoops:
+            def __init__(self, items):
+                self._items = list(items)
+
+            @property
+            def count(self):
+                return len(self._items)
+
+            def item(self, i):
+                if i == 1:
+                    raise RuntimeError("3 : bad index parameter")
+                return self._items[i]
+
+        frame = _profile(_box(0, 0, 100, 50))
+        frame.profileLoops = _RaisingLoops([_Loop(_box(0, 0, 100, 50), is_outer=True),
+                                            _Loop(_box(10, 10, 40, 40))])
+        bay = _profile(_box(10, 10, 40, 40), [_Loop(_box(10, 10, 40, 40), is_outer=True)])
+        _install([_sketch("S", profiles=[frame, bay])])
+        out = _payload(ex.handler(sketch_name="S", distance=5, profile_index="all"))
+        assert "INCLUDING any region enclosed by another selected one" in out["note"]
+        assert "none of them sits inside" not in out["note"]
+        assert "enclosed_profile_indices" not in out
+
+    def test_an_unreadable_curve_box_withdraws_the_verdict(self):
+        # a hole measured from the curves that happened to read is a SHRUNK hole - it would report
+        # the bay that fills it as enclosed by nothing
+        class _RaisingCurve:
+            @property
+            def boundingBox(self):
+                raise RuntimeError("3 : bad index parameter")
+
+        hole = _Loop(_box(10, 10, 25, 40))
+        hole.profileCurves = _NamedCollection(
+            [type("PC", (), {"boundingBox": _box(10, 10, 25, 40)})(), _RaisingCurve()])
+        frame = _profile(_box(0, 0, 100, 50), [_Loop(_box(0, 0, 100, 50), is_outer=True), hole])
+        bay = _profile(_box(10, 10, 40, 40), [_Loop(_box(10, 10, 40, 40), is_outer=True)])
+        _install([_sketch("S", profiles=[frame, bay])])
+        out = _payload(ex.handler(sketch_name="S", distance=5, profile_index="all"))
+        assert "INCLUDING any region enclosed by another selected one" in out["note"]
+        assert "none of them sits inside" not in out["note"]
+
+    def test_a_hole_whose_curves_do_not_read_withdraws_the_verdict(self):
+        # no curve of the loop answers, so the opening has no measurable extent at all - dropping
+        # the hole here is the same false 'nothing is enclosed' as shrinking it
+        blind_hole = _Loop(_box(10, 10, 40, 40))
+        blind_hole.profileCurves = _NamedCollection([])
+        frame = _profile(_box(0, 0, 100, 50),
+                         [_Loop(_box(0, 0, 100, 50), is_outer=True), blind_hole])
+        bay = _profile(_box(10, 10, 40, 40), [_Loop(_box(10, 10, 40, 40), is_outer=True)])
+        _install([_sketch("S", profiles=[frame, bay])])
+        out = _payload(ex.handler(sketch_name="S", distance=5, profile_index="all"))
+        assert "INCLUDING any region enclosed by another selected one" in out["note"]
+        assert "none of them sits inside" not in out["note"]
+
+    def test_a_coordinate_that_is_not_a_number_withdraws_the_verdict(self):
+        # an unmodelled/absent coordinate reads as something that is not a number; treating it as a
+        # zero would place the region at the origin and invent a containment answer
+        bad = _box(10, 10, 40, 40)
+        bad.minPoint = type("P", (), {"x": "10", "y": 10.0, "z": 0.0})()
+        profiles = _frame((10, 10, 40, 40))
+        profiles[1] = _profile(bad, [_Loop(_box(10, 10, 40, 40), is_outer=True)])
+        _install([_sketch("S", profiles=profiles)])
+        out = _payload(ex.handler(sketch_name="S", distance=5, profile_index="all"))
+        assert "INCLUDING any region enclosed by another selected one" in out["note"]
+        assert "enclosed_profile_indices" not in out
+
+    def test_a_hole_read_that_raises_cannot_sink_the_extrude(self):
+        class _Exploding:
+            @property
+            def boundingBox(self):
+                raise RuntimeError("3 : bad index parameter")
+
+            @property
+            def profileLoops(self):
+                raise RuntimeError("3 : bad index parameter")
+
+        _install([_sketch("S", profiles=[_Exploding(), _Exploding()])])
+        out = _payload(ex.handler(sketch_name="S", distance=5, profile_index="all"))
+        assert out["extruded"] is True and out["profiles_extruded"] == 2
+
+    def test_the_count_is_over_the_selection_not_the_whole_sketch(self):
+        # the two bays alone enclose nothing - the profile whose holes they fill was NOT selected,
+        # so a walk over every profile in the sketch would over-report them
+        sketch = _sketch("S", profiles=_frame((10, 10, 40, 40), (60, 10, 90, 40)))
+        _install([sketch])
+        assert ex._enclosed_regions(sketch.profiles, [1, 2]) == []
+        assert ex._enclosed_regions(sketch.profiles, [0, 1, 2]) == [1, 2]
+
 
 class TestMultiProfileExtrude:
     def test_all_profiles_extruded_in_one_call(self):
-        _install([FakeSketch("S", profile_count=4)])
+        _install([_sketch("S", profile_count=4)])
         out = _payload(ex.handler(sketch_name="S", distance=5, profile_index="all"))
         assert out["profiles_extruded"] == 4
         assert out["profile_index"] == [0, 1, 2, 3]
 
     def test_list_of_profiles(self):
-        _install([FakeSketch("S", profile_count=6)])
+        _install([_sketch("S", profile_count=6)])
         out = _payload(ex.handler(sketch_name="S", distance=5, profile_index=[1, 3, 5]))
         assert out["profiles_extruded"] == 3 and out["profile_index"] == [1, 3, 5]
 
     def test_single_still_reports_scalar(self):
-        _install([FakeSketch("S", profile_count=3)])
+        _install([_sketch("S", profile_count=3)])
         out = _payload(ex.handler(sketch_name="S", distance=5, profile_index=2))
         assert out["profiles_extruded"] == 1 and out["profile_index"] == 2
 
@@ -273,63 +694,67 @@ class TestMultiProfileExtrude:
 
 class TestExtrude:
     def test_basic_new_body_scales_distance_to_cm(self):
-        ef = _install([FakeSketch("Base")])
+        ef = _install([_sketch("Base")])
         out = _payload(ex.handler(sketch_name="Base", distance=6, units="mm", operation="new"))
         assert out["extruded"] is True
         assert out["operation"] == "new"
         assert out["result_bodies"] == ["Body1"]
-        # 6 mm -> 0.6 cm handed to the API
-        sym, dist = ef.last_input.distance_extent
+        # 6 mm -> 0.6 cm handed to the API on a one-sided distance definition, with no taper
+        extent, direction, taper = ef.last_input.one_side
+        dist = extent.distance.value
         assert dist[0] == "real" and abs(dist[1] - 0.6) < 1e-9
-        assert sym is False
-        assert ef.last_input.operation == "NewBodyFeatureOperation"
+        assert direction == adsk.fusion.ExtentDirections.PositiveExtentDirection and taper is None
+        assert ef.last_input.symmetric_extent is None
+        assert ef.last_input.operation == adsk.fusion.FeatureOperations.NewBodyFeatureOperation
 
     def test_inch_scaling(self):
-        ef = _install([FakeSketch("Base")])
+        ef = _install([_sketch("Base")])
         _payload(ex.handler(sketch_name="Base", distance=1, units="in"))
-        _, dist = ef.last_input.distance_extent
-        assert dist == ("real", 2.54)
+        assert _blind_distance(ef) == ("real", 2.54)
 
     def test_most_recent_sketch_when_unnamed(self):
-        ef = _install([FakeSketch("First"), FakeSketch("Last")])
+        ef = _install([_sketch("First"), _sketch("Last")])
         out = _payload(ex.handler(distance=5))
         assert out["sketch"] == "Last"     # most recent
 
     def test_operation_mapping_cut(self):
-        ef = _install([FakeSketch("S")])
+        ef = _install([_sketch("S")])
         _payload(ex.handler(sketch_name="S", distance=5, operation="cut"))
-        assert ef.last_input.operation == "CutFeatureOperation"
+        assert ef.last_input.operation == adsk.fusion.FeatureOperations.CutFeatureOperation
 
-    def test_symmetric_flag_passed(self):
-        ef = _install([FakeSketch("S")])
+    def test_symmetric_takes_the_per_side_symmetric_extent(self):
+        # isFullLength False keeps 'distance' the per-side number the wire promises; True would
+        # halve the solid. No taper argument is passed when none was asked for.
+        ef = _install([_sketch("S")])
         _payload(ex.handler(sketch_name="S", distance=5, symmetric=True))
-        sym, _ = ef.last_input.distance_extent
-        assert sym is True
+        assert ef.last_input.symmetric_extent == (("real", 0.5), False, None)
+        assert ef.last_input.one_side is None
 
-    def test_negative_distance_allowed(self):
-        ef = _install([FakeSketch("S")])
+    def test_negative_distance_keeps_its_sign_on_the_positive_direction(self):
+        # DECLARED, not measured: the signed distance alone reverses a one-sided extent, so the
+        # direction argument stays positive and the definition carries -0.4 cm.
+        ef = _install([_sketch("S")])
         out = _payload(ex.handler(sketch_name="S", distance=-4, units="mm"))
-        _, dist = ef.last_input.distance_extent
+        extent, direction, _taper = ef.last_input.one_side
+        dist = extent.distance.value
         assert dist[0] == "real" and abs(dist[1] - (-0.4)) < 1e-9
+        assert direction == adsk.fusion.ExtentDirections.PositiveExtentDirection
         assert out["distance"] == -4
 
 
 # ── taper (draft angle) ─────────────────────────────────────────────────────────────────────────
 # A one-sided extrude with taper_deg builds a DistanceExtentDefinition + a 'N deg' taper ValueInput and
-# calls setOneSideExtent(extent, dir, taper). A SYMMETRIC extrude with taper needs setSymmetricExtent
-# (which carries a taper) - setDistanceExtent cannot, so the taper would otherwise be silently dropped.
+# calls setOneSideExtent(extent, dir, taper); a SYMMETRIC extrude hands the taper to setSymmetricExtent.
 # Pinned: the one-sided taper path, the distance still scaled onto the DistanceExtentDefinition, and that
 # symmetric+taper applies the taper via setSymmetricExtent instead of dropping it.
 
 class TestTaper:
     def test_taper_uses_one_side_extent_with_deg_string(self):
-        ef = _install([FakeSketch("S")])
+        ef = _install([_sketch("S")])
         import adsk.fusion
         adsk.fusion.DistanceExtentDefinition.create = staticmethod(lambda v: ("dist_ext", v))
         out = _payload(ex.handler(sketch_name="S", distance=6, units="mm", taper_deg=3))
-        # taper path: one_side set, NOT the plain distance extent
-        assert ef.last_input.one_side is not None
-        assert ef.last_input.distance_extent is None
+        assert ef.last_input.symmetric_extent is None
         extent, direction, taper = ef.last_input.one_side
         # distance still scaled to cm onto the DistanceExtentDefinition (6mm -> 0.6cm)
         assert extent[0] == "dist_ext" and extent[1][0] == "real" and abs(extent[1][1] - 0.6) < 1e-9
@@ -338,22 +763,21 @@ class TestTaper:
         assert out["taper_deg"] == 3.0
 
     def test_symmetric_with_taper_uses_symmetric_extent(self):
-        # symmetric + taper: setDistanceExtent carries no taper, so the handler must use
-        # setSymmetricExtent (which does) - not drop the taper onto a plain distance extent.
-        ef = _install([FakeSketch("S")])
+        # symmetric + taper: the taper rides setSymmetricExtent, never dropped onto a one-sided extent.
+        ef = _install([_sketch("S")])
         out = _payload(ex.handler(sketch_name="S", distance=5, units="mm", taper_deg=10, symmetric=True))
-        assert ef.last_input.distance_extent is None      # NOT the taper-dropping path
+        assert ef.last_input.one_side is None             # NOT the taper-dropping path
         dist, is_full, taper = ef.last_input.symmetric_extent
         assert dist[0] == "real" and abs(dist[1] - 0.5) < 1e-9   # 5 mm -> 0.5 cm (per-side half-length)
-        assert is_full is False                                  # 'distance' is per-side, matching setDistanceExtent
+        assert is_full is False                                  # 'distance' is per side
         assert taper[0] == "str" and "10" in taper[1] and "deg" in taper[1]
         assert out["taper_deg"] == 10.0                   # the reported taper is the one applied
 
-    def test_zero_taper_is_plain_distance(self):
-        ef = _install([FakeSketch("S")])
+    def test_zero_taper_passes_no_taper_argument(self):
+        ef = _install([_sketch("S")])
         _payload(ex.handler(sketch_name="S", distance=5, taper_deg=0))
-        assert ef.last_input.distance_extent is not None
-        assert ef.last_input.one_side is None
+        _extent, _direction, taper = ef.last_input.one_side
+        assert taper is None
 
 
 # ── as_surface (open-profile extrude into a surface wall) ───────────────────
@@ -363,24 +787,65 @@ class TestTaper:
 class TestAsSurface:
     def test_default_extrude_is_solid_unchanged(self):
         # as_surface defaults False -> today's behavior: closed profile -> solid, is_solid True.
-        ef = _install([FakeSketch("S", profile_count=1)])
+        ef = _install([_sketch("S", profile_count=1)])
         out = _payload(ex.handler(sketch_name="S", distance=5))
         assert out["as_surface"] is False
         assert out["is_solid"] is True
         assert ef.last_input.isSolid is True            # never touched the surface path
-        assert ef.last_input.distance_extent is not None
+        assert _blind_distance(ef) == ("real", 0.5)
 
     def test_as_surface_true_sets_isSolid_false(self):
-        ef = _install([FakeSketch("S", profile_count=1, curve_count=4)])
+        ef = _install([_sketch("S", profile_count=1, curve_count=4)])
         out = _payload(ex.handler(sketch_name="S", distance=5, as_surface=True))
         assert out["as_surface"] is True
         assert out["is_solid"] is False
         assert ef.last_input.isSolid is False
         assert "SURFACE" in out["note"]
 
+    def test_as_surface_on_a_closed_region_extrudes_that_region(self):
+        # an ellipse's construction axes break the open-profile chain, so the closed region itself
+        # goes in, as a surface - never a solid.
+        ef = _install([_sketch("S", profile_count=2, curve_count=3)])
+        out = _payload(ex.handler(sketch_name="S", distance=5, as_surface=True, profile_index=1))
+        assert ef.last_input.profile == ("profile", 1)
+        assert ef.last_input.isSolid is False
+        assert out["as_surface"] is True and out["is_solid"] is False
+
+    def test_an_isSolid_false_the_input_drops_refuses_before_add(self):
+        ef = _install([_sketch("S", profile_count=1)])
+
+        class _StaysSolid(FakeExtrudeInput):
+            @property
+            def isSolid(self):
+                return True
+
+            @isSolid.setter
+            def isSolid(self, value):
+                pass
+
+        def _make(profile, operation):
+            ef.last_input = _StaysSolid(profile, operation)
+            return ef.last_input
+        ef.createInput = _make
+        res = ex.handler(sketch_name="S", distance=5, as_surface=True)
+        assert res["isError"] is True and "isSolid=false" in res["message"]
+        assert ef.added is False
+
+    def test_a_surface_request_that_lands_a_solid_is_an_error(self):
+        ef = _install([_sketch("S", profile_count=1)])
+        tl = types.SimpleNamespace(count=2)
+        ex.app.activeProduct.timeline = tl
+        solid = FakeFeature(is_solid=True)
+        deleted = []
+        solid.deleteMe = lambda: deleted.append(True) or setattr(tl, "count", 1) or True
+        ef.add = lambda inp: solid
+        res = ex.handler(sketch_name="S", distance=5, as_surface=True)
+        assert res["isError"] is True and "isSolid=true" in res["message"]
+        assert deleted == [True] and "rolled back" in res["message"]
+
     def test_open_path_auto_surface_when_no_closed_profile(self):
         # No closed profile but open curves exist -> auto surface, not a dead-end error.
-        ef = _install([FakeSketch("S", profile_count=0, curve_count=2)])
+        ef = _install([_sketch("S", profile_count=0, curve_count=2)])
         out = _payload(ex.handler(sketch_name="S", distance=5))
         assert out["as_surface"] is True
         assert out["is_solid"] is False
@@ -388,64 +853,225 @@ class TestAsSurface:
 
     def test_no_profile_and_no_curves_points_at_surface_path(self):
         # No closed profile AND no curves -> error that mentions the surface path / curves.
-        _install([FakeSketch("S", profile_count=0, curve_count=0)])
+        _install([_sketch("S", profile_count=0, curve_count=0)])
         res = ex.handler(sketch_name="S", distance=5)
         assert res["isError"] is True
         assert "surface" in res["message"].lower() or "open path" in res["message"].lower()
 
 
+# ── a sketch TEXT as the profile ('text:<i>') ───────────────────────────────
+# ExtrudeFeatures.createInput takes a SketchText in its profile slot, and a nameplate sketch holds
+# no closed profile at all - so the address must route to ProfileRef(allow_text) BEFORE the
+# zero-profile surface branch, which has no curves to build an open profile from.
+
+class TestSketchTextProfile:
+    def test_a_text_only_sketch_extrudes_the_text_as_a_solid(self):
+        ef = _install([_sketch("Nameplate", profile_count=0, text_count=1)])
+        out = _payload(ex.handler(sketch_name="Nameplate", distance=2, profile_index="text:0"))
+        assert ef.last_input.profile.tag == "Nameplate#0"    # the SketchText itself, not a profile
+        assert out["profile_index"] == "text" and out["profiles_extruded"] == 1
+        assert out["as_surface"] is False and ef.last_input.isSolid is True
+        assert out["is_solid"] is True
+
+    def test_a_text_address_never_reaches_the_surface_branch(self):
+        # the measured dead-end: pcount == 0 routed the call into the open-profile path, which
+        # refuses a sketch with no curves - so a text-only sketch could not be extruded at all.
+        _install([_sketch("Nameplate", profile_count=0, text_count=1)])
+        res = ex.handler(sketch_name="Nameplate", distance=2, profile_index="text:0")
+        assert res["isError"] is False, res
+        assert "no curves to extrude as a surface" not in json.dumps(res)
+
+    def test_a_text_address_is_not_read_as_an_index(self):
+        # 'text:0' is short and non-numeric, so the handle predicate says no - without the text
+        # predicate the index resolver answers "not an int, list, 'all', or '0,1,2'".
+        _install([_sketch("Plate", profile_count=2, text_count=1)])
+        out = _payload(ex.handler(sketch_name="Plate", distance=2, profile_index="text:0"))
+        assert out["profile_index"] == "text"
+
+    def test_the_named_sketch_owns_a_bare_text_address(self):
+        # blank-sketch resolution takes the MOST RECENT sketch, so an unqualified address handed
+        # straight to ProfileRef would extrude the wrong sketch's text - silently.
+        ef = _install([_sketch("Nameplate", profile_count=0, text_count=1),
+                       _sketch("Later", profile_count=0, text_count=1)])
+        out = _payload(ex.handler(sketch_name="Nameplate", distance=2, profile_index="text:0"))
+        assert ef.last_input.profile.tag == "Nameplate#0"
+        assert out["sketch"] == "Nameplate"
+
+    def test_a_sketch_qualified_address_is_taken_as_given(self):
+        ef = _install([_sketch("Nameplate", profile_count=0, text_count=1),
+                       _sketch("Later", profile_count=0, text_count=2)])
+        _payload(ex.handler(distance=2, profile_index="Nameplate/text:0"))
+        assert ef.last_input.profile.tag == "Nameplate#0"
+
+    def test_an_out_of_range_text_is_refused_by_the_kind(self):
+        _install([_sketch("Nameplate", profile_count=0, text_count=1)])
+        res = ex.handler(sketch_name="Nameplate", distance=2, profile_index="text:5")
+        assert res["isError"] is True
+        assert "out of range" in res["message"] and "1 sketch text(s)" in res["message"]
+
+    def test_the_note_points_at_the_stamp_alternative(self):
+        _install([_sketch("Nameplate", profile_count=0, text_count=1)])
+        out = _payload(ex.handler(sketch_name="Nameplate", distance=2, profile_index="text:0"))
+        assert "Sketch text extruded into a solid" in out["note"]
+        assert "model_emboss" in out["note"]
+
+    def test_a_text_mixed_into_a_list_selector_is_refused(self):
+        # the list/'all' forms address CLOSED profiles by index; a text carries no index there, so
+        # a mixed selector must not silently drop it.
+        _install([_sketch("Plate", profile_count=2, text_count=1)])
+        res = ex.handler(sketch_name="Plate", distance=2, profile_index=["text:0", 1])
+        assert res["isError"] is True
+        assert "text:0" in res["message"] and "on its own" in res["message"]
+
+    def test_a_text_mixed_into_a_comma_selector_is_refused(self):
+        _install([_sketch("Plate", profile_count=2, text_count=1)])
+        res = ex.handler(sketch_name="Plate", distance=2, profile_index="text:0,1")
+        assert res["isError"] is True and "text:0" in res["message"]
+
+    def test_a_text_mixed_with_all_is_refused(self):
+        _install([_sketch("Plate", profile_count=2, text_count=1)])
+        res = ex.handler(sketch_name="Plate", distance=2, profile_index=["text:0", "all"])
+        assert res["isError"] is True and "text:0" in res["message"]
+
+    def test_as_surface_with_a_text_is_refused_rather_than_ignored(self):
+        _install([_sketch("Nameplate", profile_count=0, text_count=1)])
+        res = ex.handler(sketch_name="Nameplate", distance=2, profile_index="text:0",
+                         as_surface=True)
+        assert res["isError"] is True and "as_surface" in res["message"]
+
+    def test_a_text_extrude_states_the_solid_it_promises(self):
+        # as_surface is REFUSED with a text, so the solid is set and read back here rather than
+        # inherited from an ExtrudeFeatureInput default this code never reads.
+        ef = _install([_sketch("Nameplate", profile_count=0, text_count=1)])
+        prior = ef.createInput
+
+        def _surface_default(profile, operation):
+            inp = prior(profile, operation)
+            inp.isSolid = False
+            return inp
+        ef.createInput = _surface_default
+        out = _payload(ex.handler(sketch_name="Nameplate", distance=2, profile_index="text:0"))
+        assert ef.last_input.isSolid is True and out["is_solid"] is True
+
+    def test_an_isSolid_assignment_the_input_drops_refuses_before_add(self):
+        # The SWIG trap set_verified exists for: the assignment lands on a dead Python attribute
+        # while the object keeps its default, and only the read-back tells.
+        ef = _install([_sketch("Nameplate", profile_count=0, text_count=1)])
+
+        class _Swallows(FakeExtrudeInput):
+            @property
+            def isSolid(self):
+                return False
+
+            @isSolid.setter
+            def isSolid(self, value):
+                pass
+
+        def _make(profile, operation):
+            ef.last_input = _Swallows(profile, operation)
+            return ef.last_input
+        ef.createInput = _make
+        res = ex.handler(sketch_name="Nameplate", distance=2, profile_index="text:0")
+        assert res["isError"] is True and "isSolid" in res["message"]
+        assert ef.added is False          # refused BEFORE the feature was added
+
+    def test_a_plain_index_selector_is_untouched_by_the_text_route(self):
+        ef = _install([_sketch("Plate", profile_count=2, text_count=1)])
+        out = _payload(ex.handler(sketch_name="Plate", distance=2, profile_index=1))
+        assert out["profile_index"] == 1
+        assert ef.last_input.profile == ("profile", 1)
+
+
 # ── to_object extent (extrude up to a face handle) ──────────────────────────
 
-class _FakeFaceEnt:
-    pass
-
-
-class _FakeBody:
-    def __init__(self, name):
-        self.name = name
-
-
 def _install_geom(faces=None, bodies=None):
-    """Install + wire the _common seam so to_object faces / target_bodies resolve.
+    """Install + wire the design so to_object faces / target_bodies resolve.
 
     The handler resolves its design via _common.design() - the SAME seam _inputs uses for handle/body
-    resolution - so there must be ONE design fake serving both. So we take _install's rich FakeDesign
-    (it has features/sketches the handler needs) and EXTEND its root with findEntityByToken + a
-    body-by-name lookup, then point both _common.design and _inputs._common.design at it."""
-    ef = _install([FakeSketch("S")])
+    resolution - so ONE design fake serves both (conftest.install patches the pair). The design
+    _install built is EXTENDED here with findEntityByToken and a body-by-name lookup."""
+    ef = _install([_sketch("S")])
     import adsk.fusion
-    adsk.fusion.BRepFace = _FakeFaceEnt
-    adsk.fusion.BRepBody = _FakeBody
+    adsk.fusion.BRepFace = BRepFace
+    adsk.fusion.BRepBody = BRepBody
     faces = faces or {}
     bodies = bodies or {}
     handle_map = dict(faces); handle_map.update(bodies)
-    design = ex.app.activeProduct                 # the rich FakeDesign from _install
-    root = design.rootComponent
-    root.bRepBodies = type("BB", (), {"itemByName": staticmethod(lambda n: bodies.get(n))})()
+    design = ex.app.activeProduct
+    design.rootComponent.bRepBodies = _NamedCollection(list(bodies.values()))
     design.findEntityByToken = lambda t, hm=handle_map: ([hm[t]] if t in hm else [])
-    ex._common.design = lambda: design
-    ex._common.target_component = lambda x: root
-    ex._inputs._common.design = lambda: design
-    ex._inputs._common.target_component = lambda x: root
+
+    def _cut_removes(inp):
+        # A cut takes material out of every body it was scoped to - the drop the design-wide
+        # snapshot diffs. Override ef.on_add for a cut that reaches nothing.
+        if inp.operation == adsk.fusion.FeatureOperations.CutFeatureOperation:
+            for b in (inp.participantBodies or ()):
+                b.volume = max(b.volume - 10.0, 0.0)
+    ef.on_add = _cut_removes
     return ef
 
 
+@pytest.fixture
+def to_face_guard_rig(monkeypatch):
+    """An existing target face and extrude constructor with tracked native writes."""
+    features = _install_geom(faces={"F": BRepFace(None)})
+    reads = []
+    original = ex._common.design
+    monkeypatch.setattr(ex._common, "design", lambda: reads.append(True) or original())
+    return features, reads
+
+
 class TestToObject:
+    @pytest.mark.parametrize("extent", ["to_face", "distance"])
+    def test_symmetry_to_target_is_refused_before_resolution_or_native_input(self, to_face_guard_rig,
+                                                                            extent):
+        features, reads = to_face_guard_rig
+        result = ex.handler(sketch_name="S", to_object="F", extent=extent, symmetric=True)
+        assert result["isError"] is True
+        assert f"extent='{extent}'" in result["message"] and "symmetric=true" in result["message"]
+        assert "symmetric=false" in result["message"] and "omit to_object" in result["message"]
+        assert features.last_input is None and features.added is False and reads == []
+
     def test_extrude_to_face_uses_to_entity_extent(self):
-        face = _FakeFaceEnt()
+        face = BRepFace(None)
+        face.entityToken = "test:to-face-alias"
         ef = _install_geom(faces={"F": face})
         out = _payload(ex.handler(sketch_name="S", to_object="F"))
         assert out["extent"] == "to_object"
         assert out["distance"] is None
-        # a ToEntityExtentDefinition was used (one_side set, distance_extent not)
+        # a ToEntityExtentDefinition was used: the one-sided extent carries the face, not a distance
+        assert ef.last_input.one_side[0].entity is face
+
+    def test_to_face_publishes_the_bodys_length_along_the_sketch_normal(self, monkeypatch):
+        import adsk.core
+        from conftest import FakeVector3D
+        ef = _install_geom(faces={"F": BRepFace(None)})
+        sk = ex.app.activeProduct.rootComponent.sketches.item(0)
+        sk.xDirection, sk.yDirection = FakeVector3D(1, 0, 0), FakeVector3D(0, 1, 0)
+        seen = []
+
+        def _obb(geom, length_dir, width_dir):
+            seen.append((geom, (length_dir.x, length_dir.y, length_dir.z)))
+            return types.SimpleNamespace(length=2.53)
+        monkeypatch.setattr(adsk.core.Vector3D, "create",
+                            staticmethod(lambda x, y, z: FakeVector3D(x, y, z)))
+        monkeypatch.setattr(ex.app, "measureManager",
+                            types.SimpleNamespace(getOrientedBoundingBox=_obb), raising=False)
+        out = _payload(ex.handler(sketch_name="S", to_object="F"))
+        assert out["depth_mm"] == 25.3
+        assert seen and seen[0][1] == (0.0, 0.0, 1.0)
         assert ef.last_input.one_side is not None
-        assert ef.last_input.distance_extent is None
+
+    def test_a_to_face_depth_that_does_not_read_is_disclosed(self):
+        _install_geom(faces={"F": BRepFace(None)})
+        out = _payload(ex.handler(sketch_name="S", to_object="F"))
+        assert "depth_mm" not in out and "landed depth was not read" in out["note"]
 
     def test_to_object_overrides_distance(self):
-        face = _FakeFaceEnt()
+        face = BRepFace(None)
         ef = _install_geom(faces={"F": face})
         out = _payload(ex.handler(sketch_name="S", distance=999, to_object="F"))
-        assert out["extent"] == "to_object" and ef.last_input.distance_extent is None
+        assert out["extent"] == "to_object" and ef.last_input.one_side[0].entity is face
 
     def test_bad_to_object_handle_errors(self):
         _install_geom(faces={})
@@ -458,7 +1084,7 @@ class TestToObject:
 
 class TestTargetBodies:
     def test_cut_scoped_to_bodies(self):
-        b = _FakeBody("KeepMe")
+        b = BRepBody("KeepMe", volume=100.0)
         ef = _install_geom(bodies={"KeepMe": b})
         out = _payload(ex.handler(sketch_name="S", distance=5, operation="cut", target_bodies="KeepMe"))
         assert ef.last_input.participantBodies == [b]
@@ -466,21 +1092,75 @@ class TestTargetBodies:
 
     def test_target_bodies_by_handle(self):
         h = "/v" + "B" * 70
-        b = _FakeBody("FromHandle")
+        b = BRepBody("FromHandle")
         ef = _install_geom(bodies={h: b})
         out = _payload(ex.handler(sketch_name="S", distance=5, operation="join", target_bodies=h))
         assert ef.last_input.participantBodies == [b]
 
     def test_target_bodies_rejected_on_new(self):
-        b = _FakeBody("X")
+        b = BRepBody("X")
         _install_geom(bodies={"X": b})
         res = ex.handler(sketch_name="S", distance=5, operation="new", target_bodies="X")
         assert res["isError"] is True and "cut/join/intersect" in res["message"]
 
     def test_bad_target_body_errors(self):
-        _install_geom(bodies={"X": _FakeBody("X")})
+        _install_geom(bodies={"X": BRepBody("X")})
         res = ex.handler(sketch_name="S", distance=5, operation="cut", target_bodies="Nope")
         assert res["isError"] is True and "Nope" in res["message"]
+
+    def test_the_documented_occurrence_qualified_slash_form_resolves(self):
+        # target_bodies' description tells the caller to scope a shared body name as
+        # '<occurrence>/<body>' ("RingOuter:1/Body1"). That claim is only worth making if something
+        # fails when it stops being true: this drives the exact advertised spelling through the kind
+        # the tool wires, so dropping '/' from the qualified-reference resolver goes red here.
+        import types
+        ef = _install_geom()
+        design = ex.app.activeProduct
+
+        def _placed(occ_name, comp_name, body_name):
+            body = BRepBody(body_name)
+            body.isSolid = True
+            body.entityToken = f"tok-{occ_name}"
+            body.parentComponent = types.SimpleNamespace(name=comp_name)
+            occ = types.SimpleNamespace(
+                name=occ_name, fullPathName=occ_name, component=body.parentComponent,
+                bRepBodies=type("BB", (), {
+                    "itemByName": staticmethod(lambda n, b=body: b if n == b.name else None),
+                    "count": 1, "item": staticmethod(lambda i, b=body: b)})())
+            body.assemblyContext = occ
+            return occ, body
+
+        outer_occ, outer_body = _placed("RingOuter:1", "RingOuter", "Body1")
+        inner_occ, inner_body = _placed("RingInner:1", "RingInner", "Body1")
+        design.rootComponent.allOccurrences = [outer_occ, inner_occ]
+        design.rootComponent.bRepBodies = type("BB", (), {
+            "itemByName": staticmethod(lambda n: None), "count": 0,
+            "item": staticmethod(lambda i: None)})()
+
+        got, err = ex._TARGET_BODIES.resolve(["RingOuter:1/Body1"])
+        assert err is None, err
+        assert got == [outer_body]                  # the RIGHT component's body, not the other one
+
+        # and the bare name both components answer to is REFUSED, not silently resolved to one
+        _bare, bare_err = ex._TARGET_BODIES.resolve(["Body1"])
+        assert bare_err is not None
+        assert "RingOuter:1" in bare_err and "RingInner:1" in bare_err
+
+    def test_scoped_echo_qualifies_same_named_bodies_by_owning_component(self):
+        # Fusion auto-names every body 'Body1' by default, so two DIFFERENT target bodies that
+        # happen to share that name must still read as distinguishable entries in
+        # 'scoped_to_bodies' - otherwise a cut mis-targeted onto the wrong body's component is
+        # invisible in the echo (the live defect this pins).
+        h1, h2 = "/v" + "A" * 70, "/v" + "B" * 70
+        carrier = BRepBody("Body1", volume=100.0)
+        carrier.parentComponent = type("C", (), {"name": "Carrier"})()
+        inner_ring = BRepBody("Body1", volume=100.0)
+        inner_ring.parentComponent = type("C", (), {"name": "Inner_Ring"})()
+        _install_geom(bodies={h1: carrier, h2: inner_ring})
+        out = _payload(ex.handler(sketch_name="S", distance=5, operation="cut",
+                                  target_bodies=[h1, h2]))
+        assert out["scoped_to_bodies"] == ["Carrier/Body1", "Inner_Ring/Body1"]
+        assert out["scoped_to_bodies"][0] != out["scoped_to_bodies"][1]
 
 
 # ── extent selector guards (cross-extent conflicts) ──────────────────────────
@@ -488,83 +1168,238 @@ class TestTargetBodies:
 # ExtrudeFeatureInput setter runs - an unknown value, 'to_object' paired with an extent that doesn't
 # use it, and 'to_face' missing its required 'to_object'.
 
+class TestExtentSetterRefusals:
+    """Each extent setter answers "did it take". A false answer left on the floor means add() builds
+    the feature on its DEFAULT extent while the payload reports the requested one."""
+
+    @pytest.mark.parametrize("symmetric,named", [(False, "refused a distance extent of 10 mm"),
+                                                 (True, "refused a symmetric distance extent of 10 mm")])
+    def test_a_refused_distance_extent_is_an_error_and_nothing_is_added(self, symmetric, named):
+        ef = _install([_sketch("S")])
+        ef.next_result = False
+        res = ex.handler(sketch_name="S", profile_index=0, distance=10, symmetric=symmetric)
+        assert res["isError"] is True and named in res["message"]
+        assert ef.added is False
+
+    def test_a_refused_symmetric_tapered_extent_is_an_error(self):
+        ef = _install([_sketch("S")])
+        ef.next_result = False
+        res = ex.handler(sketch_name="S", profile_index=0, distance=10, symmetric=True, taper_deg=3)
+        assert res["isError"] is True and "symmetric tapered extent" in res["message"]
+        assert ef.added is False
+
+    def test_a_refused_one_sided_tapered_extent_is_an_error(self):
+        ef = _install([_sketch("S")])
+        ef.next_result = False
+        res = ex.handler(sketch_name="S", profile_index=0, distance=10, taper_deg=3)
+        assert res["isError"] is True and "one-sided tapered extent" in res["message"]
+        assert ef.added is False
+
+
 class TestExtentGuards:
+    def test_second_wall_settings_require_a_two_sided_extent(self):
+        ef = _install([_sketch("S")])
+        result = ex.handler(sketch_name="S", distance=5, wall_thickness=1,
+                            wall_side="center", wall_thickness_two=2, wall_side_two="side_one")
+        assert result["isError"] is True and "extent='two_side'" in result["message"]
+        assert ef.added is False
+
+    def test_face_stop_ignored_by_feature_is_an_error(self, monkeypatch):
+        selected, other = BRepFace(None), BRepFace(None)
+        ef = _install_geom(faces={"F": selected})
+        ef.add = lambda inp: types.SimpleNamespace(
+            name="Extrude1", extentOne=types.SimpleNamespace(entity=other))
+        result = ex.handler(sketch_name="S", to_object="F")
+        assert result["isError"] is True and "selected stop entity" in result["message"]
+    def test_body_stop_minimum_solution_must_read_back(self, monkeypatch):
+        import adsk.fusion
+
+        class Body:
+            pass
+
+        class Face:
+            pass
+
+        class IgnoringDefinition:
+            def __init__(self):
+                self.entity = None
+
+            @property
+            def isMinimumSolution(self):
+                return False
+
+            @isMinimumSolution.setter
+            def isMinimumSolution(self, value):
+                pass
+
+        body = Body()
+        monkeypatch.setattr(adsk.fusion, "BRepBody", Body, raising=False)
+        monkeypatch.setattr(adsk.fusion, "BRepFace", Face, raising=False)
+        monkeypatch.setattr(adsk.fusion, "ToEntityExtentDefinition", type("Factory", (), {
+            "create": staticmethod(lambda plane, match: IgnoringDefinition())}), raising=False)
+        monkeypatch.setattr(ex._TO_OBJECT, "resolve", lambda raw: (body, None))
+        design = types.SimpleNamespace(rootComponent=types.SimpleNamespace(xYConstructionPlane=object()))
+        definition, _, err = ex._to_entity_extent("Body", True, design, "to_object")
+        assert definition is None and "did not retain 'minimum_solution'" in err
+
+    @pytest.mark.parametrize("landed_entity,landed_minimum,expected", [
+        ("other", True, "did not retain the selected stop entity"),
+        ("selected", False, "did not retain the requested minimum_solution"),
+    ])
+    def test_body_stop_must_survive_feature_creation(self, monkeypatch,
+                                                     landed_entity, landed_minimum, expected):
+        body = BRepBody("Stop", entity_token="test:body-stop")
+        other = BRepBody("Other", entity_token="test:other-stop")
+        ef = _install_geom(bodies={"Body": body})
+        monkeypatch.setattr(ex._TO_OBJECT, "resolve", lambda raw: (body, None))
+        monkeypatch.setattr(ex, "_to_entity_extent", lambda raw, minimum, design, name:
+                            (types.SimpleNamespace(entity=body, isMinimumSolution=minimum), body, None))
+        retained = body if landed_entity == "selected" else other
+        ef.add = lambda inp: types.SimpleNamespace(
+            name="Extrude1", extentOne=types.SimpleNamespace(entity=retained,
+                                                              isMinimumSolution=landed_minimum))
+        result = ex.handler(sketch_name="S", extent="to_face", to_object="Body",
+                            minimum_solution=True)
+        assert result["isError"] is True
+        assert expected in result["message"]
+
     def test_unknown_extent_value(self):
-        _install([FakeSketch("S")])
+        _install([_sketch("S")])
         res = ex.handler(sketch_name="S", distance=5, extent="bogus")
         assert res["isError"] is True and "Unknown extent" in res["message"]
 
     def test_to_object_rejected_with_through_all(self):
-        _install_geom(faces={"F": _FakeFaceEnt()})
+        _install_geom(faces={"F": BRepFace(None)})
         res = ex.handler(sketch_name="S", extent="through_all", to_object="F")
         assert res["isError"] is True
         assert "not used with extent='through_all'" in res["message"]
 
-    def test_to_object_rejected_with_two_side(self):
-        _install_geom(faces={"F": _FakeFaceEnt()})
-        res = ex.handler(sketch_name="S", extent="two_side", distance=1, distance2=1, to_object="F")
-        assert res["isError"] is True
-        assert "not used with extent='two_side'" in res["message"]
+    def test_first_side_face_stop_can_pair_with_second_side_distance(self, monkeypatch):
+        ef = _install([_sketch("S")])
+        stop = BRepFace(None)
+        definition = types.SimpleNamespace(entity=stop)
+        monkeypatch.setattr(ex, "_to_entity_extent", lambda raw, minimum, design, name:
+                            (definition, stop, None))
+        out = _payload(ex.handler(sketch_name="S", extent="two_side", extent_one="to_face",
+                                  extent_two="distance", distance2=1, to_object="F"))
+        one, two, _, _ = ef.last_input.two_sides_extent
+        assert out["extent"] == "two_side"
+        assert one is definition and two is not None
 
     def test_to_face_without_to_object_errors(self):
-        _install([FakeSketch("S")])
+        _install([_sketch("S")])
         res = ex.handler(sketch_name="S", extent="to_face")
         assert res["isError"] is True and "to_face' needs 'to_object'" in res["message"]
 
     def test_to_face_alias_behaves_like_to_object(self):
         # extent='to_face' is the explicit spelling of the legacy to_object-alone shorthand - same
         # ToEntityExtentDefinition path, same reported 'extent' value (back-compat).
-        face = _FakeFaceEnt()
+        face = BRepFace(None)
         ef = _install_geom(faces={"F": face})
         out = _payload(ex.handler(sketch_name="S", extent="to_face", to_object="F"))
         assert out["extent"] == "to_object"
         assert ef.last_input.one_side is not None
 
 
-# ── through_all extent (setAllExtent) ────────────────────────────────────────
-# 'distance' carries no magnitude for through_all - only its SIGN (direction hint); symmetric=true
-# goes both ways. Pinned: the direction mapping, the no-taper guard, and the returned-false path.
+# ── through_all extent (ThroughAllExtentDefinition) ──────────────────────────
+# One-sided through-all hands setOneSideExtent the requested direction; symmetric sets two sides.
 
 class TestThroughAll:
     def test_default_direction_is_positive(self):
         import adsk.fusion
-        ef = _install([FakeSketch("S")])
+        ef = _install([_sketch("S")])
         out = _payload(ex.handler(sketch_name="S", extent="through_all"))
-        assert ef.last_input.all_extent == adsk.fusion.ExtentDirections.PositiveExtentDirection
+        extent, direction, taper = ef.last_input.one_side
+        assert extent == ["through_all"]
+        assert direction == adsk.fusion.ExtentDirections.PositiveExtentDirection
+        assert taper is None
         assert out["extent"] == "through_all" and out["direction"] == "positive"
         assert out["distance"] is None
 
-    def test_negative_distance_picks_negative_direction(self):
+    def test_scoped_negative_cut_flags_the_definition_negative_and_passes_the_direction(self):
         import adsk.fusion
-        ef = _install([FakeSketch("S")])
-        out = _payload(ex.handler(sketch_name="S", extent="through_all", distance=-5))
-        assert ef.last_input.all_extent == adsk.fusion.ExtentDirections.NegativeExtentDirection
+        body = BRepBody("Stock", volume=1.0)
+        ef = _install_geom(bodies={"Stock": body})
+        ef.on_add = lambda inp: setattr(body, "volume", .996073009183)
+        out = _payload(ex.handler(sketch_name="S", extent="through_all", distance=-1,
+                                  operation="cut", target_bodies=["Stock"]))
+        extent, direction, taper = ef.last_input.one_side
+        assert extent == ["through_all"] and taper is None
+        assert extent.isPositiveDirection is False
+        assert direction == adsk.fusion.ExtentDirections.NegativeExtentDirection
+        assert ef.last_input.two_sides_extent is None
+        assert ef.last_input.participantBodies == [body]
         assert out["direction"] == "negative"
+        assert "retired" not in out["note"]
 
     def test_positive_distance_picks_positive_direction(self):
         import adsk.fusion
-        ef = _install([FakeSketch("S")])
+        ef = _install([_sketch("S")])
         _payload(ex.handler(sketch_name="S", extent="through_all", distance=5))
-        assert ef.last_input.all_extent == adsk.fusion.ExtentDirections.PositiveExtentDirection
+        _extent, direction, _taper = ef.last_input.one_side
+        assert direction == adsk.fusion.ExtentDirections.PositiveExtentDirection
 
-    def test_symmetric_picks_symmetric_direction_regardless_of_distance_sign(self):
-        import adsk.fusion
-        ef = _install([FakeSketch("S")])
+    def test_symmetric_sets_one_definition_per_side(self):
+        # setAllExtent(SymmetricExtentDirection) answers true and cuts ONE direction (measured live:
+        # a mid-plane cut removed exactly half the expected material), so a symmetric through-all
+        # must hand setTwoSidesExtent a ThroughAllExtentDefinition PER SIDE.
+        ef = _install([_sketch("S")])
         out = _payload(ex.handler(sketch_name="S", extent="through_all", symmetric=True, distance=-9))
-        assert ef.last_input.all_extent == adsk.fusion.ExtentDirections.SymmetricExtentDirection
+        side_one, side_two, taper_one, taper_two = ef.last_input.two_sides_extent
+        assert side_one == ["through_all"] and side_two == ["through_all"]
+        assert side_one is not side_two          # one definition per side, not one object twice
+        assert (taper_one, taper_two) == (None, None)
+        assert ef.last_input.one_side is None    # a symmetric cut is never routed one-sided
         assert out["direction"] == "symmetric"
 
+    @pytest.mark.parametrize("distance,landed,asked", [(-1, True, "negative"), (5, False, "positive")])
+    def test_a_side_read_back_against_the_request_is_an_error_naming_the_retained_feature(
+            self, distance, landed, asked):
+        ef = _install([_sketch("S")])
+        ef.landed_positive = landed
+        res = ex.handler(sketch_name="S", extent="through_all", distance=distance)
+        other = "positive" if landed else "negative"
+        assert res["isError"] is True
+        assert (f"Extrude built 'Extrude1' for a {asked} extent=through_all, but its extent reads "
+                f"back the {other} side.") in res["message"]
+        assert "remains in the timeline" in res["message"] and ef.added is True
+
+    def test_an_unread_side_publishes_no_direction_and_says_so(self):
+        ef = _install([_sketch("S")])
+        ef.landed_positive = None
+        out = _payload(ex.handler(sketch_name="S", extent="through_all", distance=-1))
+        assert out["direction"] is None
+        assert "The landed through_all side was not read back." in out["note"]
+
+    def test_a_one_sided_through_all_never_sets_two_sides(self):
+        ef = _install([_sketch("S")])
+        _payload(ex.handler(sketch_name="S", extent="through_all", distance=-5))
+        assert ef.last_input.two_sides_extent is None
+
     def test_rejects_taper(self):
-        _install([FakeSketch("S")])
+        _install([_sketch("S")])
         res = ex.handler(sketch_name="S", extent="through_all", taper_deg=5)
         assert res["isError"] is True
         assert "through_all" in res["message"] and "taper" in res["message"]
 
-    def test_setAllExtent_false_is_reported(self):
-        ef = _install([FakeSketch("S")])
+    @pytest.mark.parametrize("distance,side", [(5, "positive"), (-1, "negative")])
+    def test_setOneSideExtent_false_is_reported(self, distance, side):
+        ef = _install([_sketch("S")])
         ef.next_result = False
-        res = ex.handler(sketch_name="S", extent="through_all")
-        assert res["isError"] is True and "setAllExtent returned false" in res["message"]
+        res = ex.handler(sketch_name="S", extent="through_all", distance=distance)
+        assert res["isError"] is True
+        assert (f"Fusion rejected a {side} extent=through_all (setOneSideExtent returned false)."
+                == res["message"])
+        assert ef.added is False
+
+    def test_setTwoSidesExtent_false_is_reported(self):
+        ef = _install([_sketch("S")])
+        ef.next_result = False
+        res = ex.handler(sketch_name="S", extent="through_all", symmetric=True)
+        assert res["isError"] is True
+        assert "setTwoSidesExtent returned false" in res["message"]
+        assert "symmetric" in res["message"]        # names the call that refused, not the other one
+        assert ef.added is False
 
 
 # ── through_all CUT/INTERSECT volume read-back (the rung-4 honesty check) ───
@@ -574,20 +1409,45 @@ class TestThroughAll:
 
 class TestThroughAllVolumeCheck:
     def test_target_bodies_scoped_volume_removed_is_reported(self):
-        # _install_geom's target_bodies path maps adsk.fusion.BRepBody -> _FakeBody (isinstance-
-        # checked by BodyRef); volume/entityToken are just ad-hoc attributes on that same fake.
-        b = _FakeBody("KeepMe")
-        b.volume, b.entityToken = 50.0, "KeepMe"
+        b = BRepBody("KeepMe", volume=50.0)
         ef = _install_geom(bodies={"KeepMe": b})
         ef.on_add = lambda inp: setattr(b, "volume", 10.0)   # simulate the cut removing material
         out = _payload(ex.handler(sketch_name="S", operation="cut", extent="through_all",
                                   distance=-1, target_bodies="KeepMe"))
         assert out["through_all_volume_removed_cm3"] == {"KeepMe": 40.0}
 
+    def test_twin_body_names_report_two_distinct_qualified_keys(self):
+        # Fusion auto-names every component's first body 'Body1', so a cut scoped across two
+        # components sees the SAME bare name twice. Keyed by that bare name the dict COLLAPSES to one
+        # entry and the second silently overwrites the first - measured live, a cut removing 3.0 cm3
+        # from one component and 1.0 cm3 from another published {"Body1": 1.0}, a receipt that cannot
+        # tell "cut both" from "cut one". The key is the occurrence-qualified name 'scoped_to_bodies'
+        # already echoes, so both bodies stay addressable and both deltas survive.
+        h1, h2 = "/v" + "A" * 70, "/v" + "B" * 70
+        outer = BRepBody("Body1")
+        outer.parentComponent = type("C", (), {"name": "RingOuter"})()
+        outer.volume, outer.entityToken = 10.0, "outer"
+        inner = BRepBody("Body1")
+        inner.parentComponent = type("C", (), {"name": "RingInner"})()
+        inner.volume, inner.entityToken = 20.0, "inner"
+
+        def _cut(inp):
+            outer.volume, inner.volume = 7.0, 19.0      # -3.0 cm3 and -1.0 cm3
+
+        ef = _install_geom(bodies={h1: outer, h2: inner})
+        ef.on_add = _cut
+        out = _payload(ex.handler(sketch_name="S", operation="cut", extent="through_all",
+                                  distance=-1, target_bodies=[h1, h2]))
+        removed = out["through_all_volume_removed_cm3"]
+        assert removed == {"RingOuter/Body1": 3.0, "RingInner/Body1": 1.0}
+        assert len(removed) == 2                        # neither entry overwrote the other
+        # and the keys are the SAME spelling the scoped echo publishes, so a caller can hand one back
+        assert sorted(removed) == sorted(out["scoped_to_bodies"])
+
     def test_solo_body_in_component_is_the_implied_target(self):
         # No target_bodies given, but exactly ONE solid body exists - the unambiguous single-part
         # case model_shell's own default-body resolution mirrors.
-        ef = _install([FakeSketch("S")])
+        ef = _install([_sketch("S")])
         root = ex.app.activeProduct.rootComponent
         body = BRepBody("Box1", volume=100.0)
         root.bRepBodies = _NamedCollection([body])
@@ -596,7 +1456,7 @@ class TestThroughAllVolumeCheck:
         assert out["through_all_volume_removed_cm3"] == {"Box1": 60.0}
 
     def test_no_volume_change_is_reported_as_error(self):
-        _install([FakeSketch("S")])
+        _install([_sketch("S")])
         root = ex.app.activeProduct.rootComponent
         body = BRepBody("Box1", volume=100.0)
         root.bRepBodies = _NamedCollection([body])
@@ -605,10 +1465,24 @@ class TestThroughAllVolumeCheck:
         assert res["isError"] is True
         assert "removed no material" in res["message"] and "Box1" in res["message"]
 
+    def test_the_no_op_refusal_names_the_leftover_feature_and_how_to_remove_it(self):
+        # The refusal rolls nothing back - the check reads only the bodies the cut was aimed at, so
+        # an effect elsewhere is not ruled out. The dead feature is therefore DISCLOSED by name,
+        # with the tool that removes it, instead of being left in the timeline unmentioned.
+        _install([_sketch("S")])
+        root = ex.app.activeProduct.rootComponent
+        root.bRepBodies = _NamedCollection([BRepBody("Box1", volume=100.0)])
+        res = ex.handler(sketch_name="S", operation="cut", extent="through_all", distance=1)
+        assert res["isError"] is True
+        msg = res["message"]
+        assert "'Extrude1' remains in the timeline" in msg
+        assert "design_delete_feature" in msg
+        assert "rolled back" not in msg          # nothing was removed - it must not claim otherwise
+
     def test_several_bodies_with_no_target_bodies_skips_the_check(self):
         # Several bodies and no target_bodies -> which one(s) intersect is ambiguous from here, so no
         # guessed target is checked (Fusion's own intersection search still runs the real cut).
-        ef = _install([FakeSketch("S")])
+        ef = _install([_sketch("S")])
         root = ex.app.activeProduct.rootComponent
         root.bRepBodies = _NamedCollection([BRepBody("A", volume=10.0), BRepBody("B", volume=20.0)])
         out = _payload(ex.handler(sketch_name="S", operation="cut", extent="through_all", distance=-1))
@@ -616,49 +1490,220 @@ class TestThroughAllVolumeCheck:
 
     def test_new_operation_skips_the_check(self):
         # extent=through_all with operation='new' has no participant body to check a REMOVAL on.
-        ef = _install([FakeSketch("S")])
+        ef = _install([_sketch("S")])
         root = ex.app.activeProduct.rootComponent
         root.bRepBodies = _NamedCollection([BRepBody("Box1", volume=100.0)])
         out = _payload(ex.handler(sketch_name="S", extent="through_all"))   # operation defaults 'new'
         assert "through_all_volume_removed_cm3" not in out
 
 
-# ── two_side extent (setTwoSidesDistanceExtent) ──────────────────────────────
-# Independent distances per side, no taper, no 'symmetric' (equal distance/distance2 already
+# ── two_side extent (setTwoSidesExtent) ──────────────────────────────────────
+# An extent definition per side, no 'symmetric' (equal distance/distance2 already
 # expresses a symmetric two-sided extrude without a second flag).
 
 class TestTwoSide:
-    def test_calls_setTwoSidesDistanceExtent_with_scaled_distances(self):
-        ef = _install([FakeSketch("S")])
+    def test_two_distances_ride_one_definition_per_side_scaled(self):
+        ef = _install([_sketch("S")])
         out = _payload(ex.handler(sketch_name="S", extent="two_side", distance=10, distance2=5, units="mm"))
-        d1, d2 = ef.last_input.two_sides_distance
+        one, two, taper_one, taper_two = ef.last_input.two_sides_extent
+        d1, d2 = one.distance.value, two.distance.value
         assert d1[0] == "real" and abs(d1[1] - 1.0) < 1e-9    # 10mm -> 1.0cm
         assert d2[0] == "real" and abs(d2[1] - 0.5) < 1e-9    # 5mm -> 0.5cm
+        assert (taper_one, taper_two) == (None, None)
         assert out["extent"] == "two_side"
         assert out["distance"] == 10.0 and out["distance2"] == 5.0
 
-    def test_rejects_taper(self):
-        _install([FakeSketch("S")])
-        res = ex.handler(sketch_name="S", extent="two_side", distance=10, distance2=5, taper_deg=3)
-        assert res["isError"] is True
-        assert "two_side" in res["message"] and "taper" in res["message"]
+    def test_first_side_taper_flows_to_two_sided_extent(self, monkeypatch):
+        ef = _install([_sketch("S")])
+        monkeypatch.setattr(ex._inputs, "placed_datum_frame",
+                            lambda entity, kind: ((7, 3, 5), [0.459068, -0.059176, 0.886428]))
+        out = _payload(ex.handler(sketch_name="S", extent="two_side", distance=10, distance2=5,
+                                  taper_deg=3, taper_two_deg=1))
+        _, _, taper_one, taper_two = ef.last_input.two_sides_extent
+        assert taper_one is not None and taper_two is not None
+        assert out["taper_two_deg"] == pytest.approx(1.0)
+        assert out["taper_deg"] == pytest.approx(3.0)
+        assert out["side_reference"]["frame"] == "world"
+        assert out["side_reference"]["normal_world"] == [0.459068, -0.059176, 0.886428]
+        assert "distance2/taper_two_deg oppose" in out["note"]
+
+    def test_unreadable_placed_sketch_frame_is_not_called_world(self, monkeypatch):
+        _install([_sketch("S")])
+        monkeypatch.setattr(ex._inputs, "placed_datum_frame", lambda entity, kind: (None, None))
+        out = _payload(ex.handler(sketch_name="S", extent="two_side", distance=10, distance2=5))
+        assert out["side_reference"]["frame"] is None
+        assert out["side_reference"]["normal_world"] is None
+
+    def test_two_side_first_taper_uses_retained_parameter(self):
+        ef = _install([_sketch("S")])
+
+        def add_with_wrong_taper(inp):
+            feature = FakeExtrudeFeatures.add(ef, inp)
+            feature.taperAngleOne.value = __import__("math").radians(4.0)
+            return feature
+
+        ef.add = add_with_wrong_taper
+        result = ex.handler(sketch_name="S", extent="two_side", distance=10, distance2=5,
+                             taper_deg=3, taper_two_deg=1)
+        assert result["isError"] is True
+        assert "taperAngleOne reads 4.0 deg" in result["message"]
+
+    def test_unread_first_side_taper_is_reported_as_unverified(self):
+        ef = _install([_sketch("S")])
+
+        def add_without_taper_one(inp):
+            feature = FakeExtrudeFeatures.add(ef, inp)
+            del feature.taperAngleOne
+            return feature
+
+        ef.add = add_without_taper_one
+        out = _payload(ex.handler(sketch_name="S", extent="two_side", distance=10, distance2=5,
+                                  taper_deg=3))
+        assert out["taper_deg"] == pytest.approx(3.0)
+        assert "taper_deg" in out["unverified"]
+
+    def test_start_offset_reply_uses_requested_units(self, monkeypatch):
+        import adsk.fusion
+        ef = _install([_sketch("S")])
+        _install_start_offset_casts(monkeypatch)
+        monkeypatch.setattr(adsk.fusion, "OffsetStartDefinition", type("Offset", (), {
+            "create": staticmethod(_start_offset_definition)}), raising=False)
+        out = _payload(ex.handler(sketch_name="S", distance=10, units="mm", start_offset=2))
+        assert out["start_offset"] == pytest.approx(2.0)
+
+    def test_start_offset_expression_reads_actual_value_input_string(self, monkeypatch):
+        import adsk.fusion
+        ef = _install([_sketch("S")])
+        _install_start_offset_casts(monkeypatch)
+        monkeypatch.setattr(adsk.fusion, "OffsetStartDefinition", type("Offset", (), {
+            "create": staticmethod(_start_offset_definition)}), raising=False)
+        mgr = FakeUnitsManager(valid=("1 mm",), value=0.1, dimensioned=("1 mm",))
+        _with_units_mgr(mgr)
+        out = _payload(ex.handler(sketch_name="S", distance=10, units="mm", start_offset="1 mm"))
+        assert out["start_offset"] == pytest.approx(1.0)
+        assert ef.added is True
+
+    def test_start_offset_and_two_wall_sides_reach_the_native_input(self, monkeypatch):
+        import adsk.fusion
+        ef = _install([_sketch("S")])
+        _install_start_offset_casts(monkeypatch)
+        monkeypatch.setattr(adsk.fusion, "OffsetStartDefinition", type("Offset", (), {
+            "create": staticmethod(_start_offset_definition)}), raising=False)
+        monkeypatch.setattr(adsk.fusion, "ThinExtrudeWallLocation",
+                            type("Wall", (), {"Center": 0, "Side1": 1, "Side2": 2}), raising=False)
+        out = _payload(ex.handler(sketch_name="S", extent="two_side", distance=10, distance2=5,
+                                  start_offset=2, wall_thickness=1, wall_side="center",
+                                  wall_thickness_two=2, wall_side_two="side_two"))
+        assert ef.last_input.startExtent.objectType.endswith("OffsetStartDefinition")
+        wall_one, thickness_one, wall_two, thickness_two = ef.last_input.thin
+        assert (wall_one, wall_two) == (0, 2)
+        assert thickness_one[1] == pytest.approx(0.1)
+        assert thickness_two[1] == pytest.approx(0.2)
+        assert "unverified" not in out
+
+    def test_thin_wall_readback_mismatch_is_reported(self, monkeypatch):
+        import adsk.fusion
+        ef = _install([_sketch("S")])
+        monkeypatch.setattr(adsk.fusion, "ThinExtrudeWallLocation",
+                            types.SimpleNamespace(Center=0, Side1=1, Side2=2), raising=False)
+        ef.add = lambda inp: types.SimpleNamespace(
+            name="Extrude1", isThinExtrude=True,
+            thinExtrudeWallLocationOne=0,
+            thinExtrudeWallThicknessOne=types.SimpleNamespace(value=0.25))
+        result = ex.handler(sketch_name="S", distance=10, wall_thickness=1, wall_side="center")
+        assert result["isError"] is True and "thin-wall thickness reads" in result["message"]
+
+    @pytest.mark.parametrize("field, value", [
+        ("wall_thickness", None), ("wall_thickness", float("nan")),
+        ("wall_thickness", float("inf")), ("wall_thickness_two", None),
+        ("wall_thickness_two", float("nan")), ("wall_thickness_two", float("inf")),
+    ])
+    def test_invalid_wall_thickness_expression_refuses_before_add(self, monkeypatch, field, value):
+        ef = _install([_sketch("S")])
+        original = ex._inputs.length_value_input
+
+        def length_value_input(raw, unit_scale, design, name):
+            if name == field:
+                return object(), value, None
+            return original(raw, unit_scale, design, name)
+
+        monkeypatch.setattr(ex._inputs, "length_value_input", length_value_input)
+        kwargs = {"wall_thickness": 1, "wall_side": "center"}
+        if field == "wall_thickness_two":
+            kwargs.update(extent="two_side", distance2=5,
+                          wall_thickness_two=2, wall_side_two="side_two")
+        result = ex.handler(sketch_name="S", distance=10, **kwargs)
+        assert result["isError"] is True
+        assert field in result["message"] and "finite positive length" in result["message"]
+        assert ef.added is False
+
+    def test_ignored_start_extent_assignment_is_refused_before_add(self, monkeypatch):
+        import adsk.fusion
+        ef = _install([_sketch("S")])
+        _install_start_offset_casts(monkeypatch)
+        monkeypatch.setattr(adsk.fusion, "OffsetStartDefinition", type("Offset", (), {
+            "create": staticmethod(_start_offset_definition)}), raising=False)
+
+        class IgnoringInput(FakeExtrudeInput):
+            @property
+            def startExtent(self):
+                return None
+
+            @startExtent.setter
+            def startExtent(self, value):
+                pass
+
+        ef.createInput = lambda profile, operation: IgnoringInput(profile, operation)
+        res = ex.handler(sketch_name="S", distance=10, start_offset=2)
+        assert res["isError"] is True and "did not retain" in res["message"]
+        assert ef.added is False
+
+    def test_landed_start_offset_parameter_mismatch_is_reported(self, monkeypatch):
+        import adsk.fusion
+        ef = _install([_sketch("S")])
+        _install_start_offset_casts(monkeypatch)
+        monkeypatch.setattr(adsk.fusion, "OffsetStartDefinition", type("Offset", (), {
+            "create": staticmethod(_start_offset_definition)}), raising=False)
+        add = ef.add
+
+        def add_with_wrong_landed_offset(inp):
+            feature = add(inp)
+            feature.startExtent.offset = FakeModelParameter(value=0.25)
+            return feature
+
+        ef.add = add_with_wrong_landed_offset
+        result = ex.handler(sketch_name="S", distance=10, units="mm", start_offset=2)
+        assert result["isError"] is True
+        assert "start offset read 0.25 cm, expected 0.2 cm" in result["message"]
+        assert ef.added is True
 
     def test_rejects_symmetric(self):
-        _install([FakeSketch("S")])
+        _install([_sketch("S")])
         res = ex.handler(sketch_name="S", extent="two_side", distance=10, distance2=5, symmetric=True)
         assert res["isError"] is True and "symmetric" in res["message"]
 
     def test_needs_both_distances_nonzero(self):
-        _install([FakeSketch("S")])
+        _install([_sketch("S")])
         res = ex.handler(sketch_name="S", extent="two_side", distance=10, distance2=0)
         assert res["isError"] is True and "non-zero" in res["message"]
 
-    def test_setTwoSidesDistanceExtent_false_is_reported(self):
-        ef = _install([FakeSketch("S")])
+    def test_refused_two_side_distances_are_reported_and_nothing_is_added(self):
+        ef = _install([_sketch("S")])
         ef.next_result = False
         res = ex.handler(sketch_name="S", extent="two_side", distance=10, distance2=5)
         assert res["isError"] is True
-        assert "setTwoSidesDistanceExtent returned false" in res["message"]
+        assert "two-sided extents (setTwoSidesExtent returned false)" in res["message"]
+        assert ef.added is False
+
+    def test_a_two_side_request_that_evaluates_to_no_number_is_disclosed(self):
+        # A side with nothing to judge it against is named in the note, never passed as verified.
+        ef = _install([_sketch("S")])
+        _with_units_mgr(types.SimpleNamespace(
+            evaluateExpression=lambda expr, units=None: "eleven", defaultLengthUnits="mm"))
+        out = _payload(ex.handler(sketch_name="S", extent="two_side", distance="StockZ/2",
+                                  distance2=10, units="mm"))
+        assert "Side-one distance was not depth-verified" in out["note"]
+        assert "answered no number" in out["note"]
 
 
 # ── parameter-expression distance (createByString) + the model-parameter linkage read-back ──────────
@@ -667,18 +1712,9 @@ class TestTwoSide:
 # unresolvable one is refused BY NAME. And every extrude NAMES the model parameters (dNN) it created so
 # the param_set retarget path is discoverable without fishing through param_get.
 
-class _FakeUnitsMgr:
-    """A units engine whose evaluateExpression only resolves a known set - a bad reference RAISES (the
-    live FusionUnitsManager errors on an unresolvable/dimension-incompatible expression)."""
-    defaultLengthUnits = "mm"
-
-    def __init__(self, valid=("25 mm", "StockZ/2", "TestLen * 2")):
-        self._valid = set(valid)
-
-    def evaluateExpression(self, expr, units=None):
-        if expr not in self._valid:
-            raise RuntimeError(f"unresolved parameter in '{expr}'")
-        return 2.5
+def _units_mgr(valid=("25 mm", "StockZ/2", "TestLen * 2")):
+    """A units engine resolving only `valid`, each expression carrying its own length unit."""
+    return FakeUnitsManager(valid=valid, dimensioned=valid)
 
 
 class _MP:
@@ -704,58 +1740,57 @@ class _ParamFeature(FakeFeature):
 
 def _with_units_mgr(mgr=None):
     """Attach a fake units engine to the installed design so string expressions can evaluate."""
-    ex.app.activeProduct.unitsManager = mgr or _FakeUnitsMgr()
+    ex.app.activeProduct.unitsManager = mgr or _units_mgr()
 
 
 class TestExpressionDistance:
     def test_string_expression_uses_createByString_not_scaled_real(self):
-        ef = _install([FakeSketch("S")])
+        ef = _install([_sketch("S")])
         _with_units_mgr()
         out = _payload(ex.handler(sketch_name="S", distance="25 mm", units="mm"))
-        sym, dist = ef.last_input.distance_extent
+        dist = _blind_distance(ef)
         assert dist == ("str", "25 mm")        # createByString - NOT a scaled createByReal
         assert out["distance"] == "25 mm"      # echoed as the expression, not a rounded number
 
     def test_expression_references_a_parameter(self):
-        ef = _install([FakeSketch("S")])
+        ef = _install([_sketch("S")])
         _with_units_mgr()
         _payload(ex.handler(sketch_name="S", distance="StockZ/2"))
-        _sym, dist = ef.last_input.distance_extent
-        assert dist == ("str", "StockZ/2")
+        assert _blind_distance(ef) == ("str", "StockZ/2")
 
     def test_numeric_string_is_a_literal_scaled_via_createByReal(self):
         # a PLAIN numeric string is a literal, not an expression - it still scales through createByReal.
-        ef = _install([FakeSketch("S")])
+        ef = _install([_sketch("S")])
         out = _payload(ex.handler(sketch_name="S", distance="6", units="mm"))
-        _sym, dist = ef.last_input.distance_extent
+        dist = _blind_distance(ef)
         assert dist[0] == "real" and abs(dist[1] - 0.6) < 1e-9   # "6" mm -> 0.6 cm, the literal path
         assert out["distance"] == 6.0
 
     def test_unresolvable_expression_refused_by_name(self):
-        _install([FakeSketch("S")])
+        _install([_sketch("S")])
         _with_units_mgr()                       # only the known set evaluates; this one does not
         res = ex.handler(sketch_name="S", distance="NoSuchParam * 2")
         assert res["isError"] is True
         assert "NoSuchParam * 2" in res["message"]
 
     def test_two_side_accepts_expression_per_side(self):
-        ef = _install([FakeSketch("S")])
-        _with_units_mgr(_FakeUnitsMgr(valid=("StockZ/2", "10 mm")))
+        ef = _install([_sketch("S")])
+        _with_units_mgr(_units_mgr(valid=("StockZ/2", "10 mm")))
         _payload(ex.handler(sketch_name="S", extent="two_side", distance="StockZ/2", distance2="10 mm"))
-        d1, d2 = ef.last_input.two_sides_distance
-        assert d1 == ("str", "StockZ/2") and d2 == ("str", "10 mm")
+        one, two, _taper_one, _taper_two = ef.last_input.two_sides_extent
+        assert one.distance.value == ("str", "StockZ/2") and two.distance.value == ("str", "10 mm")
 
 
 class TestModelParameterLinkage:
     def test_names_the_distance_and_taper_model_parameters(self):
-        ef = _install([FakeSketch("S")])
+        ef = _install([_sketch("S")])
         ef.add = lambda inp: _ParamFeature(is_solid=getattr(inp, "isSolid", True))
         out = _payload(ex.handler(sketch_name="S", distance=5))
         assert out["model_parameters"]["distance"] == "d1"
         assert out["model_parameters"]["taper"] == "d2"
 
     def test_two_side_names_both_side_parameters(self):
-        ef = _install([FakeSketch("S")])
+        ef = _install([_sketch("S")])
         ef.add = lambda inp: _ParamFeature(dist="d1", taper="d2", dist2="d3", taper2="d4",
                                            is_solid=getattr(inp, "isSolid", True))
         out = _payload(ex.handler(sketch_name="S", extent="two_side", distance=10, distance2=5))
@@ -763,7 +1798,7 @@ class TestModelParameterLinkage:
         assert out["model_parameters"]["distance2"] == "d3"
 
     def test_note_advertises_the_model_parameters(self):
-        ef = _install([FakeSketch("S")])
+        ef = _install([_sketch("S")])
         ef.add = lambda inp: _ParamFeature(is_solid=getattr(inp, "isSolid", True))
         out = _payload(ex.handler(sketch_name="S", distance=5))
         assert "model_parameters" in out["note"] and "param_set" in out["note"]
@@ -771,9 +1806,259 @@ class TestModelParameterLinkage:
     def test_absent_when_no_distance_parameter_exists(self):
         # a plain fake feature (no extentOne/taper params, e.g. a through_all/to_face extent) -> the key
         # is simply omitted, never a null or a crash.
-        ef = _install([FakeSketch("S")])
+        ef = _install([_sketch("S")])
         out = _payload(ex.handler(sketch_name="S", distance=5))   # add() returns a bare FakeFeature
         assert "model_parameters" not in out
+
+
+class TestDistanceReadBack:
+    """The depth the created feature REPORTS, against the number the units engine evaluated the
+    request to. A feature that lands at the wrong depth is returned as success by the API, so the
+    extent's own distance ModelParameter is the only thing that can contradict it - and because the
+    feature HAS landed, a mismatch names both values and says what remains in the timeline."""
+
+    def _feature(self, value_cm, name="Extrude1"):
+        """A created extrude whose first side reports `value_cm` on its distance ModelParameter."""
+        f = FakeFeature(name=name)
+        f.extentOne = types.SimpleNamespace(
+            distance=types.SimpleNamespace(name="d1", value=value_cm))
+        return f
+
+    def _two_side_feature(self, one_cm, two_cm, name="Extrude1"):
+        """A created two-sided extrude: side one on extentOne, side two on extentTwo, each with its
+        own distance ModelParameter - the shape a two-sided distance extent lands in (measured)."""
+        f = self._feature(one_cm, name)
+        f.hasTwoExtents = True
+        f.extentTwo = types.SimpleNamespace(
+            distance=types.SimpleNamespace(name="d2", value=two_cm))
+        return f
+
+    def test_a_matching_read_back_passes_silently(self):
+        ef = _install([_sketch("S")])
+        ef.add = lambda inp: self._feature(2.5)            # 25 mm -> 2.5 cm
+        out = _payload(ex.handler(sketch_name="S", distance=25, units="mm"))
+        assert out["extruded"] is True and out["distance"] == 25.0
+
+    def test_mixed_side_extent_compares_side_two_to_extent_two(self, monkeypatch):
+        ef = _install([_sketch("S")])
+        stop = BRepFace(None)
+        retained = self._two_side_feature(3.0, 0.5)
+        retained.extentOne.entity = stop
+        ef.add = lambda inp: retained
+        monkeypatch.setattr(ex, "_to_entity_extent", lambda *args: (
+            types.SimpleNamespace(entity=stop), stop, None))
+        out = _payload(ex.handler(sketch_name="S", extent="two_side", extent_one="to_face",
+                                  extent_two="distance", to_object="F", distance2=5, units="mm"))
+        assert out["extruded"] is True
+
+    def test_a_mismatched_read_back_errors_naming_both_values(self):
+        ef = _install([_sketch("S")])
+        ef.add = lambda inp: self._feature(1.25)           # asked 25 mm, landed 12.5 mm
+        res = ex.handler(sketch_name="S", distance=25, units="mm")
+        assert res["isError"] is True
+        msg = res["message"]
+        assert "12.5 mm" in msg and "25.0 mm" in msg
+        assert "Extrude1" in msg and "REMAINS in the timeline" in msg
+
+    def test_the_sign_is_part_of_the_comparison(self):
+        # A negative 'distance' reverses the extrude and the parameter keeps that sign, so a feature
+        # reading +2.5 cm for a requested -25 mm went the other way - a magnitude-only compare would
+        # pass it.
+        ef = _install([_sketch("S")])
+        ef.add = lambda inp: self._feature(2.5)
+        res = ex.handler(sketch_name="S", distance=-25, units="mm")
+        assert res["isError"] is True and "-25.0 mm" in res["message"]
+
+    def test_a_matching_negative_read_back_passes(self):
+        ef = _install([_sketch("S")])
+        ef.add = lambda inp: self._feature(-2.5)
+        out = _payload(ex.handler(sketch_name="S", distance=-25, units="mm"))
+        assert out["extruded"] is True
+
+    def test_an_expression_is_compared_against_what_it_evaluates_to(self):
+        ef = _install([_sketch("S")])
+        _with_units_mgr()                                  # a known expression evaluates to 2.5 cm
+        ef.add = lambda inp: self._feature(1.25)
+        res = ex.handler(sketch_name="S", distance="StockZ/2", units="mm")
+        assert res["isError"] is True
+        msg = res["message"]
+        assert "StockZ/2" in msg and "12.5 mm" in msg and "25.0 mm" in msg
+
+    def test_a_matching_expression_read_back_passes(self):
+        ef = _install([_sketch("S")])
+        _with_units_mgr()
+        ef.add = lambda inp: self._feature(2.5)
+        out = _payload(ex.handler(sketch_name="S", distance="StockZ/2", units="mm"))
+        assert out["distance"] == "StockZ/2"
+
+    def test_an_evaluation_that_answers_no_number_withholds_the_compare(self):
+        # The units engine answered something that is not a number, so nothing here can judge the
+        # feature's depth - treating that as zero would refuse an extrude that landed correctly.
+        ef = _install([_sketch("S")])
+        _with_units_mgr(types.SimpleNamespace(
+            evaluateExpression=lambda expr, units=None: "eleven", defaultLengthUnits="mm"))
+        ef.add = lambda inp: self._feature(2.5)
+        out = _payload(ex.handler(sketch_name="S", distance="StockZ/2", units="mm"))
+        assert out["extruded"] is True
+
+    def test_a_feature_reporting_no_distance_number_withholds_the_compare(self):
+        _install([_sketch("S")])                        # add() returns a bare FakeFeature
+        out = _payload(ex.handler(sketch_name="S", distance=25, units="mm"))
+        assert out["extruded"] is True
+
+    def test_a_through_all_extent_is_never_distance_compared(self):
+        # through_all carries no depth - 'distance' is only a direction sign there - so comparing it
+        # against one would refuse every through-all extrude.
+        ef = _install([_sketch("S")])
+        ef.add = lambda inp: self._feature(2.5)
+        out = _payload(ex.handler(sketch_name="S", distance=-25, units="mm", extent="through_all"))
+        assert out["extruded"] is True and out["extent"] == "through_all"
+
+    def test_a_two_side_extent_is_compared_side_by_side(self):
+        # A two-sided extrude splits its request across TWO extent definitions - side one on
+        # extentOne, side two on extentTwo, each reporting the magnitude ITS side was asked for
+        # (measured). So each side is judged against its OWN request: 25/10 mm reads 2.5/1.0 cm.
+        ef = _install([_sketch("S")])
+        ef.add = lambda inp: self._two_side_feature(2.5, 1.0)
+        out = _payload(ex.handler(sketch_name="S", extent="two_side", distance=25, distance2=10,
+                                  units="mm"))
+        assert out["extruded"] is True and out["extent"] == "two_side"
+
+    def test_side_one_reading_the_other_sides_number_errors(self):
+        # the swap the measurement rules out: extentOne reporting side TWO's depth. Comparing only
+        # against 'distance' as a whole, or exempting two_side, passes this.
+        ef = _install([_sketch("S")])
+        ef.add = lambda inp: self._two_side_feature(1.0, 2.5)
+        res = ex.handler(sketch_name="S", extent="two_side", distance=25, distance2=10, units="mm")
+        assert res["isError"] is True
+        msg = res["message"]
+        assert "side-one distance" in msg and "10.0 mm" in msg and "25.0 mm" in msg
+        assert "Extrude1" in msg and "REMAINS in the timeline" in msg
+
+    def test_side_two_is_compared_against_distance2_not_distance(self):
+        # side one lands correctly and side two does not - a compare that read both sides against
+        # 'distance' would pass side one and mis-name what side two was asked for
+        ef = _install([_sketch("S")])
+        ef.add = lambda inp: self._two_side_feature(2.5, 0.4)
+        res = ex.handler(sketch_name="S", extent="two_side", distance=25, distance2=10, units="mm")
+        assert res["isError"] is True
+        msg = res["message"]
+        assert "side-two distance" in msg and "4.0 mm" in msg and "10.0 mm" in msg
+
+    def test_a_two_side_feature_reporting_no_second_number_withholds_that_side(self):
+        # extentTwo absent (a bare fake feature carries only extentOne): the second side has nothing
+        # to judge, and treating that as zero would refuse an extrude that landed correctly
+        ef = _install([_sketch("S")])
+        ef.add = lambda inp: self._feature(2.5)
+        out = _payload(ex.handler(sketch_name="S", extent="two_side", distance=25, distance2=10,
+                                  units="mm"))
+        assert out["extruded"] is True
+        assert "Side-two distance was not depth-verified" in out["note"]
+        assert "reported no depth number" in out["note"]
+
+    def test_a_negative_two_side_request_is_left_uncompared(self):
+        # the measurement covers POSITIVE two-sided requests; what either parameter stores for a
+        # NEGATIVE one is not measured, so the side is not judged against an assumed convention.
+        # The feature here reports a POSITIVE magnitude for a negative request - the very thing an
+        # unmeasured convention would have to guess about.
+        ef = _install([_sketch("S")])
+        ef.add = lambda inp: self._two_side_feature(2.5, 1.0)
+        out = _payload(ex.handler(sketch_name="S", extent="two_side", distance=25, distance2=-10,
+                                  units="mm"))
+        assert out["extruded"] is True and out["distance2"] == -10.0
+
+    def test_a_skipped_side_is_disclosed_rather_than_reported_as_verified(self):
+        # a success that skipped a depth compare must not be byte-indistinguishable from one that
+        # PASSED it - every other success in this payload means the depth read back matched
+        ef = _install([_sketch("S")])
+        ef.add = lambda inp: self._two_side_feature(2.5, 1.0)
+        out = _payload(ex.handler(sketch_name="S", extent="two_side", distance=25, distance2=-10,
+                                  units="mm"))
+        assert "Side-two distance was not depth-verified" in out["note"]
+        assert "NEGATIVE two-sided request" in out["note"]
+        # side one WAS judged, so it is not disclosed as unverified
+        assert "Side-one distance was not depth-verified" not in out["note"]
+
+    def test_a_verified_two_side_extrude_discloses_nothing(self):
+        # the other side of the same boundary: both sides judged and matching means the note carries
+        # no unverified clause at all, so the clause reads as a real signal
+        ef = _install([_sketch("S")])
+        ef.add = lambda inp: self._two_side_feature(2.5, 1.0)
+        out = _payload(ex.handler(sketch_name="S", extent="two_side", distance=25, distance2=10,
+                                  units="mm"))
+        assert "not depth-verified" not in out["note"]
+
+    def test_an_unevaluable_blind_distance_is_disclosed_too(self):
+        # the SAME mechanism covers the single-sided compare: an evaluation that answered no number
+        # withheld the verdict, and that silence is disclosed rather than passed off as verified
+        ef = _install([_sketch("S")])
+        _with_units_mgr(types.SimpleNamespace(
+            evaluateExpression=lambda expr, units=None: "eleven", defaultLengthUnits="mm"))
+        ef.add = lambda inp: self._feature(2.5)
+        out = _payload(ex.handler(sketch_name="S", distance="StockZ/2", units="mm"))
+        assert "Distance was not depth-verified" in out["note"]
+        assert "answered no number" in out["note"]
+
+    def test_a_two_side_expression_side_names_itself_in_the_refusal(self):
+        ef = _install([_sketch("S")])
+        _with_units_mgr()                                  # a known expression evaluates to 2.5 cm
+        ef.add = lambda inp: self._two_side_feature(1.25, 1.0)
+        res = ex.handler(sketch_name="S", extent="two_side", distance="StockZ/2", distance2=10,
+                         units="mm")
+        assert res["isError"] is True
+        msg = res["message"]
+        assert "StockZ/2" in msg and "side-one distance" in msg and "12.5 mm" in msg
+
+    def test_side_two_quotes_its_OWN_expression_not_side_ones(self):
+        # Each side's refusal carries the raw request of THAT side: side one is a plain literal here
+        # and side two the expression, so a compare that reused side one's raw would drop the
+        # expression clause entirely and leave the caller with no idea which input to fix.
+        ef = _install([_sketch("S")])
+        _with_units_mgr()                                  # 'StockZ/2' evaluates to 2.5 cm
+        ef.add = lambda inp: self._two_side_feature(2.5, 1.0)   # side one ok, side two landed 10 mm
+        res = ex.handler(sketch_name="S", extent="two_side", distance=25, distance2="StockZ/2",
+                         units="mm")
+        assert res["isError"] is True
+        msg = res["message"]
+        assert "side-two distance" in msg and "StockZ/2" in msg
+        assert "10.0 mm" in msg and "25.0 mm" in msg
+
+    def test_a_two_side_difference_at_the_tolerance_passes_and_one_past_it_errors(self):
+        # the same 1e-6 cm band as the single-sided compare, on the SECOND side's own comparison
+        for got_cm, is_error in ((2e-6, False), (3e-6, True)):
+            ef = _install([_sketch("S")])
+            ef.add = lambda inp, v=got_cm: self._two_side_feature(1.0, v)
+            res = ex.handler(sketch_name="S", extent="two_side", distance=1, distance2=1e-6,
+                             units="cm")
+            assert res["isError"] is is_error, got_cm
+
+    def test_a_symmetric_extent_is_compared_against_the_per_side_request(self):
+        # A symmetric extent reports the per-SIDE number that was requested, so 25 mm each side
+        # reads 2.5 cm - the request round-trips and the extrude passes.
+        ef = _install([_sketch("S")])
+        ef.add = lambda inp: self._feature(2.5)
+        out = _payload(ex.handler(sketch_name="S", distance=25, units="mm", symmetric=True))
+        assert out["extruded"] is True and out["symmetric"] is True
+
+    def test_a_symmetric_extent_reading_the_full_length_errors_naming_both_values(self):
+        # 5.0 cm for a 25 mm per-side request is the whole length, not the side - a depth that
+        # disagrees with the request, and exempting symmetric from the compare would pass it.
+        ef = _install([_sketch("S")])
+        ef.add = lambda inp: self._feature(5.0)
+        res = ex.handler(sketch_name="S", distance=25, units="mm", symmetric=True)
+        assert res["isError"] is True
+        msg = res["message"]
+        assert "50.0 mm" in msg and "25.0 mm" in msg
+        assert "Extrude1" in msg and "REMAINS in the timeline" in msg
+
+    def test_a_difference_at_the_tolerance_passes_and_one_past_it_errors(self):
+        # The exact boundary of the 1e-6 cm band. 2e-6 - 1e-6 is EXACT in binary floating point, so
+        # the equal case really sits on the boundary rather than rounding under it.
+        for got_cm, is_error in ((2e-6, False), (3e-6, True)):
+            ef = _install([_sketch("S")])
+            ef.add = lambda inp, v=got_cm: self._feature(v)
+            res = ex.handler(sketch_name="S", distance=1e-6, units="cm")
+            assert res["isError"] is is_error, got_cm
 
 
 # ── cross-component cut read-back: the footgun warning + the honest 'component' field ──────────────
@@ -782,73 +2067,34 @@ class TestModelParameterLinkage:
 # result body (confirmed live), so a design-wide pre/post volume snapshot is what reveals which bodies,
 # and whose components, actually lost material: it powers both the warning and the 'component' field.
 
-class _VolBody:
-    """A solid body whose volume a fake cut mutates - the read-back the snapshot diffs."""
-    def __init__(self, name, volume, is_solid=True):
-        self.name = name
-        self.volume = volume
-        self.isSolid = is_solid
-        self.entityToken = name
-
-
-class _MultiComp:
-    def __init__(self, name, bodies=(), sketches=(), ef=None):
-        self.name = name
-        self.bRepBodies = _NamedCollection(list(bodies))
-        self.sketches = FakeSketches(list(sketches))
-        if ef is not None:
-            self.features = type("F", (), {"extrudeFeatures": ef})()
-
-
-class _MultiDesign:
-    def __init__(self, comps, active):
-        self._comps = list(comps)
-        self.rootComponent = comps[0]
-        self.activeComponent = active
-
-    @property
-    def allComponents(self):
-        return _NamedCollection(self._comps)
-
-
-def _install_multi(bodyA_after, bodyB_after):
+def _install_multi(bodyA_after, bodyB_after, feature_owner="A"):
     """A design with two co-located components: the sketch lives in CompA (bodyA); CompB (bodyB) is a
     separate part sharing space. The fake cut sets each body's post-volume, so the snapshot read-back
-    sees exactly which bodies lost material. Returns (bodyA, bodyB)."""
+    sees which bodies lost material. `feature_owner` ('A' or 'B') is the component the FEATURE'S OWN
+    parentComponent reads as - 'B' is the cross-component shape. Returns (bodyA, bodyB)."""
     ef = FakeExtrudeFeatures()
-    bodyA, bodyB = _VolBody("BodyA", 48.0), _VolBody("BodyB", 48.0)
-    sk = FakeSketch("S")
-    compA = _MultiComp("CompA", bodies=[bodyA], sketches=[sk], ef=ef)
-    compB = _MultiComp("CompB", bodies=[bodyB])
-    root = _MultiComp("Root")
+    bodyA = BRepBody("BodyA", volume=48.0, entity_token="BodyA")
+    bodyB = BRepBody("BodyB", volume=48.0, entity_token="BodyB")
+    sk = _sketch("S")
+    compA = _component("CompA", sketches=[sk], bodies=[bodyA], ef=ef)
+    compB = _component("CompB", bodies=[bodyB])
+    root = _component("Root")
     sk.parentComponent = compA
-    design = _MultiDesign([root, compA, compB], active=compA)
+    design = make_design(comp=root, all_components=[root, compA, compB])
+    design.activeComponent = compA
+    owners = {"A": compA, "B": compB}
 
     def _add(inp):
         bodyA.volume, bodyB.volume = bodyA_after, bodyB_after
         f = FakeFeature()
-        f.parentComponent = compA
+        f.parentComponent = owners[feature_owner]
         return f
     ef.add = _add
 
-    ex.app = type("A", (), {"activeProduct": design})()
-    ex._common.app = ex.app
-    import adsk.fusion, adsk.core
-    adsk.fusion.Design.cast = lambda x: x if isinstance(x, _MultiDesign) else None
-    adsk.fusion.BRepBody = _VolBody                      # so a target_bodies name resolves via BodyRef
-    ex._inputs._common.design = lambda: design           # the dual-seam trap (tests/CLAUDE.md)
-    ex._inputs._common.target_component = lambda _d=None: compA
-    fo = adsk.fusion.FeatureOperations
-    for n in ("NewBodyFeatureOperation", "JoinFeatureOperation",
-              "CutFeatureOperation", "IntersectFeatureOperation"):
-        setattr(fo, n, n)
-    adsk.core.ValueInput.createByReal = staticmethod(lambda v: ("real", v))
-    adsk.core.ValueInput.createByString = staticmethod(lambda s: ("str", s))
-
-    class _OC:
-        def __init__(self): self.items = []
-        def add(self, x): self.items.append(x)
-    adsk.core.ObjectCollection.create = staticmethod(_OC)
+    install(ex, design)
+    _wire_adsk()
+    import adsk.fusion
+    adsk.fusion.BRepBody = BRepBody                      # so a target_bodies name resolves via BodyRef
     return bodyA, bodyB
 
 
@@ -872,7 +2118,7 @@ class TestAffectedBodies:
 
 class TestCrossComponentCut:
     def test_unscoped_cut_bleeding_into_other_component_warns(self):
-        # ITEM 1: cut with no target_bodies removes material from BOTH CompA (sketch owner) and CompB.
+        # Case: unscoped cut, both components visible - material leaves BOTH CompA (sketch owner) and CompB.
         _install_multi(bodyA_after=45.6, bodyB_after=45.6)
         out = _payload(ex.handler(sketch_name="S", distance=5, operation="cut"))
         assert out["cut_touched_other_components"] == ["CompB"]
@@ -886,12 +2132,14 @@ class TestCrossComponentCut:
         assert "hide the bodies that must be spared" in note
         assert "a named body is cut even if hidden" in note
 
-    def test_component_field_names_where_material_landed_not_sketch_owner(self):
-        # ITEM 2: the cut removes material ONLY from CompB, though the sketch lives in CompA. The
-        # 'component' field must name CompB (where it landed), not the sketch's owning component.
-        _install_multi(bodyA_after=48.0, bodyB_after=45.6)   # CompA untouched
+    def test_component_names_the_features_own_parent_not_the_sketch_owner(self):
+        # THE BITE: 'component' names the FEATURE's own parent, never a volume-loss guess or the
+        # sketch's owner - a cross-component cut can land the feature outside the sketch's own
+        # component, and 'sketch_component' discloses the sketch's owner beside it when they differ.
+        _install_multi(bodyA_after=48.0, bodyB_after=45.6, feature_owner="B")
         out = _payload(ex.handler(sketch_name="S", distance=5, operation="cut"))
         assert out["component"] == "CompB"
+        assert out["sketch_component"] == "CompA"
         assert out["cut_touched_other_components"] == ["CompB"]
 
     def test_same_component_cut_gets_no_warning(self):
@@ -926,25 +2174,436 @@ class TestCrossComponentCut:
 
     def test_scoped_cut_to_other_component_body_lands_there_no_warning(self):
         # Probe (c) at the mock level: target_bodies explicitly names the OTHER component's body, so
-        # the cut lands on CompB alone (CompA, unnamed, is spared). scoped_to suppresses the warning
-        # and 'component' names where the material actually left - CompB, not the sketch's own CompA.
+        # the cut lands on CompB alone (CompA, unnamed, is spared). scoped_to suppresses the warning;
+        # 'component' names the feature's own parent (the fixture's default: CompA, same as the
+        # sketch), so no 'sketch_component' is published.
         _install_multi(bodyA_after=48.0, bodyB_after=45.6)   # only CompB (the named body) loses material
         out = _payload(ex.handler(sketch_name="S", distance=5, operation="cut", target_bodies="CompB"))
         assert out["scoped_to_bodies"] == ["BodyB"]
-        assert out["component"] == "CompB"
+        assert out["component"] == "CompA"
+        assert "sketch_component" not in out
         assert "cut_touched_other_components" not in out
         assert "WARNING" not in out["note"]
 
 
-# ── through_all direction teaching (item 3, PLATFORM behavior) ──────────────────────────────────────
+# ── no-target-body direction teaching (PLATFORM behavior) ────────────────────────────────────────
 # A sketch ON a body's face has its normal pointing AWAY from the material, so through_all's default
 # (and symmetric) direction hits pure air and Fusion raises 'body not found to extrude through'. The
 # direction MAPPING is correct - a negative 'distance' cuts into the body - so the error TEACHES the
 # flip at the failure moment.
 
-class TestThroughAllDirectionTeaching:
+class TestBodySplitDisconnection:
+    """A cut/intersect that DISCONNECTS the target leaves it in several pieces. The extruded profile
+    removes no bodies, so a NET increase in the design-wide solid count is split-off pieces - warned,
+    naming the pieces, so a later op does not silently target the wrong one."""
+
+    def test_cut_that_disconnects_target_warns(self):
+        ef = _install([_sketch("S")])
+        root = ex.app.activeProduct.rootComponent
+        bar = BRepBody("Bar", volume=100.0)
+        root.bRepBodies = _NamedCollection([bar])
+        piece2 = BRepBody("Bar1", volume=40.0)
+
+        def _add(inp):
+            root.bRepBodies._items.append(piece2)     # the cut disconnected the bar into a 2nd body
+            f = FakeFeature()
+            f.bodies = type("BB", (), {"count": 2, "item": staticmethod(lambda i: [bar, piece2][i])})()
+            return f
+        ef.add = _add
+        out = _payload(ex.handler(sketch_name="S", operation="cut", distance=-5))
+        assert out["body_split"] == ["Bar", "Bar1"]
+        assert "DISCONNECTED" in out["note"]
+
+    def test_blind_cut_that_does_not_disconnect_no_warning(self):
+        # a cut that removes material without splitting leaves the solid count unchanged -> no warning.
+        ef = _install([_sketch("S")])
+        root = ex.app.activeProduct.rootComponent
+        root.bRepBodies = _NamedCollection([BRepBody("Bar", volume=100.0)])
+        out = _payload(ex.handler(sketch_name="S", operation="cut", distance=-5))
+        assert "body_split" not in out
+
+    def test_new_operation_never_flagged_as_split(self):
+        # a 'new' extrude makes a body by design - the split warning is scoped to cut/intersect.
+        ef = _install([_sketch("S")])
+        root = ex.app.activeProduct.rootComponent
+        root.bRepBodies = _NamedCollection([BRepBody("Bar", volume=100.0)])
+        out = _payload(ex.handler(sketch_name="S", distance=5))   # operation defaults 'new'
+        assert "body_split" not in out
+
+
+# ── the compute-failed feature and the scoped-cut no-op (the false-ok pair) ─────────────────────────
+# add() hands back a truthy feature object for a compute Fusion FAILED, and a cut scoped with
+# 'target_bodies' whose profile reaches none of them is exactly that case: measured live, the failure
+# read the WARNING health state carrying "No target body!Compute Failed" while no volume moved. Both
+# the health state and the design-wide effect evidence gate the result, and the inert feature is
+# rolled back with the timeline re-read as the proof.
+
+
+def _fail_feature(state="warning", message="No target body!Compute Failed", name="Extrude3",
+                  timeline=None, delete_ok=True):
+    """The feature object a FAILED compute hands back: healthState set to the warning/error member,
+    the message beside it, and a deleteMe whose success shows up as a SHRINKING timeline count (what
+    the rollback sentence is read back from) - or a decline that leaves the count where it was."""
+    import adsk.fusion
+    states = adsk.fusion.FeatureHealthStates
+    f = FakeFeature(name=name)
+    f.healthState = (states.WarningFeatureHealthState if state == "warning"
+                     else states.ErrorFeatureHealthState)
+    f.errorOrWarningMessage = message
+
+    def _delete():
+        if delete_ok and timeline is not None:
+            timeline.count -= 1
+        return delete_ok
+    f.deleteMe = _delete
+    return f
+
+
+def _install_scoped_cut(volume_after=48.0, feature=None, timeline_count=None):
+    """A two-component design (the sketch's CompA holds BodyA, CompB holds BodyB) whose cut leaves
+    BodyA at `volume_after`, with an optional replacement feature and timeline. Returns bodyA."""
+    bodyA, _bodyB = _install_multi(bodyA_after=volume_after, bodyB_after=48.0)
+    design = ex.app.activeProduct
+    if timeline_count is not None:
+        design.timeline = types.SimpleNamespace(count=timeline_count)
+    if feature is not None:
+        ef = design.activeComponent.features.extrudeFeatures
+        prior = ef.add
+
+        def _add(inp):
+            prior(inp)                      # keep the canned volume effect
+            return feature
+        ef.add = _add
+    return bodyA
+
+
+class TestComputeFailedFeature:
+    def test_a_compute_failed_extrude_is_an_error_not_an_ok_with_a_warning(self):
+        tl = types.SimpleNamespace(count=4)
+        _install_scoped_cut(feature=_fail_feature(timeline=tl), timeline_count=4)
+        ex.app.activeProduct.timeline = tl
+        res = ex.handler(sketch_name="S", distance=-20, operation="cut", target_bodies="BodyA")
+        assert res["isError"] is True
+        msg = res["message"]
+        assert "Extrude3" in msg and "FAILED compute" in msg
+        # the SHARED condensation: the sentence before Fusion's repeating 'Compute Failed' marker,
+        # never the raw blob (a prefix of which lands mid-word)
+        assert "No target body!" in msg and "Compute Failed" not in msg
+        assert "health state: warning" in msg          # the STATE, read - not the message text
+        assert "removed nothing" in msg                # backed by the volume/census evidence
+        assert "BodyA" in msg                          # the scoped body that was not reached
+        assert "rolled back" in msg and tl.count == 3  # the re-read, not deleteMe's own answer
+
+    def test_the_published_message_is_one_whole_condensed_sentence(self):
+        # Fusion's errorOrWarningMessage carries embedded NEWLINES and REPEATS its sentence, joined
+        # by the 'Compute Failed' marker plus the feature's own name. The shared reader keeps the
+        # first sentence with its whitespace collapsed; a local raw slice republishes the blob.
+        tl = types.SimpleNamespace(count=4)
+        blob = ("No target body!\n\nCheck the profile.Compute FailedExtrude3"
+                "No target body!Compute FailedExtrude3")
+        _install_scoped_cut(feature=_fail_feature(message=blob, timeline=tl), timeline_count=4)
+        ex.app.activeProduct.timeline = tl
+        res = ex.handler(sketch_name="S", distance=-20, operation="cut", target_bodies="BodyA")
+        assert res["isError"] is True
+        msg = res["message"]
+        assert "No target body! Check the profile." in msg
+        assert "Compute Failed" not in msg and "\n" not in msg
+
+    def test_the_error_health_state_is_caught_too(self):
+        tl = types.SimpleNamespace(count=2)
+        _install_scoped_cut(feature=_fail_feature(state="error", message="", timeline=tl))
+        ex.app.activeProduct.timeline = tl
+        res = ex.handler(sketch_name="S", distance=-20, operation="cut", target_bodies="BodyA")
+        assert res["isError"] is True
+        assert "health state: error" in res["message"]
+        assert "it reports no message" in res["message"]   # never a fabricated cause
+
+    def test_a_rollback_that_did_not_take_names_what_remains(self):
+        tl = types.SimpleNamespace(count=5)
+        _install_scoped_cut(feature=_fail_feature(timeline=tl, delete_ok=False))
+        ex.app.activeProduct.timeline = tl
+        res = ex.handler(sketch_name="S", distance=-20, operation="cut", target_bodies="BodyA")
+        assert res["isError"] is True
+        assert "REMAINS in the timeline" in res["message"]
+        assert "design_delete_feature" in res["message"]
+        assert tl.count == 5
+
+    def test_an_unreadable_timeline_never_claims_the_rollback_was_confirmed(self):
+        # No timeline to re-read (a direct-modelling design): the sentence says the rollback could
+        # not be confirmed instead of asserting the design is clean.
+        _install_scoped_cut(feature=_fail_feature())
+        res = ex.handler(sketch_name="S", distance=-20, operation="cut", target_bodies="BodyA")
+        assert res["isError"] is True
+        assert "could not be re-read to confirm" in res["message"]
+        assert "rolled back -" not in res["message"]
+
+    def test_a_failed_compute_that_DID_change_geometry_is_never_rolled_back(self):
+        # The rollback is only for a feature the evidence shows landed nothing. With material
+        # measurably gone, deleting the feature would delete a real effect - so the error states the
+        # effect and leaves the feature standing.
+        tl = types.SimpleNamespace(count=4)
+        _install_scoped_cut(volume_after=45.6, feature=_fail_feature(timeline=tl))
+        ex.app.activeProduct.timeline = tl
+        res = ex.handler(sketch_name="S", distance=-20, operation="cut", target_bodies="BodyA")
+        assert res["isError"] is True
+        msg = res["message"]
+        assert "Material DID change: BodyA in CompA (-2.4 cm3)" in msg
+        assert "LEFT in the timeline" in msg and "design_delete_feature" in msg
+        assert "rolled back -" not in msg and "removed nothing" not in msg
+        assert tl.count == 4                      # the feature is still there
+
+    def test_a_failed_compute_whose_only_evidence_is_the_census_keeps_the_feature(self):
+        # A body gone from the design while its held wrapper still reads the pre-cut volume: no
+        # affected row, but the census moved - an effect that is not ruled out, so no rollback.
+        tl = types.SimpleNamespace(count=4)
+        bodyA = _install_scoped_cut(feature=_fail_feature(timeline=tl))
+        ex.app.activeProduct.timeline = tl
+        compA = ex.app.activeProduct.activeComponent
+        ef = compA.features.extrudeFeatures
+        prior = ef.add
+
+        def _add(inp):
+            f = prior(inp)
+            compA.bRepBodies._items.remove(bodyA)
+            return f
+        ef.add = _add
+        res = ex.handler(sketch_name="S", distance=-20, operation="cut", target_bodies="BodyA")
+        assert res["isError"] is True
+        assert "solid body count changed by -1" in res["message"]
+        assert "LEFT in the timeline" in res["message"]
+        assert tl.count == 4
+
+    def test_a_failed_new_extrude_claims_no_effect_verdict_and_keeps_the_feature(self):
+        # operation='new' takes no volume snapshot, so nothing here can say whether a body landed:
+        # the refusal must neither claim a no-op nor delete work it did not measure.
+        tl = types.SimpleNamespace(count=2)
+        _install_scoped_cut(feature=_fail_feature(timeline=tl))
+        ex.app.activeProduct.timeline = tl
+        res = ex.handler(sketch_name="S", distance=20, operation="new")
+        assert res["isError"] is True
+        msg = res["message"]
+        assert "Extrude3" in msg and "FAILED compute" in msg
+        assert "NOT read for a 'new' extrude" in msg
+        assert "LEFT in the timeline" in msg
+        assert "removed nothing" not in msg and "rolled back -" not in msg
+        assert tl.count == 2
+
+    def test_the_timeline_items_state_is_read_past_a_healthy_feature(self):
+        # The failure was MEASURED on the timeline item, so a feature answering HEALTHY (or nothing)
+        # for itself must not turn that into a clean success.
+        import adsk.fusion
+        tl = types.SimpleNamespace(count=4)
+        item = _fail_feature(timeline=tl)
+        f = FakeFeature(name="Extrude3")
+        f.healthState = adsk.fusion.FeatureHealthStates.HealthyFeatureHealthState
+        f.timelineObject = item
+        f.deleteMe = item.deleteMe
+        _install_scoped_cut(feature=f)
+        ex.app.activeProduct.timeline = tl
+        res = ex.handler(sketch_name="S", distance=-20, operation="cut", target_bodies="BodyA")
+        assert res["isError"] is True
+        assert "health state: warning" in res["message"]
+        assert "No target body!" in res["message"] and "Compute Failed" not in res["message"]
+
+    def test_a_healthy_feature_passes_the_health_gate(self):
+        import adsk.fusion
+        f = FakeFeature()
+        f.healthState = adsk.fusion.FeatureHealthStates.HealthyFeatureHealthState
+        f.parentComponent = types.SimpleNamespace(name="CompA")
+        _install_scoped_cut(volume_after=45.6, feature=f)
+        out = _payload(ex.handler(sketch_name="S", distance=-20, operation="cut",
+                                  target_bodies="BodyA"))
+        assert out["extruded"] is True and out["component"] == "CompA"
+
+    def test_the_postcondition_never_counts_a_compute_failed_feature(self):
+        # features_verified comes from the FeatureHealthy postcondition, which runs only on an ok
+        # result - so the handler's own refusal is what keeps a failed feature out of the count.
+        tl = types.SimpleNamespace(count=4)
+        _install_scoped_cut(feature=_fail_feature(timeline=tl))
+        ex.app.activeProduct.timeline = tl
+        asserted = ex._assert.wrap(ex.handler, [ex._assert.FeatureHealthy()])
+        res = asserted(sketch_name="S", distance=-20, operation="cut", target_bodies="BodyA")
+        assert res["isError"] is True
+        assert "features_verified" not in json.dumps(res)
+        assert "feature_warnings" not in json.dumps(res)
+
+
+class TestScopedCutNoOp:
+    def test_a_scoped_cut_that_changed_nothing_is_an_error_naming_the_bodies(self):
+        tl = types.SimpleNamespace(count=3)
+        _install_scoped_cut()                       # BodyA keeps its 48.0 - nothing was removed
+        ex.app.activeProduct.timeline = tl
+        res = ex.handler(sketch_name="S", distance=-20, operation="cut", target_bodies="BodyA")
+        assert res["isError"] is True
+        assert "changed nothing" in res["message"] and "BodyA" in res["message"]
+        assert "target_bodies" in res["message"]
+
+    def test_a_scoped_cut_that_removed_material_is_ok(self):
+        _install_scoped_cut(volume_after=45.6)
+        out = _payload(ex.handler(sketch_name="S", distance=-20, operation="cut",
+                                  target_bodies="BodyA"))
+        assert out["scoped_to_bodies"] == ["BodyA"] and out["component"] == "CompA"
+
+    def test_a_scoped_cut_that_consumed_the_body_whole_is_not_flagged(self):
+        # A consumed body reports no volume DROP (its volume stops reading at all), so the gate must
+        # judge on the consumed row too, not on the volume delta alone.
+        bodyA = _install_scoped_cut()
+        ef = ex.app.activeProduct.activeComponent.features.extrudeFeatures
+        prior = ef.add
+
+        def _add(inp):
+            f = prior(inp)
+            del bodyA.volume            # the cut consumed it whole
+            return f
+        ef.add = _add
+        out = _payload(ex.handler(sketch_name="S", distance=-20, operation="cut",
+                                  target_bodies="BodyA"))
+        assert out["extruded"] is True
+
+    def test_a_consumed_body_whose_wrapper_still_answers_is_seen_by_the_census(self):
+        # A held body wrapper can keep answering its pre-cut volume after the body itself is gone, so
+        # the volume diff alone would read a whole-body consumption as 'nothing happened'. The
+        # design-wide solid census still sees the body leave, which is why both back the no-op claim.
+        bodyA = _install_scoped_cut()
+        compA = ex.app.activeProduct.activeComponent
+        ef = compA.features.extrudeFeatures
+        prior = ef.add
+
+        def _add(inp):
+            f = prior(inp)
+            compA.bRepBodies._items.remove(bodyA)    # gone, while the wrapper still reads 48.0
+            return f
+        ef.add = _add
+        out = _payload(ex.handler(sketch_name="S", distance=-20, operation="cut",
+                                  target_bodies="BodyA"))
+        assert out["extruded"] is True
+
+    def test_an_unscoped_cut_that_changed_nothing_stays_ok(self):
+        # Unscoped, Fusion refuses a miss itself ("No target body found to cut or intersect!") and
+        # that refusal surfaces through the add() handler - so this gate stays scoped to target_bodies.
+        _install_scoped_cut()
+        out = _payload(ex.handler(sketch_name="S", distance=-20, operation="cut"))
+        assert out["extruded"] is True
+
+    def test_a_scoped_join_is_not_gated_on_removed_material(self):
+        # 'join' ADDS material - no body is expected to lose any, so the cut/intersect gate is off.
+        _install_scoped_cut()
+        out = _payload(ex.handler(sketch_name="S", distance=-20, operation="join",
+                                  target_bodies="BodyA"))
+        assert out["extruded"] is True
+
+
+class TestNoTargetBodyDirectionTeaching:
+    def test_a_blind_distance_cut_that_reached_nothing_teaches_the_opposite_sign(self):
+        # The other platform text for the same trap, on the extent every cut uses by default.
+        ef = _install([_sketch("S")])
+
+        def _raise(inp):
+            raise RuntimeError("3 : No target body found to cut or intersect!")
+        ef.add = _raise
+        res = ex.handler(sketch_name="S", distance=-5, operation="cut")
+        assert res["isError"] is True
+        msg = res["message"]
+        assert "POSITIVE" in msg and "'distance' was negative" in msg
+        assert "AWAY from the material" in msg and "overlaps the body at all" in msg
+
+    def test_an_intersect_that_reached_nothing_teaches_the_same_way(self):
+        # Fusion words the refusal for both operations at once, so the gate takes both.
+        ef = _install([_sketch("S")])
+
+        def _raise(inp):
+            raise RuntimeError("3 : No target body found to cut or intersect!")
+        ef.add = _raise
+        res = ex.handler(sketch_name="S", distance=5, operation="intersect")
+        assert res["isError"] is True
+        assert "NEGATIVE" in res["message"] and "'distance' was positive" in res["message"]
+
+    def test_a_symmetric_cut_is_not_told_to_flip_a_sign(self):
+        # A symmetric extent's sign cannot reverse its two requested sides.
+        ef = _install([_sketch("S")])
+
+        def _raise(inp):
+            raise RuntimeError("3 : No target body found to cut or intersect!")
+        ef.add = _raise
+        res = ex.handler(sketch_name="S", distance=5, operation="cut", symmetric=True)
+        assert res["isError"] is True
+        msg = res["message"]
+        assert "BOTH ways" in msg and "sign cannot fix a symmetric extent" in msg
+        assert "NEGATIVE" not in msg and "POSITIVE" not in msg
+
+    def test_a_symmetric_through_all_cut_is_not_told_to_flip_a_sign_either(self):
+        # _through_all_direction_key answers 'symmetric' without reading the sign, so a direction
+        # remedy here points at a knob this extrude never consulted.
+        ef = _install([_sketch("S")])
+
+        def _raise(inp):
+            raise RuntimeError("3 : Could not complete Through All Extrude, body not found to "
+                               "extrude through.")
+        ef.add = _raise
+        res = ex.handler(sketch_name="S", operation="cut", extent="through_all", symmetric=True)
+        assert res["isError"] is True
+        msg = res["message"]
+        assert "BOTH ways" in msg
+        assert "POSITIVE" not in msg and "NEGATIVE" not in msg
+
+    def test_an_unreadable_distance_sign_is_not_stated(self):
+        # The 'distance' was <sign>' clause is dropped rather than guessed at.
+        assert "'distance' was" not in ex._no_target_body_hint("distance", None)
+
+    @pytest.mark.parametrize("distance,symmetric", [(1, False), (-1, False), (1, True)])
+    def test_body_not_found_does_not_claim_air_or_nonoverlap_for_placed_refusals(self, distance, symmetric):
+        ef = _install([_sketch("S")])
+        def refuse(inp):
+            raise RuntimeError("3 : Could not complete Through All Extrude, body not found to extrude through.")
+        ef.add = refuse
+        response = ex.handler(sketch_name="S", operation="cut", extent="through_all",
+                              distance=distance, symmetric=symmetric)
+        message = response["message"]
+        assert response["isError"] is True and "does not establish why" in message
+        assert "hits only air" not in message and "overlaps no participant" not in message
+        assert "sketch_get for the profile and frame" in message and "find_geometry for the target body geometry" in message
+        assert ("sign cannot fix" if symmetric else "If an on-face") in message
+        assert "extent='distance'" in message and "same 'component' and 'target_bodies'" in message
+        assert message.index("extent='distance'") < message.index("Read sketch_get")
+
+
+def _install_with_bodies(*body_names):
+    """The extrude surface over a component that already holds these bodies - the before-image a
+    join's result body is told new-vs-existing against."""
+    ef = FakeExtrudeFeatures()
+    install(ex, make_design(comp=_component("Root", sketches=[_sketch("S")],
+                                            bodies=list(body_names), ef=ef)))
+    _wire_adsk()
+    return ef
+
+
+class TestJoinLandedANewBody:
+    def test_a_result_body_the_component_did_not_hold_before_names_model_combine(self):
+        _install_with_bodies("Bar")
+        out = _payload(ex.handler(sketch_name="S", distance=5, operation="join"))
+        assert "landed a NEW body (Body1)" in out["note"]
+        assert "model_combine(join)" in out["note"]
+
+    def test_a_join_that_grew_the_body_already_there_appends_nothing(self):
+        # the feature's result body IS the one the component held - the join fused, say nothing
+        _install_with_bodies("Body1")
+        out = _payload(ex.handler(sketch_name="S", distance=5, operation="join"))
+        assert "NEW body" not in out["note"]
+        assert "'distance' was positive" in ex._no_target_body_hint("distance", 5)
+
+    def test_the_same_refusal_on_a_new_extrude_keeps_the_plain_hint(self):
+        # 'no target body to cut or intersect' is a cut/intersect refusal; a 'new' body has no
+        # participants, so that text there is not read as a direction problem.
+        ef = _install([_sketch("S")])
+
+        def _raise(inp):
+            raise RuntimeError("3 : No target body found to cut or intersect!")
+        ef.add = _raise
+        res = ex.handler(sketch_name="S", distance=-5, operation="new")
+        assert res["isError"] is True and "existing geometry" in res["message"]
+
     def test_body_not_found_teaches_negative_distance(self):
-        ef = _install([FakeSketch("S")])
+        ef = _install([_sketch("S")])
 
         def _raise(inp):
             raise RuntimeError("3 : Could not complete Through All Extrude, body not found to "
@@ -954,10 +2613,12 @@ class TestThroughAllDirectionTeaching:
         assert res["isError"] is True
         msg = res["message"]
         assert "NEGATIVE" in msg and "sketch-plane normal" in msg
+        assert "try extent='distance' with a length spanning the body" in msg
+        assert "model_inspect(include=['mass']) to confirm removal" in msg
 
     def test_generic_add_failure_keeps_the_plain_hint(self):
         # a non-through_all add() failure is not a direction problem - it keeps the existing hint.
-        ef = _install([FakeSketch("S")])
+        ef = _install([_sketch("S")])
 
         def _raise(inp):
             raise RuntimeError("some other kernel error")

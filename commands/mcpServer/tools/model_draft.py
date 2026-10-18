@@ -3,13 +3,9 @@
 
 """MCP building block: taper faces to a pull direction (the Draft feature).
 
-  model_draft -> add draft (taper) to faces so a molded/cast part releases from its tooling. The pull
-                 direction is a planar face or construction plane; each selected face tapers by the
-                 angle relative to it. WRITES.
-
-DraftFeatures.createInput takes a Python list of BRepFace + a pull-direction plane (a planar BRepFace
-OR a ConstructionPlane) + isTangentChain; the angle is set on the input via setSingleAngle(isSymmetric,
-ValueInput). Angle ValueInput is in radians (Fusion's internal angle unit).
+  model_draft -> add draft (taper) to faces so a molded/cast part releases from its tooling. The
+                 pull direction is a planar face or construction plane. WRITES.
+                 The angle ValueInput is in RADIANS - Fusion's internal angle unit.
 """
 
 import math
@@ -18,35 +14,50 @@ import adsk.core
 import adsk.fusion
 
 from ..mcp_primitives.tool import Tool
-from ..mcp_primitives.item import Item
+from ..mcp_primitives.item import Item, Verification
 from ..mcp_primitives.registry import register
 from ._common import error, ok, safe, target_component
 from . import _common
+from . import _assert
+from . import _geom
 from . import _inputs
 from . import _outputs
 
-# healthState value for a feature that computed with an ERROR (same convention workspace_orient reads).
-_HEALTH_ERROR = 2
 
 # What this tool RETURNS (declared once; drives the PRODUCES: prose + the assert-present contract test).
 RETURNS = [
     _outputs.ReturnsName("feature", of="feature", consumers=["design_delete_feature"]),
     _outputs.ReturnsValue("faces_drafted", "how many faces the draft actually applied to (read from the feature)"),
+    _outputs.ReturnsValue("faces_moved",
+                          "how many of the faces_compared changed normal or area (0 of 0 means "
+                          "nothing could be compared, not that nothing moved)"),
+    _outputs.ReturnsValue("faces_compared",
+                          "how many requested faces answered a normal or area at BOTH ends"),
 ]
 
 # faces to taper (any BRep face); the pull direction is a PlaneRef - exactly the planar-face/plane
 # the DraftFeatureInput.plane accepts. AxisRef is the WRONG kind here: a draft's direction is a plane
 # normal, not an edge/world axis.
-_FACES = _inputs.GeometryHandleList("faces", require="face", required=True,
-                                    description="The faces to taper (from find_geometry).")
-_PULL = _inputs.PlaneRef("pull_direction", required=True,
-                         description="The pull direction, as a plane the faces taper relative to.")
+_FACES = _inputs.GeometryHandleList("faces", require="face", required=True)
+_PULL = _inputs.PlaneRef("pull_direction", required=True)
 
 app = adsk.core.Application.get()
 
 
+def _unchanged_detail(vol_readable: bool, count_readable: bool, compared_faces: int) -> str:
+    """Which effect channels were actually READ, for the 'tapered nothing' refusal - a channel that
+    did not read is named as unread, never as measured."""
+    return ", ".join([
+        "the volume is unchanged" if vol_readable else "the volume could not be read",
+        "the face count is unchanged" if count_readable else "the face count could not be read",
+        (f"none of the {compared_faces} face(s) compared moved its normal or area" if compared_faces
+         else "no requested face's normal or area could be compared"),
+    ])
+
+
 def handler(faces=None, pull_direction: str = "", angle_deg: float = 0.0,
-            symmetric: bool = False, tangent_chain: bool = True, flip: bool = False) -> dict:
+            symmetric: bool = False, tangent_chain: bool = True, flip: bool = False,
+            angle_two_deg=None) -> dict:
     """See TOOL_DESCRIPTION."""
     try:
         angle = float(angle_deg)
@@ -56,70 +67,145 @@ def handler(faces=None, pull_direction: str = "", angle_deg: float = 0.0,
         return error("'angle_deg' must be non-zero - a 0 deg draft tapers nothing.")
     if abs(angle) >= 90:
         return error(f"'angle_deg' must be between -90 and 90 degrees (got {angle}).")
+    angle_two = None
+    if angle_two_deg is not None:
+        try:
+            angle_two = float(angle_two_deg)
+        except Exception:
+            return error("'angle_two_deg' must be a number (second-side draft angle in degrees).")
+        if not math.isfinite(angle_two) or angle_two == 0 or abs(angle_two) >= 90:
+            return error(f"'angle_two_deg' must be between -90 and 90 degrees and non-zero (got {angle_two}).")
+        if symmetric:
+            return error("'angle_two_deg' cannot be combined with symmetric=true; set both side angles explicitly.")
 
-    design = _common.design()
-    if not design:
-        return error("No active design. Create or open a document first (see doc_new).")
+    design, design_refusal = _common.require_design()
+    if design_refusal is not None:
+        return design_refusal
     comp = target_component(design)
 
-    # faces is a GeometryHandleList(require='face'); pull_direction a PlaneRef - both resolve+validate
-    # in the kind, so this handler never hand-rolls a name/index or re-checks the entity type.
     face_ents, ferr = _FACES.resolve(faces)
     if ferr:
         return error(ferr)
     plane, perr = _PULL.resolve(pull_direction)
     if perr:
         return error(perr)
+    side_origin, side_normal = (_inputs.placed_datum_frame(plane, "draft_plane")
+                                if angle_two is not None else (None, None))
 
     # DraftFeatures.createInput wants a Python list of BRepFace (per the live signature), not an
     # ObjectCollection.
     face_list = list(face_ents)
+    # The two effect samples taken BEFORE the add: a draft that computes cleanly while tapering
+    # nothing is the silent no-op these gates catch, and a feature object cannot show it.
+    draft_bodies = _geom.owning_bodies(face_list)
+    vol_before = _geom.volumes(draft_bodies)
+    faces_before = _geom.face_counts(draft_bodies)
+    frames_before = _geom.face_frames(face_list)
     angle_val = adsk.core.ValueInput.createByReal(math.radians(angle))
     try:
         di = comp.features.draftFeatures.createInput(face_list, plane, bool(tangent_chain))
         di.isDirectionFlipped = bool(flip)
-        # A single angle for every drafted face; isSymmetric splits at the pull plane and tapers both
-        # sides by that angle. This is the setSingleAngle path (not setTwoAngles, which is per-side).
-        di.setSingleAngle(bool(symmetric), angle_val)
+        if angle_two is not None:
+            set_result = di.setTwoAngles(
+                angle_val, adsk.core.ValueInput.createByReal(math.radians(angle_two)))
+            if set_result is not True:
+                return error("Fusion refused the two-angle draft (setTwoAngles did not return true), "
+                             "so nothing was drafted.")
+        elif not di.setSingleAngle(bool(symmetric), angle_val):
+            return error(f"Fusion refused a {'symmetric ' if symmetric else ''}draft angle of "
+                         f"{angle_deg} deg (setSingleAngle returned false), so nothing was drafted.")
         feature = comp.features.draftFeatures.add(di)
     except Exception as e:
         return error(f"Draft failed: {e}. (The pull direction may not suit these faces, or the angle "
                      "undercuts the geometry - try a smaller angle or 'flip'.)")
     if not feature:
-        return error("Draft returned no feature.")
+        return error(_common.no_feature_error(design, "Draft"))
 
     # A feature can be ADDED yet fail to compute; report that as failure, not a false ok.
-    if safe(lambda: feature.healthState) == _HEALTH_ERROR:
+    if safe(lambda: feature.healthState) == adsk.fusion.FeatureHealthStates.ErrorFeatureHealthState:
         msg = safe(lambda: feature.errorOrWarningMessage) or "no detail"
         return error(f"Draft feature was created but failed to compute: {msg}. Try a smaller angle, "
-                     "'flip', or a different pull direction.")
+                     "'flip', or a different pull direction. "
+                     + _common.failed_effect_remedy(design, feature))
+
+    # THREE channels, any one moving is proof. A pull plane CROSSING the faces pivots there, so the
+    # volume can hold to the last bit while the face tilts; a SYMMETRIC draft SPLITS each face
+    # there, which the face count shows even when the split leaves the wrappers unreadable.
+    volume_delta_cm3 = None
+    delta, vol_readable = 0.0, False
+    face_delta, count_readable = 0, False
+    if draft_bodies:
+        delta, vol_readable = _geom.volume_delta(draft_bodies, vol_before)
+        if vol_readable:
+            volume_delta_cm3 = round(delta, 6)
+        face_delta, count_readable = _geom.face_count_delta(draft_bodies, faces_before)
+    moved_faces, compared_faces = _geom.faces_moved(face_list, frames_before)
+    moved = ((vol_readable and abs(delta) >= _common.NO_VOLUME_CHANGE_CM3)
+             or (count_readable and face_delta != 0) or moved_faces > 0)
+    read_any = vol_readable or count_readable or bool(compared_faces)
+    effect_unverified = not read_any
+    if not moved and read_any:
+        named = ", ".join(str(safe(lambda b=b: b.name)) for b in draft_bodies) or "its body"
+        return error(f"Draft computed but tapered nothing - on {named}, "
+                     f"{_unchanged_detail(vol_readable, count_readable, compared_faces)}, so the "
+                     f"{angle} deg taper changed no geometry. Check 'pull_direction' is the plane "
+                     "the faces taper relative to, and try 'flip' or a face that is not already "
+                     "parallel to it. " + _common.delete_failed_feature(design, feature)[1])
 
     requested = len(face_list)
-    # Read the drafted-face count back off the feature (inputFaces reflects the faces it took, including
-    # any tangent-chain expansion); fall back to the requested count if the read is unavailable.
-    drafted = safe(lambda: feature.inputFaces.count, requested) or requested
-    return ok({
+    # The count the FEATURE reports, never the request echoed back. NOT `inputFaces`: that property
+    # raises RuntimeError "Didn't roll editing feature back" here, while `faces` reads on the newest
+    # feature and on an earlier one alike.
+    drafted = _common.counted(lambda: feature.faces.count)
+    note = "Faces tapered to the pull direction. Pair with view_screenshot to view."
+    if angle_two is not None:
+        if side_origin is not None and side_normal is not None:
+            note += (" Two-angle sides use the pull operand's normal: angle_deg on its positive "
+                     "side, angle_two_deg on its negative side. A face uses its outward normal; "
+                     "flip reverses taper, not these regions.")
+        else:
+            note += (" World pull frame unavailable, so the angle-to-side mapping is unknown. "
+                     "Reacquire the placed plane or face with find_geometry.")
+    if effect_unverified:
+        note += (" NONE of the bodies' volume, their face count or the requested faces' own "
+                 "normal/area could be read back, so there is no geometric proof the taper landed "
+                 "- re-read the faces with model_inspect before relying on this result.")
+    elif not compared_faces:
+        note += (" faces_compared is 0 - no requested face's normal or area could be compared "
+                 "across the add, so faces_moved counts nothing; the volume and face-count deltas "
+                 "are what this result rests on.")
+    if drafted is None:
+        note += (f" 'faces_drafted' is null - the count could not be read off the feature, so how "
+                 f"many faces the draft took is UNKNOWN here; {requested} face(s) were requested.")
+    payload = {
         "drafted": True,
         "feature": safe(lambda: feature.name),
         "faces_requested": requested,
         "faces_drafted": drafted,
+        "faces_moved": moved_faces,
+        "faces_compared": compared_faces,
         "angle_deg": round(angle, 6),
         "symmetric": bool(symmetric),
         "tangent_chain": bool(tangent_chain),
         "flipped": bool(flip),
         "pull_direction": pull_direction,
-        "note": "Faces tapered to the pull direction. Pair with view_screenshot to view.",
-    })
+        "note": note,
+    }
+    if angle_two is not None:
+        payload["side_reference"] = {"frame": "world" if side_origin is not None and side_normal is not None else None,
+                                     "origin_cm": side_origin,
+                                     "normal_world": side_normal, "operand": pull_direction}
+    if effect_unverified:
+        payload["effect_unverified"] = True
+    # Published only where the before/after pair was READABLE: a null here would read as "no material
+    # moved" rather than "the measurement could not be taken", so the key is simply absent instead.
+    if volume_delta_cm3 is not None:
+        payload["volume_delta_cm3"] = volume_delta_cm3
+    return ok(payload)
 
 
 TOOL_DESCRIPTION = (
-    "Taper (draft) faces relative to a pull direction - the Draft feature every molded or cast part "
-    "needs so it releases from its tooling. 'faces' is a list of face handles from find_geometry; "
-    "'pull_direction' is the plane the faces taper relative to (an origin alias, a construction-plane "
-    "name, or a planar-face handle). 'angle_deg' is the taper in degrees (non-zero, magnitude < 90); "
-    "sign plus 'flip' set which way it leans. 'symmetric' splits the faces at the pull plane and "
-    "tapers both sides equally. 'tangent_chain' also drafts faces tangent to the selected ones "
-    "(default true). WRITES; verifies the feature computed and returns the drafted-face count."
+    "Taper (draft) faces relative to a pull plane."
 )
 
 FULL_DESCRIPTION = TOOL_DESCRIPTION + "\n" + _outputs.produces_block(RETURNS)
@@ -128,17 +214,21 @@ draft_tool = (
     Tool.create_simple(name="model_draft", description=FULL_DESCRIPTION)
     .add_input_property(_FACES.name, _FACES.schema())
     .add_input_property(_PULL.name, _PULL.schema())
-    .add_input_property("angle_deg", {"type": "number",
-            "description": "Draft angle in DEGREES (non-zero, magnitude < 90)."})
-    .add_input_property("symmetric", {"type": "boolean",
-            "description": "Split faces at the pull plane and taper both sides equally (default false)."})
-    .add_input_property("tangent_chain", {"type": "boolean",
-            "description": "Also draft faces tangent to the selected ones (default true)."})
-    .add_input_property("flip", {"type": "boolean",
-            "description": "Flip the pull direction (default false)."})
+    .add_input_property("angle_deg", {"type": "number"})
+    .add_input_property("symmetric", {"type": "boolean"})
+    .add_input_property("tangent_chain", {"type": "boolean"})
+    .add_input_property("flip", {"type": "boolean"})
+    .add_input_property("angle_two_deg", {"type": "number",
+            "description": "Second-side draft angle; excludes symmetric."})
     .strict_schema()
 )
-draft_item = Item.create_tool_item(tool=draft_tool, write="write", handler=handler, run_on_main_thread=True)
+draft_item = Item.create_tool_item(tool=draft_tool, write="write", handler=handler, run_on_main_thread=True,
+                                   postconditions=[_assert.FeatureHealthy()],
+                                   verification=Verification(
+                                       kind="inline", rung="geometry",
+                                       evidence_test="tests/unit/test_model_draft.py"
+                                       "::TestTaperMovesMaterial"
+                                       "::test_draft_that_changes_no_geometry_is_an_error"))
 
 
 def register_tool():

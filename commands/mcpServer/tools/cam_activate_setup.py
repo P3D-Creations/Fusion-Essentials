@@ -7,10 +7,11 @@ stays a standalone tool rather than a cam_get slice)."""
 import adsk.core
 
 from ..mcp_primitives.tool import Tool
-from ..mcp_primitives.item import Item
+from ..mcp_primitives.item import Item, Verification
 from ..mcp_primitives.registry import register
 from ._common import ok, error, safe
 from ._cam_common import get_cam, find_setup
+from . import _view_common
 
 app = adsk.core.Application.get()
 
@@ -23,40 +24,69 @@ def activate_setup_handler(setup: str = "") -> dict:
     if err:
         return error(err)
 
-    target, available = find_setup(cam, want)
+    # The resolver's own refusal is returned verbatim: it is the one place that knows whether the
+    # name was ABSENT or AMBIGUOUS, and only it can say which.
+    target, _names, serr = find_setup(cam, want)
     if not target:
-        return error(f"Setup not found: '{setup}'. "
-                      f"Available: {', '.join(n for n in available if n) or '(none)'}")
+        return error(serr)
 
     try:
         target.activate()
     except Exception as e:
         return error(f"Failed to activate '{want}': {e}")
-    if safe(lambda: target.isActive) is False:
+    # Gate on 'is not True', not 'is False': an isActive that does not READ leaves the activation
+    # unconfirmed, and unconfirmed is not activated (the sibling flag reads gate the same way -
+    # cam_show_toolpath._activate_owning_setup, cam_edit_operation._set_suppressed).
+    state = safe(lambda: target.isActive)
+    if state is False:
         return error(f"activate() ran but '{want}' still reads isActive=false - the setup did not "
                      "become active.")
-    # Fit the view so a subsequent view_screenshot frames the setup.
+    if state is not True:
+        return error(f"activate() ran but isActive cannot be read on '{want}', so the activation is "
+                     "UNCONFIRMED. Re-read the setups with cam_get.")
+
+    # Fit the view so a subsequent view_screenshot frames the setup. isFitView/isSmoothTransition
+    # are CONSUMED on assignment and read back at their defaults (measured 2705.1.25), so the fit is
+    # judged by this assignment NOT RAISING, never by reading either flag back afterward.
+    fit_failure = None
+    smooth_error = None
     try:
         vp = app.activeViewport
-        if vp:
-            vp.fit()
-    except Exception:
-        pass
-    return ok({"activated": safe(lambda: target.name),
-        "note": "Setup activated and view fit. Use view_screenshot to capture it."})
+        if not vp:
+            fit_failure = "there is no active viewport"
+        else:
+            _cam, smooth_error = _view_common.apply_camera(vp, vp.camera, fit=True)
+    except Exception as e:
+        fit_failure = str(e)
+
+    out = {"activated": safe(lambda: target.name), "view_fit": fit_failure is None}
+    if fit_failure is None:
+        out["note"] = "Setup activated and view fit. Use view_screenshot to capture it."
+    else:
+        out["fit_error"] = fit_failure
+        out["note"] = (f"Setup activated. The view fit did not complete ({fit_failure}), so the "
+                       "camera may not frame this setup - orient it with view_set before "
+                       "view_screenshot.")
+    if smooth_error:
+        out["note"] += f" isSmoothTransition could not be set: {smooth_error}."
+    return ok(out)
 
 
 _activate_tool = Tool.create_with_string_input(
     name="cam_activate_setup",
-    description=(
-        "Activate a CAM setup by name and fit the view, so you can then capture it with "
-        "view_screenshot. Use this to review each setup in turn. Changes the active setup."
-    ),
+    description="Activate a CAM setup and fit the view for view_screenshot.",
     input_param_name="setup",
-    input_param_description="The setup name to activate.",
-)
+    input_param_description="Setup name (from cam_get).",
+).strict_schema()
 activate_setup_item = Item.create_tool_item(
-    tool=_activate_tool, write="write", handler=activate_setup_handler, run_on_main_thread=True
+    tool=_activate_tool, write="write", handler=activate_setup_handler, run_on_main_thread=True,
+    # isActive is re-read after activate() and anything but True is an error; the view fit is the
+    # second effect and reports its own outcome (view_fit / fit_error) rather than being claimed.
+    verification=Verification(
+        kind="inline",
+        evidence_test="tests/unit/test_cam_activate_setup.py"
+                      "::test_activate_that_does_not_take_is_an_error",
+        rung="value")
 )
 
 
