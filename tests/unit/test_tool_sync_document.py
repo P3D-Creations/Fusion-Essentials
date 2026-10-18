@@ -18,6 +18,7 @@ import os
 import re
 import sys
 import types
+import uuid
 from urllib.parse import quote, unquote
 
 import pytest
@@ -335,6 +336,38 @@ def _by_key(plan_):
 
 
 class TestPresetSave:
+    def test_a_new_preset_saved_from_an_operation_reads_back_as_written(self, from_json):
+        cam, shelf = _world([tool('a')], [])
+        knobs = _cutting_knobs() + [_Knob('tool_stepover', 'tool_diameter * 0.3'),
+                                    _Knob('tool_feedRetract', '350')]
+        op = _Job('Face', 1, knobs, shelf, tool_=shelf.tools[0], resets=_RESETS)
+        shelf.ops.append(op)
+        values, expressions = library.operation_cutting_values(op)
+        doc_json = json.loads(op.tool.toJson())
+        plan_ = presets.plan_preset_save(doc_json, 'Slotting', values, expressions,
+                                         new_name='Bore finish')
+        assert plan_['notes'] == ['Maximum stepdown 0.2 is not saved, as the preset does not '
+                                  'use it.']                       # the formula stepover: no note
+        ok, why, _detail = library.write_operation_tool(
+            cam, op, presets.apply_preset_save(doc_json, plan_), preset_name='Bore finish')
+        assert ok and 'shows preset Slotting' in why
+        saved = toolrecord.presets(shelf.tools[0].data)[1]
+        assert saved['name'] == 'Bore finish' and saved['guid'] == plan_['preset']['guid']
+        assert not {'stepdown', 'stepover', 'use-stepdown', 'use-stepover'} & set(saved)
+
+    def test_the_diff_lists_only_fields_with_a_label(self, capsys):
+        base = dict(PRESET, description='', material={'category': 'all'},
+                    expressions={'tool_surfaceSpeed': '170 m/min', 'tool_mystery': '1'},
+                    **{'use-stepdown': False, 'use-stepover': False})
+        doc = tool(**{'start-values': {'presets': [base]}})
+        new = presets.plan_preset_save(doc, 'Slotting', {'tool_feedCutting': 900.0}, {},
+                                       new_name='Finish')
+        assert {r['key'] for r in new['diff']} == {'n', 'v_c', 'v_f', 'v_f_plunge', 'f_z'}
+        update = presets.plan_preset_save(doc, 'Slotting', {'tool_feedCutting': 900.0}, {})
+        assert 'expressions.tool_surfaceSpeed' in {r['key'] for r in update['diff']}
+        assert not [r for r in update['diff'] if 'mystery' in r['key']]
+        assert 'no label' not in capsys.readouterr().out
+
     def test_update_lists_each_changed_key_in_the_tools_units(self):
         p = presets.plan_preset_save(tool(), 'Slotting', {'tool_spindleSpeed': 10000.0,
                                                           'tool_feedCutting': 1500.0}, {})
@@ -368,13 +401,15 @@ class TestPresetSave:
         row = _by_key(p)['ramp-angle']
         assert (row['after'], row['after_text'], row['unit']) == (2.0, '2 deg', 'deg')
 
-    def test_a_new_name_adds_a_preset_without_the_base_preset_id(self):
+    def test_a_new_name_adds_a_preset_with_an_id_of_its_own(self):
         p = presets.plan_preset_save(tool(), 'Slotting', {'tool_feedCutting': 900.0}, {},
                                      new_name='  Finishing ')
         assert p['mode'] == 'new' and p['name'] == 'Finishing' and p['target'] is None
-        assert 'guid' not in p['preset'] and _by_key(p)['v_f']['before'] is None
+        assert str(uuid.UUID(p['preset']['guid'])) == p['preset']['guid'] != PRESET['guid']
+        assert _by_key(p)['v_f']['before'] is None
         out = presets.apply_preset_save(tool(), p)
-        assert [x['name'] for x in toolrecord.presets(out)] == ['Slotting', 'Finishing']
+        assert [(x['name'], x['guid']) for x in toolrecord.presets(out)] == [
+            ('Slotting', 'p-1'), ('Finishing', p['preset']['guid'])]
 
     def test_naming_an_existing_preset_updates_it_whatever_the_case(self):
         p = presets.plan_preset_save(tool(), 'Slotting', {}, {}, new_name='SLOTTING')
@@ -502,11 +537,18 @@ class _TransientTool:
 def _filed(data, index):
     """The entry Fusion files from tool JSON (measured): a fresh brace guid, never the JSON's, and
     each preset's v_c, f_n, f_z and v_f_transition re-derived from n, v_f, DC and NOF. The
-    v_f_transition formula is this fake's stand-in (= v_f); only that it moves is measured."""
+    v_f_transition formula is this fake's stand-in (= v_f); only that it moves is measured.
+    Per preset (measured): an id-less one gets an id, v_f_retract is dropped, and a stepdown /
+    stepover turns its use-stepdown / use-stepover on."""
     out = dict(copy.deepcopy(data), guid='{6450749b-bcb3-402f-86cb-%012d}' % index)
     geometry = out.get('geometry') or {}
     per_unit = 12.0 if toolrecord.unit_factor(out) != 1.0 else 1000.0
-    for preset in toolrecord.presets(out):
+    for k, preset in enumerate(toolrecord.presets(out)):
+        preset.setdefault('guid', '3251e6c8-0000-4000-8000-%012d' % (index * 100 + k))
+        preset.pop('v_f_retract', None)
+        for key in ('stepdown', 'stepover'):
+            if key in preset:
+                preset[f'use-{key}'] = True
         n, v_f = preset.get('n'), preset.get('v_f')
         if not n or v_f is None:
             continue
@@ -552,6 +594,9 @@ class _Job(FakeOperation):
 
     @tool.setter
     def tool(self, value):
+        if (value is not None and self._tool is not None and self._shelf is not None
+                and value not in self._shelf.tools and value.data == self._tool.data):
+            return                    # measured: JSON identical to the tool in use files nothing
         changed = self._tool is not None and value is not self._tool
         if value is not None and self._shelf is not None and value not in self._shelf.tools:
             value.data = _filed(value.data, len(self._shelf.tools))
@@ -1002,6 +1047,23 @@ class _DriftJob(_Job):
 
 
 class TestWriteDocumentTool:
+    def test_a_tool_written_identical_to_the_one_in_use_changes_nothing_and_is_ok(self,
+                                                                                 from_json):
+        cam, shelf = _world([tool('a')], [('Face', 0), ('Pocket', 0)])
+        ok, why, detail = library.relink_group(cam, shelf.ops, tool('a'), 'a')
+        assert ok, why
+        assert from_json == [] and len(shelf.tools) == 1 and shelf.removed == []
+        assert [r['ok'] for r in detail['operations']] == [True, True]
+        assert detail['notes'] == ['The document tool already reads as written. Nothing was '
+                                   'changed.']
+
+    def test_an_identical_write_is_not_skipped_when_an_operation_is_on_another_entry(
+            self, from_json):
+        cam, shelf = _world([tool('a'), tool('b')], [('Face', 0), ('Pocket', 1)])
+        ok, why, _detail = library.relink_group(cam, shelf.ops, tool('a'), 'a')
+        assert not ok and 'The new document tool was not found.' in why
+        assert len(from_json) == 1 and shelf.removed == []
+
     def test_operations_sharing_a_tool_move_when_the_re_read_differs_only_where_fusion_derives(
             self, from_json):
         named = {'tool_description': "'6mm 3FL'"}

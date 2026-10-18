@@ -1027,7 +1027,8 @@ def relink_group(cam, ops, tool_json, old_guid):
     An operation operationsByTool does not list under the new entry fails (_check_attached).
     When every operation moved, the old tool is retired BY INDEX (_retire_old: Fusion may file the
     new entry under the old guid); a retire that cannot be verified fails the group. Every unused
-    brace-guid tool filed on the way is removed (_remove_strays).
+    brace-guid tool filed on the way is removed (_remove_strays). tool_json that already reads as
+    the old tool every op uses writes nothing and is ok, with a note.
     Returns (ok, why, detail); detail: {'path': 'relink', 'attempts', 'operations': [{'operation',
     'ok', 'why', 'restored'}], 'removed_old', 'new_index', 'notes': [sentence], 'strays_removed'}
     """
@@ -1039,6 +1040,13 @@ def relink_group(cam, ops, tool_json, old_guid):
     if old_index is None:
         return False, why, detail
     old_json = json.loads(lib.item(old_index).toJson())
+    if same_tool(old_json, tool_json, ignore_guid=True) and _all_use(lib, old_index, ops):
+        # Fusion files no entry for JSON identical to the tool in use, so there is none to find.
+        detail['operations'] = [{'operation': operation_name(op), 'ok': True, 'why': '',
+                                 'restored': []} for op in ops]
+        detail['new_index'] = old_index
+        detail['notes'].append('The document tool already reads as written. Nothing was changed.')
+        return True, '', detail
     guids_before = _guids(lib)
     rows, linked, stop = [], None, ''
     for n, op in enumerate(ops):
@@ -1088,6 +1096,16 @@ def relink_group(cam, ops, tool_json, old_guid):
     if retire_why:
         return False, retire_why, detail
     return True, '', detail
+
+
+def _all_use(lib, index, ops):
+    """True when operationsByTool lists every op under document tool `index` (False unread)."""
+    try:
+        users = {str(_safe(lambda: u.operationId, ''))
+                 for u in _operations_using(lib, lib.item(index))}
+    except Exception:
+        return False
+    return all(str(_safe(lambda: op.operationId, '')) in users for op in ops)
 
 
 def _check_attached(lib, linked, ops, rows):

@@ -28,10 +28,12 @@ THE DIFF IS THE WRITE
 """
 
 import copy
+import uuid
 
-from . import app_data, plan, sync, toolrecord
+from . import app_data, plan, rpm, sync, toolrecord
 
-#: The order the compare window lists keys in; any other changed key follows, alphabetically.
+#: The order the compare window lists keys in; any other labelled key follows, alphabetically.
+#: A key app_data.PRESET_FIELDS has no label for (material, use-stepdown ...) is not listed.
 DIFF_KEYS = ('n', 'v_c', 'v_f', 'v_f_plunge', 'v_f_ramp', 'f_z', 'f_n', 'stepdown', 'stepover',
              'tool-coolant', 'ramp-angle')
 _IGNORED_KEYS = ('guid', 'name', 'expressions')
@@ -93,13 +95,13 @@ def preset_diff(before, after, tool_json):
     """[{'key', 'label', 'before', 'after', 'before_text', 'after_text', 'unit', 'changed'}].
 
     before: the preset as it is (None for a new preset); after: what will be written.
-    Every key either side holds is listed; expressions as 'expressions.<parameter>'.
+    Every labelled key either side holds is listed; expressions as 'expressions.<parameter>'.
     """
     before = before or {}
     u = units(tool_json)
     keys = [k for k in DIFF_KEYS if k in before or k in after]
     extra = sorted({k for k in list(before) + list(after)
-                    if k not in DIFF_KEYS and k not in _IGNORED_KEYS})
+                    if k not in DIFF_KEYS and k not in _IGNORED_KEYS and app_data.labelled(k)})
     rows = []
     for key in keys + extra:
         old, new = before.get(key), after.get(key)
@@ -111,6 +113,8 @@ def preset_diff(before, after, tool_json):
     old_e = before.get('expressions') if isinstance(before.get('expressions'), dict) else {}
     new_e = after.get('expressions') if isinstance(after.get('expressions'), dict) else {}
     for param in list(old_e) + [p for p in new_e if p not in old_e]:
+        if not app_data.labelled(param):
+            continue
         old, new = old_e.get(param), new_e.get(param)
         rows.append({'key': f'expressions.{param}',
                      'label': app_data.preset_field(f'expressions.{param}', False)[0], 'before': old,
@@ -185,7 +189,12 @@ def plan_preset_save(doc_tool_json, op_preset_name, op_values, op_expressions, n
     if mode == 'update' and target.get('guid'):
         candidate['guid'] = target['guid']
     elif mode == 'new':
-        candidate.pop('guid', None)          # a new preset must not share its base's id
+        candidate['guid'] = str(uuid.uuid4())   # Fusion gives an id-less preset one of its own
+    for param in plan.unused_parameters(base):
+        typed = (op_expressions or {}).get(param)
+        if isinstance(typed, str) and rpm.literal(typed) is not None:
+            out['notes'].append(f'{app_data.preset_field(param, False)[0]} {typed.strip()} is not '
+                                'saved, as the preset does not use it.')
     diff = preset_diff(target if mode == 'update' else None, candidate, tool_json)
     out.update({'mode': mode, 'name': name, 'target': target, 'preset': candidate, 'diff': diff,
                 'unchanged': mode == 'update' and not any(r['changed'] for r in diff)})

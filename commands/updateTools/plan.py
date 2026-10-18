@@ -258,20 +258,29 @@ def plan_rpm_audit(libraries, rpm_settings):
 # An operation's edited cutting values -> the document tool's preset
 # ---------------------------------------------------------------------------------------------
 #: Operation parameter -> preset JSON value key. Values are the tool's own units (see
-#: operation_values_to_preset); the expressions map keeps what the user typed. LIVE CHECK (live
-#: check 4): tool_feedRetract / v_f_retract, tool_stepdown and tool_stepover names and units.
+#: operation_values_to_preset); the expressions map keeps what the user typed. A preset has no
+#: retract feedrate, so tool_feedRetract stays on the operation.
 _PRESET_VALUE_KEYS = {
     'tool_spindleSpeed': 'n', 'tool_rampSpindleSpeed': 'n_ramp', 'tool_surfaceSpeed': 'v_c',
     'tool_feedCutting': 'v_f', 'tool_feedPlunge': 'v_f_plunge', 'tool_feedRamp': 'v_f_ramp',
     'tool_feedEntry': 'v_f_leadIn', 'tool_feedExit': 'v_f_leadOut',
-    'tool_feedTransition': 'v_f_transition', 'tool_feedRetract': 'v_f_retract',
+    'tool_feedTransition': 'v_f_transition',
     'tool_feedPerTooth': 'f_z', 'tool_feedPerRevolution': 'f_n', 'tool_stepdown': 'stepdown',
     'tool_stepover': 'stepover',
 }
 _PRESET_TEXT_KEYS = {'tool_coolant': 'tool-coolant', 'tool_rampAngle': 'ramp-angle'}
-_FEED_LIKE = ('v_f', 'v_f_plunge', 'v_f_ramp', 'v_f_leadIn', 'v_f_leadOut', 'v_f_transition',
-              'v_f_retract')
+_FEED_LIKE = ('v_f', 'v_f_plunge', 'v_f_ramp', 'v_f_leadIn', 'v_f_leadOut', 'v_f_transition')
 _LENGTH_LIKE = ('f_z', 'f_n', 'stepdown', 'stepover')
+#: A preset key written only when the preset's flag is True: Fusion turns the flag on when the
+#: key is present (measured), so writing it would switch the preset to use it.
+_FLAGGED_KEYS = {'stepdown': 'use-stepdown', 'stepover': 'use-stepover'}
+
+
+def unused_parameters(base_preset):
+    """[operation parameter] preset_from_operation leaves out for this base preset: stepdown /
+    stepover unless the preset's use-stepdown / use-stepover is True (all of them without one)."""
+    return [param for param, key in _PRESET_VALUE_KEYS.items()
+            if key in _FLAGGED_KEYS and (base_preset or {}).get(_FLAGGED_KEYS[key]) is not True]
 
 
 #: Fusion's internal length unit is the centimetre: a 0.15 mm chip load reads 0.015.
@@ -290,15 +299,17 @@ def preset_from_operation(base_preset, values, expressions, unit):
                  '.003 in') or is the base preset's own expression for that field; Fusion's default
                  formulas ('tool_diameter * Math.PI * tool_spindleSpeed') are dropped
     unit:        the tool's 'unit' ('inches' / 'millimeters') - preset numbers are in the tool's unit
+    The parameters unused_parameters names are not written; the use-* flags are kept as they are.
     """
     out = copy.deepcopy(base_preset) if base_preset else {'name': 'From operation'}
     base_expressions = (base_preset or {}).get('expressions') or {}
+    skipped = set(unused_parameters(base_preset))
     inch = str(unit).lower().startswith('inch')
     to_tool_unit = toolrecord.INCH if inch else 1.0
     # Surface speed: fpm for inch tools (1 fpm = 304.8 mm/min), m/min for mm tools.
     vc_div = 304.8 if inch else 1000.0
     for param, key in _PRESET_VALUE_KEYS.items():
-        if param not in values or values[param] is None:
+        if param not in values or values[param] is None or param in skipped:
             continue
         value = float(values[param])
         if key == 'v_c':
@@ -312,7 +323,7 @@ def preset_from_operation(base_preset, values, expressions, unit):
         if param in values and values[param] is not None:
             out[key] = values[param]
     typed = {p: e for p, e in (expressions or {}).items()
-             if p in _PRESET_VALUE_KEYS and isinstance(e, str) and e.strip()
+             if p in _PRESET_VALUE_KEYS and p not in skipped and isinstance(e, str) and e.strip()
              and (rpm.literal(e) is not None or base_expressions.get(p) == e)}
     if typed:
         out['expressions'] = typed

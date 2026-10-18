@@ -1558,7 +1558,7 @@ def dedupe_results(report, state, decided_rows):
 # Save Preset (Get Cutting Data): an operation's cutting values into its tool's preset
 # ---------------------------------------------------------------------------------------------
 #: Preset key -> (Fusion's field label, unit for an inch tool, unit for a mm tool). The one label
-#: table: presets.py and document_tools.py read it too.
+#: table: presets.py and document_tools.py read it too. tool_feedRetract has no preset key.
 PRESET_FIELDS = {
     'n': ('Spindle speed', 'rpm', 'rpm'), 'n_ramp': ('Ramp spindle speed', 'rpm', 'rpm'),
     'v_c': ('Surface speed', 'ft/min', 'm/min'),
@@ -1568,12 +1568,17 @@ PRESET_FIELDS = {
     'v_f_leadIn': ('Lead-in feedrate', 'in/min', 'mm/min'),
     'v_f_leadOut': ('Lead-out feedrate', 'in/min', 'mm/min'),
     'v_f_transition': ('Transition feedrate', 'in/min', 'mm/min'),
-    'v_f_retract': ('Retract feedrate', 'in/min', 'mm/min'),
+    'tool_feedRetract': ('Retract feedrate', 'in/min', 'mm/min'),
     'f_z': ('Feed per tooth', 'in', 'mm'), 'f_n': ('Feed per revolution', 'in', 'mm'),
     'stepdown': ('Maximum stepdown', 'in', 'mm'), 'stepover': ('Maximum stepover', 'in', 'mm'),
     'tool-coolant': ('Coolant', '', ''), 'ramp-angle': ('Ramp angle', 'deg', 'deg'),
 }
 _PARAM_TO_KEY = dict(plan._PRESET_VALUE_KEYS, **plan._PRESET_TEXT_KEYS)
+
+
+def labelled(field):
+    """True when PRESET_FIELDS labels field: a preset key or an operation parameter."""
+    return _PARAM_TO_KEY.get(field, field) in PRESET_FIELDS
 
 
 def preset_field(field, inch):

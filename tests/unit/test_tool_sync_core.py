@@ -558,16 +558,33 @@ class TestPresetFromOperation:
         assert p['name'] == 'Slotting' and p['guid'] == 'p-1'
         assert p['n'] == 8000 and p['v_c'] == pytest.approx(600)
         assert p['v_f'] == pytest.approx(82.5) and p['v_f_plunge'] == pytest.approx(24.75)
-        assert p['v_f_retract'] == pytest.approx(100.0)
+        assert 'v_f_retract' not in p                  # a preset has no retract feedrate
         assert p['f_z'] == pytest.approx(0.003) and p['tool-coolant'] == 'flood'
         assert p['expressions'] == {'tool_surfaceSpeed': '600 fpm', 'tool_feedPerTooth': '.003 in'}
 
     def test_mm_tool_lengths_come_from_centimetres(self):
         values = {'tool_surfaceSpeed': 125000.0, 'tool_feedCutting': 800.0,
                   'tool_feedPerTooth': 0.015, 'tool_stepdown': 0.6}
-        p = plan.preset_from_operation({'name': 'x'}, values, {}, 'millimeters')
+        p = plan.preset_from_operation({'name': 'x', 'use-stepdown': True}, values, {},
+                                       'millimeters')
         assert p['v_c'] == pytest.approx(125) and p['v_f'] == 800
         assert p['f_z'] == pytest.approx(0.15) and p['stepdown'] == pytest.approx(6.0)
+
+    @pytest.mark.parametrize('base, written', [
+        ({'name': 'x', 'use-stepdown': True, 'use-stepover': False}, {'stepdown'}),
+        ({'name': 'x', 'use-stepdown': False, 'use-stepover': True}, {'stepover'}),
+        ({'name': 'x'}, set()),
+        (None, set()),
+    ])
+    def test_stepdown_and_stepover_are_written_only_where_the_preset_uses_them(self, base,
+                                                                               written):
+        values = {'tool_stepdown': 0.15, 'tool_stepover': 0.09, 'tool_feedCutting': 800.0}
+        typed = {'tool_stepdown': '1.5 mm', 'tool_stepover': '0.9 mm'}
+        p = plan.preset_from_operation(base, values, typed, 'millimeters')
+        assert {k for k in ('stepdown', 'stepover') if k in p} == written
+        assert {e for e in p.get('expressions', {})} == {f'tool_{k}' for k in written}
+        assert {k: v for k, v in p.items() if k.startswith('use-')} == {
+            k: v for k, v in (base or {}).items() if k.startswith('use-')}
 
     def test_only_typed_values_become_expressions_not_fusion_default_formulas(self):
         expressions = {
