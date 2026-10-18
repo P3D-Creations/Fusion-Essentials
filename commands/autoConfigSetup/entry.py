@@ -2,6 +2,7 @@ import adsk.core, adsk.fusion, adsk.cam, traceback
 import os
 import json
 from ...lib import fusion360utils as futil
+from .. import dialog_size
 from ... import config
 from ... import shared_state
 
@@ -628,6 +629,7 @@ def _read_cfg_from_inputs(inputs):
 def command_created(args: adsk.core.CommandCreatedEventArgs):
     global _selected_tokens
     futil.log(f'{CMD_NAME} Command Created Event')
+    dialog_size.apply(args.command, 540, 660)
     futil.add_handler(args.command.execute, command_execute, local_handlers=local_handlers)
     futil.add_handler(args.command.inputChanged, command_input_changed, local_handlers=local_handlers)
     futil.add_handler(args.command.destroy, command_destroy, local_handlers=local_handlers)

@@ -12,7 +12,7 @@
     width: 100%; box-sizing: border-box; padding: 4px 6px; margin-bottom: 4px;
     border: 1px solid #b0b0b0; border-radius: 3px; font-size: 12px;
   }
-  #toolbar { display: flex; gap: 6px; align-items: center; margin-bottom: 4px; }
+  #toolbar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 4px; }
   button {
     padding: 3px 8px; font-size: 12px; cursor: pointer;
     border: 1px solid #a0a0a0; border-radius: 3px; background: #ffffff;
@@ -20,9 +20,10 @@
   button:hover { background: #e8e8e8; }
   #count { margin-left: auto; color: #666; font-size: 11px; }
   #list { flex: 1 1 auto; overflow-y: auto; border: 1px solid #cfcfcf; background: #ffffff; border-radius: 3px; }
+  /* Long component names and paths wrap rather than being cut off at the palette's width. */
   .row {
     padding: 4px 6px; border-bottom: 1px solid #eee; cursor: pointer;
-    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    white-space: normal; overflow-wrap: anywhere;
   }
   .row:hover { background: #dbeeff; }
   .row .name { font-weight: 600; }
@@ -35,6 +36,20 @@
   #status {
     flex: 0 0 auto; margin-top: 4px; padding: 3px 4px; color: #333;
     font-size: 11px; min-height: 14px; border-top: 1px solid #ddd;
+  }
+  @media (prefers-color-scheme: dark) {
+    html, body { color: #e3e3e3; background: #2b2f36; }
+    #filter { background: #1f2329; color: #e3e3e3; border-color: #4a515c; }
+    button { background: #3a404a; color: #e3e3e3; border-color: #555d69; }
+    button:hover { background: #474e5a; }
+    #count { color: #a8afb9; }
+    #list { background: #1f2329; border-color: #3d434d; }
+    .row { border-bottom-color: #343a43; }
+    .row:hover { background: #2d4560; }
+    .row .path { color: #9aa3ad; }
+    .row.hidden .name, .row.hidden .path { color: #6c737d; }
+    .row .tag { color: #f0b35a; background: #4a3a1c; border-color: #6e5528; }
+    #status { color: #c9ced5; border-top-color: #3d434d; }
   }
 </style>
 

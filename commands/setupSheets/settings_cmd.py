@@ -1,6 +1,8 @@
 """'Settings' command handler — presents a dialog for user configuration."""
 
 import adsk.core  # type: ignore
+
+from .. import dialog_size
 import traceback
 
 
@@ -23,6 +25,7 @@ class _SettingsCreatedHandler(adsk.core.CommandCreatedEventHandler):
             from .settings_store import load_settings
 
             cmd = args.command
+            dialog_size.apply(cmd, 600, 680)
             inputs = cmd.commandInputs
             settings = load_settings()
 

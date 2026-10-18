@@ -349,7 +349,7 @@ def start():
             False,               # isVisible (shown on demand by Setup command)
             True,                # showCloseButton
             True,                # isResizable
-            300,                 # width
+            360,                 # width (rows wrap below this)
             400,                 # height
         )
         try:

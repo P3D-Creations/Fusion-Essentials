@@ -1,6 +1,7 @@
 import adsk.core, adsk.fusion
 import os
 from ...lib import fusion360utils as futil
+from .. import dialog_size
 from ... import config
 from ... import shared_state
 from ...timer import Timer, format_timer
@@ -148,6 +149,7 @@ def command_created(args: adsk.core.CommandCreatedEventArgs):
     # General logging for debug.
     settings = shared_state.load_settings(CMD_ID)
     futil.log(f'{CMD_NAME} Command Created Event')
+    dialog_size.apply(args.command, 380, 300)
     futil.add_handler(args.command.execute, command_execute, local_handlers=local_handlers)
     futil.add_handler(args.command.executePreview, command_preview, local_handlers=local_handlers)
     futil.add_handler(args.command.destroy, command_destroy, local_handlers=local_handlers)
