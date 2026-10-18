@@ -23,8 +23,8 @@ ONE PAGE DOES THE WHOLE JOB
 MESSAGES (page <-> Python; all JSON, every request carries 'rid', every reply echoes it)
     page -> Python   adsk.fusionSendData(action, json): 'init', 'plan', 'apply', 'selection',
                      'cancel'. 'plan' and 'apply' take a mode from app_data.MODES. The reply is
-                     returned as returnData AND sent as sendInfoToHTML('reply', json); the page
-                     keeps the first one per rid.
+                     returned ONCE, as returnData (the promise fusionSendData returns); a plan's
+                     drawings travel once, as its 'svgs' map (app_data.Thumbs).
     Python -> page   sendInfoToHTML('preselect', json) when an entry point opens the page while
                      it is already loaded. Shapes are documented in app_data and the page.
     Every adsk call runs inside the incomingFromHTML handler, on Fusion's main thread.
@@ -139,7 +139,9 @@ def start():
     futil.add_handler(ui.markingMenuDisplaying, _marking_menu)
     integration.start(_open_palette, _dialog_buttons_enabled,
                       lambda text: futil.log(text, force_console=True))
-    _walk_libraries()
+    # The library walk is a network read of up to MAX_FOLDERS folders: it waits for the first
+    # palette open (_on_init); Settings shows the machine rows stored by an earlier walk.
+    _refresh_machine_sections()
 
 
 def _dialog_buttons_enabled():
@@ -180,9 +182,15 @@ def _walk_libraries():
     except Exception:
         _library_pairs, _library_notes = [], ['the library walk failed - see the Text Commands log']
         futil.log(f'{CMD_NAME}: library walk failed\n' + traceback.format_exc())
+    _refresh_machine_sections(_library_pairs if walked else ())
+
+
+def _refresh_machine_sections(pairs=()):
+    """Add a settings row pair for each machine folder in pairs, then rebuild the Settings
+    sections from every stored row (no network read)."""
     try:
         rows = {}
-        for machine_id, name in app_data.machine_folders(_library_pairs) if walked else ():
+        for machine_id, name in app_data.machine_folders(pairs):
             rows.setdefault(machines.rpm_key(machine_id), machines.rpm_row(name))
             rows.setdefault(machines.match_key(machine_id), machines.match_row(name))
         if rows:
@@ -254,6 +262,10 @@ def _open_palette(preselect):
         except Exception:
             pass
         return      # the page asks for 'init' when it loads and receives the preselection there
+    if not _palette_handlers:
+        # A palette left over by an earlier load of the add-in (its stop() did not delete it)
+        # has no handler in this load: without one every page request goes unanswered.
+        futil.add_handler(palette.incomingFromHTML, _from_palette, local_handlers=_palette_handlers)
     palette.isVisible = True
     if preselect is not None:
         try:
@@ -288,17 +300,10 @@ def _from_palette(args: adsk.core.HTMLEventArgs):
                                        'log.'}
     reply['rid'] = rid
     reply['action'] = action
-    text = json.dumps(reply)
     try:
-        args.returnData = text
+        args.returnData = json.dumps(reply)
     except Exception:
-        pass
-    palette = ui.palettes.itemById(PALETTE_ID)
-    if palette is not None and action != 'cancel':
-        try:
-            palette.sendInfoToHTML('reply', text)
-        except Exception:
-            futil.log(f'{CMD_NAME}: reply not sent\n' + traceback.format_exc())
+        futil.log(f'{CMD_NAME}: reply not sent\n' + traceback.format_exc(), force_console=True)
 
 
 def _settings():
@@ -419,7 +424,7 @@ def _scoped_ops(data):
     return rows, every, notes
 
 
-def _plan_pull(data, settings, labels, method):
+def _plan_pull(data, settings, labels, method, thumbs):
     url = data.get('library') or ''
     if not url:
         raise app_data.PageError('Select the library to update from.')
@@ -428,13 +433,13 @@ def _plan_pull(data, settings, labels, method):
     loaded, load_notes = _load_libraries([url])
     if not loaded:
         raise app_data.PageError(f'The library {labels.get(url, url)!r} could not be loaded.')
-    rows, state = app_data.pull_plan(ops, every, loaded[0]['tools'], method, _svg)
+    rows, state = app_data.pull_plan(ops, every, loaded[0]['tools'], method, thumbs)
     suggestion = app_data.scope_suggestion(ops, _library_pairs or [], settings)
     notes += load_notes + app_data.suggestion_notes(suggestion, [url], labels)
     return {'rows': rows, 'notes': notes, 'suggestion': suggestion}, state
 
 
-def _plan_push(data, settings, labels, method):
+def _plan_push(data, settings, labels, method, thumbs):
     urls = _known_urls(list(data.get('libraries') or []))
     if not urls:
         raise app_data.PageError('Select at least one library to push to.')
@@ -450,13 +455,14 @@ def _plan_push(data, settings, labels, method):
     if not loaded:
         raise app_data.PageError('None of the selected libraries could be loaded.')
     sources = app_data.push_sources(entries, use_values)
-    rows, state = app_data.push_plan(sources, loaded, method, settings, labels, _svg)
+    rows, state = app_data.push_plan(sources, loaded, method, settings, labels, thumbs,
+                                     library.write_note)
     suggestion = app_data.scope_suggestion(ops, _library_pairs or [], settings)
     notes += load_notes + app_data.suggestion_notes(suggestion, urls, labels)
     return {'rows': rows, 'notes': notes, 'suggestion': suggestion}, state
 
 
-def _plan_audit(data, settings, labels, _method):
+def _plan_audit(data, settings, labels, _method, thumbs):
     urls = _known_urls(list(data.get('libraries') or []))
     if not urls:
         raise app_data.PageError('Select at least one library to audit.')
@@ -466,7 +472,7 @@ def _plan_audit(data, settings, labels, _method):
     if len(capped) < len(loaded):
         notes.append(f'{len(loaded) - len(capped)} selected library(ies) are in no machine folder '
                      'with an RPM cap (Settings > Tool Sync) and were not audited.')
-    rows, state = app_data.audit_plan(loaded, settings, labels, _svg)
+    rows, state = app_data.audit_plan(loaded, settings, labels, thumbs, library.write_note)
     return {'rows': rows, 'notes': notes}, state
 
 
@@ -483,23 +489,23 @@ def _document_tool_list(cam):
     return [(i, json.loads(doc_lib.item(i).toJson())) for i in range(doc_lib.count)]
 
 
-def _plan_clean(_data, _settings_, _labels, _method):
+def _plan_clean(_data, _settings_, _labels, _method, thumbs):
     cam = _cam_or_refuse()
     doc_tools = _document_tool_list(cam)
     usage = _engine(library, 'document_tool_usage', 'Clean Unused Tools')(cam)
     rows = _engine(document_tools, 'plan_clean', 'Clean Unused Tools')(doc_tools, usage)
-    page, state, notes = app_data.clean_view(rows, doc_tools, _svg)
+    page, state, notes = app_data.clean_view(rows, doc_tools, thumbs)
     return {'rows': page, 'notes': notes, 'tool_count': len(doc_tools)}, state
 
 
-def _plan_dedupe(_data, _settings_, _labels, _method):
+def _plan_dedupe(_data, _settings_, _labels, _method, thumbs):
     cam = _cam_or_refuse()
     doc_tools = _document_tool_list(cam)
     usage = _engine(library, 'document_tool_usage', 'Deduplicate Tools')(cam)
     groups = _engine(document_tools, 'find_duplicates', 'Deduplicate Tools')(doc_tools)
     rows = _engine(document_tools, 'plan_dedupe', 'Deduplicate Tools')(
         groups, usage, app_data.numbers_in_use(doc_tools))
-    page, state, notes = app_data.dedupe_view(rows, doc_tools, usage, _svg)
+    page, state, notes = app_data.dedupe_view(rows, doc_tools, thumbs)
     return {'rows': page, 'notes': notes, 'tool_count': len(doc_tools),
             'numbers_in_use': sorted(app_data.numbers_in_use(doc_tools))}, state
 
@@ -521,18 +527,20 @@ def _preset_operation(data):
     return op, row, row['tool']
 
 
-def _plan_preset(data, _settings_, _labels, _method):
+def _plan_preset(data, _settings_, _labels, _method, thumbs):
     op, row, tool_json = _preset_operation(data)
     preset_name, new_name = app_data.preset_request(data, row)
+    requested = 'update' if new_name is None else 'new'
     values, expressions = library.operation_cutting_values(op)
     if new_name == '':
-        result = {'mode': 'new', 'target': '', 'diff': [], 'unchanged': False, 'collision': None}
+        result = app_data.blank_preset_plan()
     else:
         result = _engine(presets, 'plan_preset_save', 'Save preset')(
             tool_json, preset_name, values, expressions, new_name=new_name)
-    view = app_data.preset_view(result, row, tool_json, _svg)
-    state = {'mode': 'preset', 'plan': result, 'op_id': row['ref'], 'tool': tool_json,
-             'preset': row.get('preset', ''), 'values': values, 'name': row['name']}
+    view = app_data.preset_view(result, row, tool_json, thumbs, requested)
+    state = {'mode': 'preset', 'plan': result, 'action': requested, 'op_id': row['ref'],
+             'tool': tool_json, 'preset': row.get('preset', ''), 'values': values,
+             'name': row['name']}
     return {'rows': [], 'notes': [], 'preset': view}, state
 
 
@@ -544,32 +552,35 @@ def _on_plan(data):
     mode = data.get('mode')
     if mode not in _PLANNERS:
         raise app_data.PageError(f'Unknown mode {mode!r}; expected one of {app_data.MODES}.')
+    thumbs = app_data.Thumbs(_svg)
     reply, state = _PLANNERS[mode](data, _settings(), dict(_library_pairs or []),
-                                   data.get('method') or matching.DEFAULT_METHOD)
+                                   data.get('method') or matching.DEFAULT_METHOD, thumbs)
     _session['plan_id'] += 1
     _session['state'] = state
     _session['document'] = library.document_identity()
-    return dict({'ok': True, 'plan_id': _session['plan_id'], 'mode': mode, 'suggestion': None},
-                **reply)
+    return dict({'ok': True, 'plan_id': _session['plan_id'], 'mode': mode, 'suggestion': None,
+                 'svgs': thumbs.svgs}, **reply)
 
 
-def _apply_clean(data, state):
-    targets, results = app_data.clean_writes(data, state)
+def _apply_clean(data, state, results):
+    targets, refused = app_data.clean_writes(data, state)
+    results += refused
     if not targets:
-        return results
+        return
     cam = _cam_or_refuse()
     remove = _engine(library, 'remove_document_tools', 'Clean Unused Tools')
     usage = _engine(library, 'document_tool_usage', 'Clean Unused Tools')(cam)
     targets, refused = app_data.clean_recheck(targets, _document_tool_list(cam), usage)
     results += refused
     if not targets:
-        return results
+        return
     before = cam.documentToolLibrary.count
     try:
         removed, failed = remove(cam, [t['index'] for t in targets])
     except Exception as e:
         futil.log(f'{CMD_NAME}: remove_document_tools raised\n' + traceback.format_exc())
-        removed, failed = [], [(t['index'], f'The removal raised {type(e).__name__}: {e}.')
+        removed, failed = [], [{'index': t['index'], 'guid': t['guid'], 'name': t['name'],
+                                'why': f'The removal raised {type(e).__name__}: {e}.'}
                                for t in targets]
     results += app_data.clean_results(targets, removed, failed)
     after = cam.documentToolLibrary.count
@@ -577,35 +588,35 @@ def _apply_clean(data, state):
         results.append(app_data.result_line('', 'failed', f'The document tool library holds '
                                             f'{after} tools after the removal; '
                                             f'{before - len(removed or ())} were expected.'))
-    return results
 
 
-def _apply_dedupe(data, state):
+def _apply_dedupe(data, state, results):
     cam = _cam_or_refuse()
-    apply_dedupe = _engine(document_tools, 'apply_dedupe', 'Deduplicate Tools')
+    apply_dedupe = _engine(library, 'apply_dedupe', 'Deduplicate Tools')
     doc_tools = _document_tool_list(cam)
-    decisions, results = app_data.dedupe_decisions(data, state,
+    decisions, refused = app_data.dedupe_decisions(data, state,
                                                    app_data.numbers_in_use(doc_tools))
+    results += refused
     decisions, refused = app_data.dedupe_recheck(decisions, state, doc_tools)
     results += refused
-    if decisions:
-        rows = [state['rows'][row_id]['row'] for row_id in decisions]
-        try:
-            raw = apply_dedupe(cam, rows, decisions)
-        except Exception as e:
-            futil.log(f'{CMD_NAME}: apply_dedupe raised\n' + traceback.format_exc())
-            raw = [{'row': row_id, 'status': 'failed', 'message': f'Deduplicate raised '
-                    f'{type(e).__name__}: {e}. Select Refresh and check the document tools.'}
-                   for row_id in decisions]
-        results += app_data.engine_results(raw, list(decisions))
-    return results
+    if not decisions:
+        return
+    rows = [state['rows'][row_id]['row'] for row_id in decisions]
+    try:
+        report = apply_dedupe(cam, rows, decisions)
+    except Exception as e:
+        futil.log(f'{CMD_NAME}: apply_dedupe raised\n' + traceback.format_exc())
+        report = {'errors': [{'row': row_id, 'why': f'Deduplicate raised {type(e).__name__}: {e}. '
+                              'Select Refresh and check the document tools.'}
+                             for row_id in decisions]}
+    results += app_data.dedupe_results(report, state, list(decisions))
 
 
-def _apply_preset(data, state):
+def _apply_preset(data, state, results):
     result = app_data.preset_check(data, state)
     apply_save = _engine(presets, 'apply_preset_save', 'Save preset')
     op, row, tool_json = _preset_operation({'operation_ids': [state['op_id']]})
-    target = f"preset {result.get('target')} on {toolrecord.summarize(tool_json)['name']}"
+    target = f"preset {result.get('name', '')} on {toolrecord.summarize(tool_json)['name']}"
     if not sync.same_value(tool_json, state['tool']) or row.get('preset', '') != state['preset']:
         raise app_data.PageError("The operation's tool or preset changed since the preview. "
                                  'Select Preview again.')
@@ -614,29 +625,31 @@ def _apply_preset(data, state):
                                  'Select Preview again.')
     new_json = apply_save(tool_json, result)
     try:
-        ok, why = library.update_document_tool(op, new_json)
+        ok, why, detail = library.write_operation_tool(_cam_or_refuse(), op, new_json,
+                                                       preset_name=result.get('name', ''))
     except Exception as e:
-        ok, why = False, f'{type(e).__name__}: {e}'
+        ok, why, detail = False, f'{type(e).__name__}: {e}', {}
     done = 'Preset updated on the document tool.' if result['mode'] == 'update' else \
         'Preset saved to the document tool.'
-    return [app_data.result_line('preset', 'done' if ok else 'failed', done if ok else why, None,
-                                 target)]
+    results.append(app_data.result_line('preset', 'done' if ok else 'failed',
+                                        _message(done if ok else '', why, detail), None, target))
 
 
-def _apply_library_modes(data, state):
+def _apply_library_modes(data, state, results):
     mode = state['mode']
     if mode == 'pull':
-        writes, results = app_data.pull_writes(data, state)
-        return results + _relink(writes)
+        writes, refused = app_data.pull_writes(data, state)
+        results += refused
+        _relink(writes, results)
+        return
     if mode == 'push':
-        by_url, documents, results = app_data.push_writes(data, state)
-        for url, writes in by_url.items():
-            results += _write_library(url, writes)
-        return results + _update_document_tools(documents)
-    by_url, results = app_data.audit_writes(data, state)
+        by_url, documents, refused = app_data.push_writes(data, state)
+    else:
+        (by_url, refused), documents = app_data.audit_writes(data, state), []
+    results += refused
     for url, writes in by_url.items():
         results += _write_library(url, writes)
-    return results
+    _update_document_tools(documents, results)
 
 
 _APPLIERS = {'pull': _apply_library_modes, 'push': _apply_library_modes,
@@ -653,8 +666,20 @@ def _on_apply(data):
         raise app_data.PageError('The active document changed since the preview. Activate it '
                                  'again, or select Preview again.')
     mode = state['mode']
-    results = _APPLIERS[mode](data, state)
-    _session['state'] = None        # the plan's JSON is stale once anything was written
+    _session['state'] = None        # the plan's JSON is stale once anything is written
+    results = []                    # each applier appends as it goes, so a raise keeps the record
+    try:
+        _APPLIERS[mode](data, state, results)
+    except app_data.PageError as refusal:
+        if not results:
+            raise
+        results.append(app_data.result_line('', 'failed', str(refusal)))
+    except Exception as e:
+        futil.log(f'{CMD_NAME} {mode}: apply raised\n' + traceback.format_exc(), force_console=True)
+        results.append(app_data.result_line('', 'failed', f'Apply stopped: {type(e).__name__}: '
+                                            f'{e}. A row without a result here may or may not '
+                                            'have been written. Select Preview to read the '
+                                            'tools again. Details are in the Text Commands log.'))
     summary = app_data.summary(results)
     futil.log(f'{CMD_NAME} {mode}: {summary}\n' + '\n'.join(
         f"  {r['status']}: {r['target'] or r['row']} - {r['message']}" for r in results),
@@ -685,46 +710,71 @@ def _operations_by_id():
     return {str(op.operationId): op for op in library.document_operations()}
 
 
-def _relink(writes):
-    results = []
-    ops = _operations_by_id() if writes else {}
+def _message(done, why, detail):
+    """A result message: the outcome, then the write's note or reason, then its notes."""
+    parts = [done, app_data.sentence(why)] + list((detail or {}).get('notes') or ())
+    return ' '.join(p for p in parts if p) or 'The write reported no result.'
+
+
+def _present(ops_by_id, write, ref, results):
+    """The write's operations still in the document; a failed line for each one that is not."""
+    found = []
+    for line in write['operations']:
+        op = ops_by_id.get(line['id'])
+        if op is None:
+            results.append(app_data.result_line(write['row'], 'failed', 'The operation is no '
+                                                'longer in the document.', ref, line['name']))
+        else:
+            found.append((line, op))
+    return found
+
+
+def _relink(writes, results):
+    """Pull: each row's operations onto ONE document tool built from its JSON (library.replace_tool),
+    refused when an operation's tool changed after the preview. One line per operation."""
+    ops_by_id = _operations_by_id() if writes else {}
     for write in writes:
-        for line in write['operations']:
-            op = ops.get(line['id'])
-            if op is None:
-                results.append(app_data.result_line(write['row'], 'failed', 'The operation is no '
-                                                'longer in the document.', write['ref'],
-                                                line['name']))
-                continue
-            try:
-                ok, why = library.relink_operation(op, write['tool'], line['preset'])
-            except Exception as e:
-                ok, why = False, f'{type(e).__name__}: {e}'
-            results.append(app_data.result_line(write['row'], 'done' if ok else 'failed',
-                                            'Tool replaced.' if ok else why, write['ref'],
-                                            line['name']))
-    return results
+        found = _present(ops_by_id, write, write['ref'], results)
+        if not found:
+            continue
+        try:
+            _ok, why, detail = library.replace_tool(_cam_or_refuse(), [op for _l, op in found],
+                                                    write['tool'], write['before'])
+        except Exception as e:
+            why, detail = f'{type(e).__name__}: {e}', {}
+        per_op = list((detail or {}).get('operations') or ())      # in the order ops were given
+        group_notes = {'notes': (detail or {}).get('notes') or ()}
+        for n, (line, _op) in enumerate(found):
+            row = per_op[n] if n < len(per_op) else None
+            if row is None:
+                good, text = False, app_data.sentence(why) or 'The relink reported no result.'
+            elif row['ok']:
+                good, text = True, _message('Tool replaced.', row['why'],
+                                            group_notes if n == 0 else None)
+            else:
+                good, text = False, _message('', row['why'], group_notes if n == 0 else None)
+            results.append(app_data.result_line(write['row'], 'done' if good else 'failed', text,
+                                                write['ref'], line['name']))
 
 
-def _update_document_tools(documents):
-    results = []
-    ops = _operations_by_id() if documents else {}
+def _update_document_tools(documents, results):
+    """Push 'also save to the document tool': ONE write per source tool (library.write_planned_tool),
+    refused when an operation's tool changed after the preview. One line per row."""
+    ops_by_id = _operations_by_id() if documents else {}
     for doc in documents:
-        for line in doc['operations']:
-            op = ops.get(line['id'])
-            if op is None:
-                results.append(app_data.result_line(doc['row'], 'failed', 'The operation is no '
-                                                'longer in the document.', 'document',
-                                                line['name']))
-                continue
-            try:
-                ok, why = library.update_document_tool(op, doc['tool'])
-            except Exception as e:
-                ok, why = False, f'{type(e).__name__}: {e}'
-            results.append(app_data.result_line(doc['row'], 'done' if ok else 'failed',
-                                            'Document tool preset updated.' if ok else why,
-                                            'document', line['name']))
-    return results
+        found = _present(ops_by_id, doc, 'document', results)
+        if not found:
+            continue
+        target = toolrecord.summarize(doc['before'])['name']
+        try:
+            ok, why, detail = library.write_planned_tool(_cam_or_refuse(), [op for _l, op in found],
+                                                         doc['tool'], doc['before'])
+        except Exception as e:
+            ok, why, detail = False, f'{type(e).__name__}: {e}', {}
+        results.append(app_data.result_line(
+            doc['row'], 'done' if ok else 'failed',
+            _message('Document tool preset updated.' if ok else '', why, detail),
+            'document', target))
 
 
 def _write_library(url, writes):
@@ -732,30 +782,34 @@ def _write_library(url, writes):
     _lib, stored = library.load_library(url)
     if stored is None:
         return [app_data.result_line(w['row'], 'failed', 'The library could not be read again '
-                                 'before writing.', w['ref'], f"{w['name']} in {url}") for w in writes]
+                                     'before writing.', w['ref'], f"{w['name']} in {url}")
+                for w in writes]
     merged, indices, results = app_data.merge_library_writes(stored, writes)
     if not indices:
         return results
-    ok, why = library.save_library(url, merged, indices)
+    try:
+        ok, why = library.save_library(url, merged, indices)
+    except Exception as e:
+        ok, why = False, f'the library write raised {type(e).__name__}: {e}'
     for w in writes:
         if w['index'] in indices:
             results.append(app_data.result_line(w['row'], 'done' if ok else 'failed',
-                                            'Written and verified.' if ok else why, w['ref'],
-                                            f"{w['name']} in {url}"))
+                                                'Written and verified.' if ok else
+                                                app_data.sentence(why), w['ref'],
+                                                f"{w['name']} in {url}"))
     return results
 
 
 # =============================================================================================
-# ENGINE WIRING - the document-library engine is built on another branch.
+# ENGINE WIRING - the engine functions each view needs:
 #   document_tools.plan_clean(doc_tools, usage) -> rows
 #   document_tools.find_duplicates(doc_tools) -> groups
 #   document_tools.plan_dedupe(groups, usage, number_in_use) -> rows
-#   document_tools.apply_dedupe(cam, rows, decisions) -> results
+#   library.apply_dedupe(cam, rows, decisions) -> report dict (app_data.dedupe_results)
 #   presets.plan_preset_save(doc_tool_json, op_preset_name, op_values, op_expressions,
 #                            new_name=None) -> plan;  presets.apply_preset_save(json, plan)
 #   library.document_tool_usage(cam) -> {index: [op names]}
-#   library.remove_document_tools(cam, indices) -> (removed, [(index, why)])
-# TODO(engine merge): drop the import guards once document_tools.py and presets.py are merged.
+#   library.remove_document_tools(cam, indices) -> ([removed dict], [failed dict]), keyed by guid
 # A missing module or name refuses only its own view; the page and the other modes still load.
 # =============================================================================================
 try:
@@ -768,9 +822,10 @@ try:
 except Exception:
     presets = None
     futil.log(f'{CMD_NAME}: presets is not available\n' + traceback.format_exc())
-_ENGINE_NAMES = ((library, 'library', ('document_tool_usage', 'remove_document_tools')),
-                 (document_tools, 'document_tools',
-                  ('plan_clean', 'find_duplicates', 'plan_dedupe', 'apply_dedupe')),
+_ENGINE_NAMES = ((library, 'library', ('document_tool_usage', 'remove_document_tools',
+                                       'apply_dedupe')),
+                 (document_tools, 'document_tools', ('plan_clean', 'find_duplicates',
+                                                     'plan_dedupe')),
                  (presets, 'presets', ('plan_preset_save', 'apply_preset_save')))
 
 

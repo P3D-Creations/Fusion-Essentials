@@ -37,7 +37,8 @@ KEY_LABELS = {
     'n': 'Spindle speed', 'n_ramp': 'Ramp spindle speed', 'v_c': 'Surface speed',
     'v_f': 'Cutting feed', 'v_f_plunge': 'Plunge feed', 'v_f_ramp': 'Ramp feed',
     'v_f_leadIn': 'Lead-in feed', 'v_f_leadOut': 'Lead-out feed',
-    'v_f_transition': 'Transition feed', 'f_z': 'Feed per tooth', 'f_n': 'Feed per revolution',
+    'v_f_transition': 'Transition feed', 'v_f_retract': 'Retract feed',
+    'f_z': 'Feed per tooth', 'f_n': 'Feed per revolution',
     'stepdown': 'Stepdown', 'stepover': 'Stepover', 'tool-coolant': 'Coolant',
     'ramp-angle': 'Ramp angle',
 }
@@ -45,7 +46,7 @@ _IGNORED_KEYS = ('guid', 'name', 'expressions')
 
 
 def _norm(name):
-    return ' '.join(str(name or '').split()).casefold()
+    return sync.preset_key(name)
 
 
 def rename_collision(name, existing_names):

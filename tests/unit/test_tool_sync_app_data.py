@@ -13,10 +13,11 @@ from pathlib import Path
 
 import pytest
 
-from test_tool_sync_core import TOOL, _lib_tool, _load, tool
+from test_tool_sync_core import PRESET, TOOL, _lib_tool, _load, tool
 
 app_data = _load('app_data')
 machines, sync = _load('machines'), _load('sync')
+document_tools, presets = _load('document_tools'), _load('presets')
 
 KERN_URL = 'hub://Shop Hub/Kern/Fraisa.hub'
 KERN = machines.rpm_key('hub://Shop Hub/Kern')
@@ -192,12 +193,15 @@ class TestPullPlan:
         everything = scoped + [_op('2', 'Pocket', tool(), preset='Finishing'),
                                _op('3', 'Other', tool(guid='g-other'))]
         lib = [(0, _lib_tool(description='Library name', geometry=dict(TOOL['geometry'], LB=2.0)))]
-        rows, state = app_data.pull_plan(scoped, everything, lib, 'product_id', _svg)
+        thumbs = app_data.Thumbs(_svg)
+        rows, state = app_data.pull_plan(scoped, everything, lib, 'product_id', thumbs)
         row = rows[0]
         assert row['status'] == 'match' and row['chosen'] == '0'
         assert row['left']['operations'] == ['Face']
         assert row['left']['all_operations'] == ['Face', 'Pocket']
-        assert row['left']['svg'] == '<svg id="t"></svg>'
+        # Cards carry a key; the one drawing both cards share crosses to the page once.
+        assert thumbs.svgs == {row['left']['svg']: '<svg id="t"></svg>'}
+        assert row['candidates'][0]['svg'] == row['left']['svg']
         fields = {(c['group'], c['field']): (c['before'], c['after'])
                   for c in row['candidates'][0]['changes']}
         assert fields[('name', 'description')] == ('1/4" 3FL Bull', 'Library name')
@@ -337,15 +341,37 @@ class TestPushWrites:
         assert len(by_url[KERN_URL]) == 1
         assert results[0]['status'] == 'failed' and 'also the target' in results[0]['message']
 
-    def test_document_update_only_when_asked_and_allowed(self):
-        sources = app_data.push_sources([_entry('1', 'Face', tool())], True)
+    def test_document_update_only_when_asked_and_once_per_tool(self):
+        sources = app_data.push_sources([_entry('1', 'Face', tool()), _entry('2', 'Pocket', tool())],
+                                        True)
         _rows, state = app_data.push_plan(sources, [], 'product_id', {}, {})
         _by_url, docs, _ = app_data.push_writes({'rows': [{'id': 's0', 'update_document': False}]},
                                                 state)
         assert docs == []
         _by_url, docs, _ = app_data.push_writes({'rows': [{'id': 's0', 'update_document': True}]},
                                                 state)
-        assert docs[0]['tool']['start-values']['presets'][0]['n'] == 8000
+        (doc,) = docs                                   # two operations, one tool: one write
+        assert doc['tool']['start-values']['presets'][0]['n'] == 8000
+        assert doc['before'] == tool() and [o['name'] for o in doc['operations']] == ['Face', 'Pocket']
+
+    def test_a_negative_or_unknown_candidate_ref_is_refused(self):
+        libs = [{'url': KERN_URL, 'tools': [(0, _lib_tool()), (1, _lib_tool(guid='l2'))]}]
+        _rows, state = self._plan(libs)
+        for ref in ('-1', '2', 'x'):
+            by_url, _docs, results = app_data.push_writes({'rows': [{'id': 's0', 'candidates': [
+                {'ref': ref, 'enabled': True, 'groups': ['name']}]}]}, state)
+            assert by_url == {} and results[0]['status'] == 'failed', ref
+            assert 'not in the preview' in results[0]['message']
+
+    def test_a_hub_target_carries_the_replace_note_on_push_and_audit(self):
+        cloud = 'cloud://Kern/Mills'
+        libs = [{'url': KERN_URL, 'tools': [(0, _lib_tool())]}, {'url': cloud, 'tools': [(0, _lib_tool())]}]
+        note = lambda url: 'saved by replacing it' if url.startswith('hub://') else ''  # noqa: E731
+        sources = app_data.push_sources([_entry('1', 'Face', tool(description='Renamed'))], False)
+        rows, _ = app_data.push_plan(sources, libs, 'product_id', {}, {}, None, note)
+        assert [c['notes'] for c in rows[0]['candidates']] == [['Saved by replacing it.'], []]
+        audit, _ = app_data.audit_plan(libs, {KERN: {'default': 6000}}, {}, None, note)
+        assert [r['notes'] for r in audit] == [['Saved by replacing it.']]
 
 
 class TestLibraryWrites:
@@ -500,135 +526,169 @@ def _doc_tools():
                  geometry={'DC': 6.0, 'NOF': 2}, **{'post-process': {'number': 3}}))]
 
 
-class TestClean:
-    def test_rows_name_the_tool_number_and_diameter_in_its_own_unit(self):
-        rows, state, notes = app_data.clean_view([1, {'index': 2, 'note': 'untick me'}, {'index': 7}],
-                                                 _doc_tools(), _svg)
-        assert [(r['title'], r['number'], r['diameter'], r['checked']) for r in rows] == [
-            ('Spare', 'T12', '0.2500 in', True), ('6mm Drill', 'T3', '6.000 mm', True)]
-        assert rows[1]['note'] == 'clear me'
-        assert len(notes) == 1 and '7' in notes[0]
-        assert json.loads(json.dumps(rows)) == rows and set(state['rows']) == {'c0', 'c1'}
+def _clean_plan(usage):
+    """The engine's rows piped into the adapter: document_tools.plan_clean -> clean_view."""
+    tools = _doc_tools()
+    return app_data.clean_view(document_tools.plan_clean(tools, usage), tools, _svg)
 
-    def test_only_checked_rows_become_targets(self):
-        _rows, state, _ = app_data.clean_view([1, 2], _doc_tools())
+
+class TestClean:
+    def test_unused_rows_are_checked_and_unknown_usage_rows_disabled_with_the_reason(self):
+        rows, _state, notes = _clean_plan({0: ['Face'], 1: []})          # d2's usage unreadable
+        assert [(r['guid'], r['title'], r['number'], r['diameter'], r['checked'], r['disabled'])
+                for r in rows] == [('d1', 'Spare', 'T12', '0.2500 in', True, False),
+                                   ('d2', '6mm Drill', 'T3', '6.000 mm', False, True)]
+        assert rows[0]['note'] == '' and \
+            rows[1]['note'] == 'Which operations use this tool could not be read.'
+        assert notes == [] and json.loads(json.dumps(rows)) == rows
+
+    def test_a_row_the_preview_disabled_is_refused_whatever_the_page_sends(self):
+        _rows, state, _ = _clean_plan({0: ['Face'], 1: []})
         targets, results = app_data.clean_writes({'rows': [{'id': 'c0', 'enabled': True},
-                                                            {'id': 'c1', 'enabled': False},
+                                                            {'id': 'c1', 'enabled': True},
                                                             {'id': 'zz', 'enabled': True}]}, state)
-        assert [t['index'] for t in targets] == [1]
-        assert [(r['status'], r['row']) for r in results] == [('skipped', 'c1'), ('failed', 'zz')]
+        assert [t['guid'] for t in targets] == ['d1']
+        assert [(r['row'], r['status']) for r in results] == [('c1', 'failed'), ('zz', 'failed')]
+        assert 'could not be read' in results[0]['message']
         with pytest.raises(app_data.PageError):
             app_data.clean_writes({'rows': []}, {'mode': 'dedupe', 'rows': {}})
 
-    def test_a_tool_changed_or_now_used_since_the_preview_is_not_removed(self):
-        _rows, state, _ = app_data.clean_view([0, 1, 2], _doc_tools())
+    def test_recheck_finds_the_tool_by_guid_and_refuses_changed_used_or_unreadable(self):
+        _rows, state, _ = _clean_plan({0: [], 1: [], 2: []})
         targets, _ = app_data.clean_writes({'rows': [{'id': i, 'enabled': True}
                                                      for i in ('c0', 'c1', 'c2')]}, state)
-        now = _doc_tools()
-        now[0] = (0, tool(guid='d0', description='edited'))
-        keep, refused = app_data.clean_recheck(targets, now, {1: ['Face']})
-        assert [t['index'] for t in keep] == [2]
+        now = [(i, t) for i, (_old, t) in enumerate(reversed(_doc_tools()))]   # d2, d1, d0
+        now[2] = (2, tool(guid='d0', description='edited'))
+        keep, refused = app_data.clean_recheck(targets, now, {0: [], 1: ['Face'], 2: []})
+        assert [(t['guid'], t['index']) for t in keep] == [('d2', 0)]       # its index moved
         assert ['changed since' in r['message'] for r in refused] == [True, False]
         assert 'Face' in refused[1]['message']
+        keep, refused = app_data.clean_recheck(targets[2:], now, {})         # usage unreadable now
+        assert keep == [] and 'could not be read' in refused[0]['message']
 
-    def test_every_target_gets_a_result_and_silence_is_a_failure(self):
-        targets = [{'row': f'c{i}', 'index': i, 'name': f'T{i}'} for i in range(3)]
-        results = app_data.clean_results(targets, [0], [(1, 'in use by Face')])
-        assert [(r['status'], r['message']) for r in results] == [
-            ('done', 'Removed from the document.'), ('failed', 'in use by Face'),
-            ('failed', 'The removal reported no result for this tool.')]
+    def test_results_read_the_engine_dicts_by_guid_and_report_lost_tools(self):
+        targets = [{'row': f'c{n}', 'guid': g, 'name': g, 'index': n}
+                   for n, g in enumerate(('d1', 'd2', 'd3'))]
+        removed = [{'index': 1, 'guid': 'd1', 'name': 'Spare'}]
+        failed = [{'index': 2, 'guid': 'd2', 'name': 'Drill', 'why': 'used by 1 operation(s): Face'},
+                  {'index': 0, 'guid': 'd0', 'name': 'Bull', 'lost': True,
+                   'why': 'this tool was not meant to be removed but is gone from the library'}]
+        out = app_data.clean_results(targets, removed, failed)
+        assert [(r['row'], r['status'], r['message']) for r in out] == [
+            ('c0', 'done', 'Removed from the document.'),
+            ('c1', 'failed', 'Used by 1 operation(s): Face.'),
+            ('c2', 'failed', 'The removal reported no result for this tool.'),
+            ('', 'failed', 'This tool was not meant to be removed but is gone from the library.')]
 
 
 # ---------------------------------------------------------------------------------------------
 # Deduplicate Tools
 # ---------------------------------------------------------------------------------------------
-def _dedupe_rows():
-    identical = {'status': 'identical', 'keep': 0,
-                 'tools': [{'index': 0, 'uses': ['Face', 'Pocket']}, {'index': 1, 'uses': 1}],
-                 'relink': [{'op_name': 'Bore', 'op_id': 9, 'from_index': 1, 'to_index': 0}],
-                 'renumber_options': []}
-    near = {'id': 'n1', 'status': 'near', 'keep': None,
-            'tools': [{'index': 0, 'uses': 2, 'differences': [{'field': 'holder', 'value': 'HSK'}]},
-                      {'index': 2, 'uses': 0, 'differences': ['stick-out 1.5 in']}],
-            'relink': [], 'renumber_options': [{'index': 2, 'number': 13}]}
-    return [identical, near]
+def _dupes():
+    """d0 / d1: one cutter in one assembly (identical; T78 and T12). d2: the same cutter with a
+    longer stick-out (near), T78 like d0."""
+    return [(0, tool(guid='d0')),
+            (1, tool(guid='d1', **{'post-process': dict(TOOL['post-process'], number=12)})),
+            (2, tool(guid='d2', geometry=dict(TOOL['geometry'], LB=3.0)))]
+
+
+USAGE = {0: ['Face', 'Pocket'], 1: ['Contour'], 2: ['Bore']}
+
+
+def _dedupe_plan(usage=None, extra=None):
+    """find_duplicates -> plan_dedupe -> dedupe_view: (engine rows, (page, state, notes))."""
+    tools = _dupes()
+    rows = document_tools.plan_dedupe(document_tools.find_duplicates(tools),
+                                      USAGE if usage is None else usage,
+                                      app_data.numbers_in_use(tools))
+    rows += [dict(rows[-1], key=k) for k in extra or ()]
+    return rows, app_data.dedupe_view(rows, tools, _svg)
 
 
 class TestDedupe:
-    def test_groups_carry_the_kept_tool_relinks_and_differences(self):
-        rows, state, notes = app_data.dedupe_view(_dedupe_rows(), _doc_tools(),
-                                                  {0: ['Face', 'Pocket'], 1: ['Bore']}, _svg)
-        assert notes == [] and [r['id'] for r in rows] == ['d0', 'n1']
-        ident, near = rows
-        assert ident['keep'] == 0 and [t['uses'] for t in ident['tools']] == [2, 1]
-        assert ident['relink'] == [{'op_name': 'Bore', 'op_id': '9', 'from': 'T12 Spare',
+    def test_engine_rows_reach_the_page_named_by_guid(self):
+        _rows, (page, _state, notes) = _dedupe_plan()
+        assert notes == [] and [(r['id'], r['status']) for r in page] == [
+            ('dup-0-0', 'identical'), ('near-0', 'near')]
+        ident, near = page
+        assert (ident['keep'], ident['enabled']) == ('d0', True)
+        assert [(t['guid'], t['uses']) for t in ident['tools']] == [('d0', 2), ('d1', 1)]
+        assert ident['relink'] == [{'op_name': 'Contour', 'from': 'T12 1/4" 3FL Bull',
                                     'to': 'T78 1/4" 3FL Bull'}]
-        assert near['tools'][0]['differences'] == ['holder: HSK']
-        assert near['renumber_options'] == [{'index': 2, 'title': 'T3 6mm Drill', 'number': 13}]
-        assert state['rows']['d0']['row']['id'] == 'd0'       # the id the engine is handed
-        assert json.loads(json.dumps(rows)) == rows
+        assert any('will post as T78 instead of T12' in n for n in ident['notes'])
+        assert [t['guid'] for t in near['tools']] == ['d0', 'd2']
+        assert near['tools'][1]['differences'][0].startswith('LB ')
+        assert [(o['guid'], o['number']) for o in near['renumber_options']] == [('d0', 1), ('d2', 2)]
+        assert json.loads(json.dumps(page)) == page
 
-    def test_a_group_naming_fewer_than_two_document_tools_is_dropped_and_noted(self):
-        rows, _state, notes = app_data.dedupe_view(
-            [{'status': 'identical', 'keep': 0, 'tools': [{'index': 0}, {'index': 42}]}],
-            _doc_tools(), {})
-        assert rows == [] and len(notes) == 1
-
-    def _state(self):
-        return app_data.dedupe_view(_dedupe_rows(), _doc_tools(), {})[1]
-
-    def test_decisions_are_checked_before_the_engine_runs(self):
+    def test_decisions_are_what_resolve_dedupe_reads(self):
+        rows, (_page, state, _n) = _dedupe_plan()
         decisions, results = app_data.dedupe_decisions({'rows': [
-            {'id': 'd0', 'action': 'merge'},                                   # keeps the row's keep
-            {'id': 'n1', 'action': 'renumber', 'renumber': {'2': '13'}},       # JSON keys are text
-        ]}, self._state(), {78, 12, 3})
+            {'id': 'dup-0-0', 'action': 'merge', 'keep': 'd1'},            # not the engine's keeper
+            {'id': 'near-0', 'action': 'renumber', 'renumber': {'d2': '40'}}]}, state, {78, 12})
         assert results == []
-        assert decisions == {'d0': {'action': 'merge', 'keep': 0, 'renumber': {}},
-                             'n1': {'action': 'renumber', 'keep': None, 'renumber': {2: 13}}}
+        out = document_tools.resolve_dedupe(rows, decisions)
+        assert out['merges'] == [{'row': 'dup-0-0', 'kind': 'identical', 'keep_guid': 'd1',
+                                  'remove_guids': ['d0']}]
+        assert out['renumbers'] == [{'row': 'near-0', 'guid': 'd2', 'number': 40}]
+        assert out['errors'] == [] and out['skipped'] == []
+        decisions, _ = app_data.dedupe_decisions(
+            {'rows': [{'id': 'near-0', 'action': 'merge', 'keep': 'd2'}]}, state, set())
+        assert document_tools.resolve_dedupe(rows[1:], decisions)['merges'] == [
+            {'row': 'near-0', 'kind': 'near', 'keep_guid': 'd2', 'remove_guids': ['d0']}]
 
     def test_bad_decisions_are_refused_and_named(self):
-        for decision, text in (({'action': 'merge', 'keep': 1}, 'not in this group'),
-                               ({'action': 'renumber', 'renumber': {'2': '12'}}, 'already in use'),
-                               ({'action': 'renumber', 'renumber': {'2': '0'}}, 'positive'),
-                               ({'action': 'renumber', 'renumber': {'2': '1.5'}}, 'positive'),
-                               ({'action': 'renumber', 'renumber': {}}, 'Enter the new tool number'),
-                               ({'action': 'delete'}, 'Unknown action')):
+        _rows, (_page, state, _n) = _dedupe_plan()
+        for row_id, decision, text in (
+                ('near-0', {'action': 'merge', 'keep': 'zz'}, 'not in this group'),
+                ('near-0', {'action': 'renumber', 'renumber': {'d2': '12'}}, 'already in use'),
+                ('near-0', {'action': 'renumber', 'renumber': {'d2': '0'}}, 'positive'),
+                ('near-0', {'action': 'renumber', 'renumber': {'d2': '1.5'}}, 'positive'),
+                ('near-0', {'action': 'renumber', 'renumber': {}}, 'Enter the new tool number'),
+                ('near-0', {'action': 'renumber', 'renumber': {'d0': '50', 'd2': '51'}},
+                 'one tool at a time'),
+                ('near-0', {'action': 'renumber', 'renumber': {'zz': '50'}}, 'not in this group'),
+                ('dup-0-0', {'action': 'renumber', 'renumber': {'d1': '50'}}, 'not renumbered'),
+                ('near-0', {'action': 'delete'}, 'Unknown action')):
             decisions, results = app_data.dedupe_decisions(
-                {'rows': [dict(decision, id='n1')]}, self._state(), {78, 12, 3})
+                {'rows': [dict(decision, id=row_id)]}, state, {78, 12, 3})
             assert decisions == {} and results[0]['status'] == 'failed', decision
             assert text in results[0]['message'], (decision, results[0]['message'])
 
-    def test_no_resolution_selected_is_a_skip(self):
+    def test_an_identical_group_with_unknown_usage_is_shown_disabled_and_not_merged(self):
+        _rows, (page, state, _n) = _dedupe_plan({0: ['Face'], 2: []})       # d1 unreadable
+        assert page[0]['enabled'] is False
         decisions, results = app_data.dedupe_decisions(
-            {'rows': [{'id': 'n1', 'action': None}]}, self._state(), set())
+            {'rows': [{'id': 'dup-0-0', 'action': 'merge'}]}, state, set())
+        assert decisions == {} and 'could not be read' in results[0]['message']
+
+    def test_no_resolution_selected_is_a_skip(self):
+        _rows, (_page, state, _n) = _dedupe_plan()
+        decisions, results = app_data.dedupe_decisions(
+            {'rows': [{'id': 'near-0', 'action': None}]}, state, set())
         assert decisions == {} and results[0]['status'] == 'skipped'
 
     def test_a_number_taken_by_an_earlier_row_in_the_same_apply_is_refused(self):
-        rows = _dedupe_rows()
-        rows.append(dict(rows[1], id='n2'))
-        state = app_data.dedupe_view(rows, _doc_tools(), {})[1]
-        pick = {'action': 'renumber', 'renumber': {'2': '40'}}
+        _rows, (_page, state, _n) = _dedupe_plan(extra=['near-9'])
+        pick = {'action': 'renumber', 'renumber': {'d2': '40'}}
         decisions, results = app_data.dedupe_decisions(
-            {'rows': [dict(pick, id='n1'), dict(pick, id='n2')]}, state, set())
-        assert list(decisions) == ['n1'] and 'already in use' in results[0]['message']
+            {'rows': [dict(pick, id='near-0'), dict(pick, id='near-9')]}, state, set())
+        assert list(decisions) == ['near-0'] and 'already in use' in results[0]['message']
 
     def test_a_group_whose_tools_changed_since_the_preview_is_refused(self):
-        state = self._state()
-        now = _doc_tools()
+        _rows, (_page, state, _n) = _dedupe_plan()
+        now = _dupes()
         now[1] = (1, tool(guid='d1', description='edited'))
-        decisions = {'d0': {'action': 'merge', 'keep': 0, 'renumber': {}},
-                     'n1': {'action': 'merge', 'keep': 0, 'renumber': {}}}
+        decisions = {'dup-0-0': {'keep_guid': 'd0'}, 'near-0': {'action': 'merge', 'keep_guid': 'd0'}}
         kept, refused = app_data.dedupe_recheck(decisions, state, now)
-        assert list(kept) == ['n1'] and 'T12 Spare' in refused[0]['message']
+        assert list(kept) == ['near-0'] and 'T12 1/4" 3FL Bull' in refused[0]['message']
 
-    def test_engine_results_never_report_success_without_a_status(self):
-        out = app_data.engine_results([
-            {'row': 'd0', 'ok': True, 'op_name': 'Bore', 'message': 'relinked'},
-            {'row': 'd0', 'status': 'failed', 'why': 'feed per tooth cannot be preserved'},
-            {'row': 'd0', 'message': 'something happened'}, 'garbage'], ['d0', 'n1'])
-        assert [(r['row'], r['status']) for r in out] == [
-            ('d0', 'done'), ('d0', 'failed'), ('d0', 'failed'), ('', 'failed'), ('n1', 'failed')]
-        assert out[0]['target'] == 'Bore' and 'preserved' in out[1]['message']
+    def test_a_report_that_says_nothing_or_is_unreadable_is_a_failure(self):
+        _rows, (_page, state, _n) = _dedupe_plan()
+        out = app_data.dedupe_results({'merges': [], 'renumbers': []}, state, ['dup-0-0'])
+        assert [(r['row'], r['status']) for r in out] == [('dup-0-0', 'failed')]
+        out = app_data.dedupe_results('garbage', state, ['near-0'])
+        assert out[0]['status'] == 'failed' and 'Unreadable' in out[0]['message']
 
 
 # ---------------------------------------------------------------------------------------------
@@ -637,38 +697,74 @@ class TestDedupe:
 class TestPreset:
     OP = _op('5', 'Adaptive1', tool(), preset='Slotting', machine=DATRON)
 
+    def _view(self, requested, tool_json=None, preset='Slotting', values=None, new_name=None,
+              typed=None):
+        tool_json = tool_json or tool()
+        result = presets.plan_preset_save(tool_json, preset, values or {}, typed or {},
+                                          new_name=new_name)
+        return result, app_data.preset_view(result, self.OP, tool_json, _svg, requested)
+
     def test_fields_read_with_fusion_labels_in_the_tool_unit(self):
         assert app_data.preset_field('v_f', True) == ('Cutting feedrate', 'in/min')
         assert app_data.preset_field('preset Slotting / n', False) == ('Spindle speed', 'rpm')
         assert app_data.preset_field('tool_feedPerTooth', False) == ('Feed per tooth', 'mm')
+        assert app_data.preset_field('tool_feedRetract', False) == ('Retract feedrate', 'mm/min')
         assert app_data.preset_field('expressions.tool_feedPlunge', True) == \
             ('Plunge feedrate (expression)', '')
         assert app_data.preset_field('mystery', True) == ('mystery', '')
 
-    def test_update_shows_before_and_after_with_units(self):
-        view = app_data.preset_view({'mode': 'update', 'target': 'Slotting', 'unchanged': False,
-                                     'collision': None, 'diff': [
-                                         {'field': 'n', 'before': 9167.32, 'after': 8000.0},
-                                         {'field': 'v_f', 'before': 82.506, 'after': 70}]},
-                                    self.OP, tool(), _svg)
-        assert [(d['label'], d['before'], d['after']) for d in view['diff']] == [
-            ('Spindle speed', '9167.32 rpm', '8000 rpm'),
-            ('Cutting feedrate', '82.506 in/min', '70 in/min')]
-        assert view['can_save'] and view['can_update'] and view['existing'] == ['Slotting']
-        assert view['operation']['machine'] == 'Datron M8Cube'
+    def test_an_update_shows_the_engines_labels_for_changed_keys_only(self):
+        _result, view = self._view('update', values={'tool_spindleSpeed': 8000.0})
+        assert (view['mode'], view['target'], view['can_save']) == ('update', 'Slotting', True)
+        assert (view['diff'][0]['label'], view['diff'][0]['before'], view['diff'][0]['after']) == \
+            ('Spindle speed', '9167 rpm', '8000 rpm')
+        keys = [d['key'] for d in view['diff']]
+        assert 'v_f' not in keys and all(d['label'] for d in view['diff'])   # v_f is unchanged
+        assert view['operation']['machine'] == 'Datron M8Cube' and view['existing'] == ['Slotting']
         assert json.loads(json.dumps(view)) == view
 
-    def test_nothing_to_save_when_unchanged_colliding_or_unnamed(self):
-        unchanged = app_data.preset_view({'mode': 'update', 'target': 'Slotting', 'unchanged': True},
-                                         self.OP, tool())
-        assert not unchanged['can_save'] and 'match preset Slotting' in unchanged['note']
-        clash = app_data.preset_view({'mode': 'new', 'target': 'Slotting', 'collision': 'Slotting'},
-                                     self.OP, tool())
-        assert not clash['can_save'] and 'Slotting already exists' in clash['note']
-        blank = app_data.preset_view({'mode': 'new', 'target': '  '}, self.OP, tool())
-        assert not blank['can_save'] and 'Enter a name' in blank['note']
+    def test_a_new_preset_can_be_saved_whatever_the_spacing_typed(self):
+        result, view = self._view('new', values={'tool_feedCutting': 900.0},
+                                  new_name='Bore  finish')
+        assert (view['mode'], view['target'], view['can_save'], view['collision']) == \
+            ('new', 'Bore finish', True, None)
+        held = {'mode': 'preset', 'plan': result, 'action': 'new'}
+        assert app_data.preset_check({'action': 'new', 'name': ' Bore   finish '}, held) is result
+        with pytest.raises(app_data.PageError, match='changed since the preview'):
+            app_data.preset_check({'action': 'new', 'name': 'Other'}, held)
+        with pytest.raises(app_data.PageError, match='choice changed'):
+            app_data.preset_check({'action': 'update'}, held)
+
+    def test_a_new_name_that_exists_is_a_collision_never_an_overwrite(self):
+        result, view = self._view('new', new_name='slotting')
+        assert view['collision'] == 'Slotting' and not view['can_save']
+        assert view['note'] == 'A preset named Slotting already exists on this tool.'
+        with pytest.raises(app_data.PageError, match='already exists'):
+            app_data.preset_check({'action': 'new', 'name': 'slotting'},
+                                  {'mode': 'preset', 'plan': result, 'action': 'new'})
+
+    def test_engine_errors_and_notes_reach_the_page(self):
+        two = tool(**{'start-values': {'presets': [PRESET, dict(PRESET, guid='p-2')]}})
+        result, view = self._view('update', tool_json=two)
+        assert not view['can_save'] and view['note'] == view['error']
+        assert view['error'].startswith('The tool has 2 presets named') and view['error'][-1] == '.'
+        with pytest.raises(app_data.PageError, match='2 presets named'):
+            app_data.preset_check({'action': 'update'}, {'mode': 'preset', 'plan': result,
+                                                         'action': 'update'})
+        _result, view = self._view('new', preset='Ghost', new_name='Mine')
+        assert view['can_save'] and view['note'] == "The operation's preset 'Ghost' is not on its tool."
+
+    def test_nothing_to_save_when_unchanged_or_unnamed(self):
+        result, view = self._view('update', values={'tool_spindleSpeed': 9167.32},
+                                  typed=PRESET['expressions'])
+        assert not view['can_save'] and 'match preset Slotting' in view['note']
+        with pytest.raises(app_data.PageError, match='Nothing to update'):
+            app_data.preset_check({'action': 'update'}, {'mode': 'preset', 'plan': result,
+                                                         'action': 'update'})
+        blank = app_data.preset_view(app_data.blank_preset_plan(), self.OP, tool(), None, 'new')
+        assert not blank['can_save'] and blank['note'] == 'Enter a name for the new preset.'
         with pytest.raises(app_data.PageError):
-            app_data.preset_view({'mode': 'replace'}, self.OP, tool())
+            app_data.preset_view({'mode': None}, self.OP, tool())
 
     def test_requests_default_to_update_and_refuse_an_update_without_a_preset(self):
         assert app_data.preset_request({}, self.OP) == ('Slotting', None)
@@ -678,20 +774,6 @@ class TestPreset:
         assert app_data.preset_request({}, bare) == ('', '')
         with pytest.raises(app_data.PageError):
             app_data.preset_request({'preset_action': 'update'}, bare)
-
-    def test_apply_must_match_the_previewed_choice(self):
-        held = {'mode': 'preset', 'plan': {'mode': 'new', 'target': 'Finish', 'collision': None}}
-        assert app_data.preset_check({'action': 'new', 'name': 'Finish '}, held) is held['plan']
-        for payload in ({'action': 'update'}, {'action': 'new', 'name': 'Other'},
-                        {'action': 'new', 'name': ''}):
-            with pytest.raises(app_data.PageError):
-                app_data.preset_check(payload, held)
-        clash = {'mode': 'preset', 'plan': {'mode': 'new', 'target': 'A', 'collision': 'A'}}
-        with pytest.raises(app_data.PageError, match='already exists'):
-            app_data.preset_check({'action': 'new', 'name': 'A'}, clash)
-        same = {'mode': 'preset', 'plan': {'mode': 'update', 'target': 'S', 'unchanged': True}}
-        with pytest.raises(app_data.PageError, match='Nothing to update'):
-            app_data.preset_check({'action': 'update'}, same)
 
 
 _SHEETS_DIR = Path(__file__).parents[2] / 'commands' / 'setupSheets'
@@ -710,9 +792,9 @@ def _sheets(sub):
 
 def test_the_setup_sheet_renderer_draws_a_synced_tool():
     converter, renderer = _sheets('tool_json'), _sheets('tool_renderer')
+    thumbs = app_data.Thumbs(lambda t: renderer.render_tool_svg(converter.from_tool_json(t),
+                                                                height_px=150))
     rows, _ = app_data.pull_plan([_op('1', 'Face', tool())], [_op('1', 'Face', tool())],
-                                 [(0, _lib_tool())], 'product_id',
-                                 lambda t: renderer.render_tool_svg(converter.from_tool_json(t),
-                                                                    height_px=150))
-    assert rows[0]['left']['svg'].lstrip().startswith('<svg')
-    assert rows[0]['candidates'][0]['svg'].lstrip().startswith('<svg')
+                                 [(0, _lib_tool())], 'product_id', thumbs)
+    assert thumbs.svgs[rows[0]['left']['svg']].lstrip().startswith('<svg')
+    assert thumbs.svgs[rows[0]['candidates'][0]['svg']].lstrip().startswith('<svg')

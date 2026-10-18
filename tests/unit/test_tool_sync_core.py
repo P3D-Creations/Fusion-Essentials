@@ -148,6 +148,11 @@ class TestSync:
         assert 'Finishing' in by_name and 'Target only' in by_name
         assert {c['field'] for c in changes} == {'preset Slotting / n', 'preset Finishing'}
 
+    def test_presets_merge_by_the_name_save_preset_finds_spacing_aside(self):
+        target = [dict(PRESET, name='Slotting  Fast', guid='p-7')]
+        merged, _changes = sync.merge_presets(target, [dict(PRESET, name=' slotting fast', n=1.0)])
+        assert len(merged) == 1 and merged[0]['guid'] == 'p-7' and merged[0]['n'] == 1.0
+
     def test_a_preset_change_names_each_differing_key_even_when_rpm_and_feed_agree(self):
         source = dict(PRESET, f_z=0.004, expressions=dict(PRESET['expressions'],
                                                           tool_feedPerTooth='.004 in'))
@@ -334,6 +339,13 @@ class TestSuggestMachines:
         # A term that does not match silences a false automatic match.
         assert _best(machine, overrides={'hub://P/Datron': 'Neo'}) == []
 
+    def test_a_term_too_short_to_mean_anything_is_ignored(self):
+        machine = {'vendor': 'Haas', 'model': 'VF-5', 'description': ''}
+        assert machines.override_terms('5, x, VF-5') == [('VF-5', 'vf5')]
+        assert _best(machine, overrides={'hub://P/zDev': '5'}) == []
+        assert _best({'vendor': 'Datron', 'model': 'M8', 'description': ''},
+                     overrides={'hub://P/Datron': '8'}) == ['hub://P/Datron']   # automatic again
+
     def test_ties_keep_every_tied_folder_in_name_order(self):
         folders = [('hub://B/Kern', 'Kern'), ('hub://A/kern', 'kern'), ('hub://A/Datron', 'Datron')]
         best = _best({'vendor': 'Kern', 'model': '', 'description': ''}, folders)
@@ -459,13 +471,15 @@ class TestPresetFromOperation:
     def test_inch_tool_values_convert_from_internal_units(self):
         values = {'tool_spindleSpeed': 8000.0, 'tool_surfaceSpeed': 182880.0,   # 600 fpm
                   'tool_feedCutting': 2095.5, 'tool_feedPlunge': 628.65,        # 82.5 / 24.75 ipm
-                  'tool_feedPerTooth': 0.00762, 'tool_coolant': 'flood'}         # 0.003 in, in cm
+                  'tool_feedPerTooth': 0.00762, 'tool_coolant': 'flood',         # 0.003 in, in cm
+                  'tool_feedRetract': 2540.0}                                    # 100 ipm
         expressions = {'tool_surfaceSpeed': '600 fpm', 'tool_feedPerTooth': '.003 in',
                        'tool_coolant': "'flood'"}
         p = plan.preset_from_operation(PRESET, values, expressions, 'inches')
         assert p['name'] == 'Slotting' and p['guid'] == 'p-1'
         assert p['n'] == 8000 and p['v_c'] == pytest.approx(600)
         assert p['v_f'] == pytest.approx(82.5) and p['v_f_plunge'] == pytest.approx(24.75)
+        assert p['v_f_retract'] == pytest.approx(100.0)
         assert p['f_z'] == pytest.approx(0.003) and p['tool-coolant'] == 'flood'
         assert p['expressions'] == {'tool_surfaceSpeed': '600 fpm', 'tool_feedPerTooth': '.003 in'}
 

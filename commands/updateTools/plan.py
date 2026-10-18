@@ -182,16 +182,19 @@ def plan_rpm_audit(libraries, rpm_settings):
 # An operation's edited cutting values -> the document tool's preset
 # ---------------------------------------------------------------------------------------------
 #: Operation parameter -> preset JSON value key. Values are the tool's own units (see
-#: operation_values_to_preset); the expressions map keeps what the user typed.
+#: operation_values_to_preset); the expressions map keeps what the user typed. LIVE CHECK (live
+#: check 4): tool_feedRetract / v_f_retract, tool_stepdown and tool_stepover names and units.
 _PRESET_VALUE_KEYS = {
     'tool_spindleSpeed': 'n', 'tool_rampSpindleSpeed': 'n_ramp', 'tool_surfaceSpeed': 'v_c',
     'tool_feedCutting': 'v_f', 'tool_feedPlunge': 'v_f_plunge', 'tool_feedRamp': 'v_f_ramp',
     'tool_feedEntry': 'v_f_leadIn', 'tool_feedExit': 'v_f_leadOut',
-    'tool_feedTransition': 'v_f_transition', 'tool_feedPerTooth': 'f_z',
-    'tool_feedPerRevolution': 'f_n', 'tool_stepdown': 'stepdown', 'tool_stepover': 'stepover',
+    'tool_feedTransition': 'v_f_transition', 'tool_feedRetract': 'v_f_retract',
+    'tool_feedPerTooth': 'f_z', 'tool_feedPerRevolution': 'f_n', 'tool_stepdown': 'stepdown',
+    'tool_stepover': 'stepover',
 }
 _PRESET_TEXT_KEYS = {'tool_coolant': 'tool-coolant', 'tool_rampAngle': 'ramp-angle'}
-_FEED_LIKE = ('v_f', 'v_f_plunge', 'v_f_ramp', 'v_f_leadIn', 'v_f_leadOut', 'v_f_transition')
+_FEED_LIKE = ('v_f', 'v_f_plunge', 'v_f_ramp', 'v_f_leadIn', 'v_f_leadOut', 'v_f_transition',
+              'v_f_retract')
 _LENGTH_LIKE = ('f_z', 'f_n', 'stepdown', 'stepover')
 
 
