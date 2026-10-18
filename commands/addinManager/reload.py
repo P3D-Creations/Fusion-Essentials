@@ -14,13 +14,15 @@ SELF IS SPECIAL
     event that fires after this returns - the same reason sys_reload_addin defers.
 
 HONEST RESULTS
-    stop() and run() each return a bool, and isRunning is re-readable afterward, so unlike a pure
-    self-reload this CAN verify its effect: a reload is only reported ok when the add-in is running
-    again. A False from stop()/run(), or an add-in that did not come back, is reported as a failure.
+    The verdict is isRunning, re-read afterwards - not the bool stop()/run() return. Fusion can
+    report run() as False for an add-in that does start, and an add-in can take a moment to show as
+    running, so the state is polled briefly (wait_running) before anything is called a failure. An
+    add-in that did not reach the wanted state is a failure, and the message says which and why.
 """
 
 import sys
 import threading
+import time
 import traceback
 
 import adsk.core
@@ -48,17 +50,70 @@ def purge_modules_under(root: str) -> int:
     """
     if not root:
         return 0
-    root_norm = _norm(root)
+    # A symlinked add-in's modules may record either the link or the real path, so both count.
+    import os
+    roots = {_norm(root), _norm(os.path.realpath(root))}
     to_remove = []
     for name, module in list(sys.modules.items()):
         file = getattr(module, '__file__', None)
         if not file:
             continue
-        if _norm(file).startswith(root_norm + '/'):
+        if any(_norm(file).startswith(r + '/') for r in roots):
             to_remove.append(name)
     for name in to_remove:
         del sys.modules[name]
     return len(to_remove)
+
+
+#: How long a start/stop may take to show in isRunning before it is called a failure.
+SETTLE_S = 3.0
+
+
+def wait_running(script, want: bool, timeout: float = None) -> bool:
+    """Poll script.isRunning (pumping Fusion's events) until it equals 'want' or time runs out."""
+    deadline = time.monotonic() + (SETTLE_S if timeout is None else timeout)
+    while True:
+        if _safe(lambda: script.isRunning, not want) == want:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        try:
+            adsk.doEvents()
+        except Exception:
+            pass
+        time.sleep(0.05)
+
+
+def stop_script(script) -> tuple:
+    """Stop one add-in and verify it stopped. Returns (ok, message); never raises."""
+    name = _safe(lambda: script.name, '(unknown)')
+    try:
+        if not _safe(lambda: script.isRunning, False):
+            return True, f'{name}: was not running'
+        returned = script.stop()
+        if wait_running(script, False):
+            return True, f'{name}: stopped'
+        return False, f'{name}: still running after stop() (stop returned {returned!r})'
+    except Exception as e:
+        futil.log(f'Add-in stop failed for {name}\n' + traceback.format_exc())
+        return False, f'{name}: stop raised {type(e).__name__}: {e}'
+
+
+def start_script(script, purge: bool = True) -> tuple:
+    """Start one add-in (fresh modules by default) and verify it runs. Returns (ok, message)."""
+    name = _safe(lambda: script.name, '(unknown)')
+    try:
+        if _safe(lambda: script.isRunning, False):
+            return True, f'{name}: already running'
+        purged = purge_modules_under(_safe(lambda: script.folder, '')) if purge else 0
+        returned = script.run(False)
+        if wait_running(script, True):
+            return True, f'{name}: started ({purged} cached module(s) purged)'
+        return False, (f'{name}: did not start (run returned {returned!r}) - the add-in\'s own '
+                       'run() may have raised; see the Text Commands log')
+    except Exception as e:
+        futil.log(f'Add-in start failed for {name}\n' + traceback.format_exc())
+        return False, f'{name}: run raised {type(e).__name__}: {e}'
 
 
 def reload_script(script) -> tuple:
@@ -68,19 +123,13 @@ def reload_script(script) -> tuple:
     not a swallowed success. Never raises - a raise is caught and returned as a failure.
     """
     name = _safe(lambda: script.name, '(unknown)')
-    try:
-        was_running = _safe(lambda: script.isRunning, False)
-        if was_running and not script.stop():
-            return False, f'{name}: stop() returned false'
-        purged = purge_modules_under(_safe(lambda: script.folder, ''))
-        if not script.run(False):
-            return False, f'{name}: run() returned false (purged {purged} module(s))'
-        if not _safe(lambda: script.isRunning, False):
-            return False, f'{name}: did not come back up after reload'
-        return True, f'{name}: reloaded ({purged} module(s) purged)'
-    except Exception:
-        futil.log(f'Add-in reload failed for {name}\n' + traceback.format_exc())
-        return False, f'{name}: reload raised - see Text Commands log'
+    ok, message = stop_script(script)
+    if not ok:
+        return False, message
+    ok, message = start_script(script, purge=True)
+    if not ok:
+        return False, message
+    return True, f'{name}: reloaded'
 
 
 def is_reloadable(path: str, location=None, scan_roots=None) -> bool:

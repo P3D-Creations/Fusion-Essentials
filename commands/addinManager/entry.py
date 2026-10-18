@@ -109,11 +109,14 @@ _RESOURCES = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'resources
 TOGGLE_ON_ICON = os.path.join(_RESOURCES, 'toggleOn', '')
 TOGGLE_OFF_ICON = os.path.join(_RESOURCES, 'toggleOff', '')
 REMOVE_ICON = os.path.join(_RESOURCES, 'remove', '')
+START_ICON = os.path.join(_RESOURCES, 'start', '')
+STOP_ICON = os.path.join(_RESOURCES, 'stop', '')
+RESTART_ICON = os.path.join(_RESOURCES, 'restart', '')
 
 # First-open size; Fusion remembers whatever the user drags it to after that.
-DIALOG_WIDTH = 640
+DIALOG_WIDTH = 780
 DIALOG_HEIGHT = 560
-DIALOG_MIN_WIDTH = 480
+DIALOG_MIN_WIDTH = 560
 DIALOG_MIN_HEIGHT = 360
 
 
@@ -154,7 +157,7 @@ def _build_table(inputs, show_shipped, note=''):
     if existing:
         existing.deleteMe()
 
-    table = inputs.addTableCommandInput(_INPUT_TABLE, 'Add-ins', 4, '6:2:2:1')
+    table = inputs.addTableCommandInput(_INPUT_TABLE, 'Add-ins', len(_COLUMNS), _COLUMN_RATIO)
     table.maximumVisibleRows = 16
     table.minimumVisibleRows = 6
     table.isFullWidth = True
@@ -183,9 +186,12 @@ def _set_status(inputs, text):
         box.text = text
 
 
+_COLUMNS = ['Add-in (kind)', 'Running', 'Start', 'Stop', 'Restart', 'Run on startup', 'Remove']
+_COLUMN_RATIO = '6:2:1:1:1:2:1'
+
+
 def _add_header(table, inputs):
-    labels = ['Add-in (kind)', 'Running', 'Run on startup', 'Remove']
-    for col, text in enumerate(labels):
+    for col, text in enumerate(_COLUMNS):
         cell = inputs.addTextBoxCommandInput(f'hdr_{col}', '', f'<b>{text}</b>', 1, True)
         table.addCommandInput(cell, 0, col)
 
@@ -212,10 +218,25 @@ def _add_row(table, inputs, entry, row_index):
     remove.tooltip = classification.purge_meaning if shipped else 'Remove this add-in from Fusion'
     remove.isEnabled = not shipped
 
-    table.addCommandInput(name_cell, row, 0)
-    table.addCommandInput(running_cell, row, 1)
-    table.addCommandInput(toggle, row, 2)
-    table.addCommandInput(remove, row, 3)
+    # Start / Stop / Restart. Shipped add-ins refuse stop(), so none of the three is offered for
+    # them; Fusion-Essentials cannot stop the code running this dialog, so its Stop is disabled
+    # (its Restart is the deferred self-reload).
+    running = bool(entry['is_running'])
+    is_self = entry['is_self']
+    start = inputs.addBoolValueInput(f'start_{row_index}', '', False, START_ICON, False)
+    start.tooltip = 'Start this add-in'
+    start.isEnabled = not shipped and not running
+    stop = inputs.addBoolValueInput(f'stop_{row_index}', '', False, STOP_ICON, False)
+    stop.tooltip = ('Fusion-Essentials cannot stop itself from its own dialog - use Restart, or '
+                    "Fusion's Scripts and Add-Ins dialog" if is_self else 'Stop this add-in')
+    stop.isEnabled = not shipped and running and not is_self
+    restart = inputs.addBoolValueInput(f'restart_{row_index}', '', False, RESTART_ICON, False)
+    restart.tooltip = ('Restart Fusion-Essentials (this dialog closes)' if is_self else
+                       'Stop, reload its code, and start this add-in again')
+    restart.isEnabled = not shipped and running
+
+    for col, cell in enumerate((name_cell, running_cell, start, stop, restart, toggle, remove)):
+        table.addCommandInput(cell, row, col)
 
 
 def _toggle_tooltip(on):
@@ -237,8 +258,36 @@ def command_input_changed(args: adsk.core.InputChangedEventArgs):
         elif cid.startswith('remove_') and changed.value:
             changed.value = False
             _remove(args.inputs, int(cid.split('_', 1)[1]))
+        elif cid.split('_', 1)[0] in ('start', 'stop', 'restart') and changed.value:
+            changed.value = False
+            action, index = cid.split('_', 1)
+            _run_action(args.inputs, action, int(index))
     except Exception:
         futil.handle_error(f'{CMD_NAME}.command_input_changed')
+
+
+def _run_action(inputs, action, index):
+    """Start, stop, or restart one add-in, then rebuild the table from Fusion's real state."""
+    if index >= len(_rows):
+        return
+    entry = _rows[index]
+    script = entry['script']
+    if entry['is_self']:
+        if action == 'restart':
+            ok = _reload._schedule_self_reload(_fusion_essentials_folder())
+            _set_status(inputs, 'Fusion-Essentials is restarting - this dialog will close.' if ok
+                        else 'Fusion-Essentials could not schedule its own restart - see the log.')
+        return
+    if action == 'start':
+        ok, message = _reload.start_script(script)
+    elif action == 'stop':
+        ok, message = _reload.stop_script(script)
+    else:
+        ok, message = _reload.reload_script(script)
+    message = message if ok else f'FAILED - {message}'
+    futil.log(f'{CMD_NAME}: {message}', force_console=not ok)
+    show = inputs.itemById(_INPUT_SHOW_SHIPPED)
+    _build_table(inputs, show_shipped=bool(show and show.value), note=message)
 
 
 def _toggle_startup(inputs, toggle, index):
@@ -351,19 +400,21 @@ def _reload_all_now() -> str:
         parts.append('Fusion-Essentials reloading last (~1s)')
     summary = 'Reload all: ' + (', '.join(parts) if parts else 'nothing running to reload')
 
-    futil.log(f'{CMD_NAME}: {summary}', force_console=True)
     for message in result['reloaded']:
         futil.log(f'{CMD_NAME}: {message}')
+    # A failure must name itself where the user looks: the Text Commands palette and the headline.
     for message in result['failed']:
-        futil.log(f'{CMD_NAME}: reload failed - {message}')
+        futil.log(f'{CMD_NAME}: reload FAILED - {message}', force_console=True)
+    if result['failed']:
+        summary += ' (' + '; '.join(result['failed']) + ')'
+    futil.log(f'{CMD_NAME}: {summary}', force_console=True)
     return summary
 
 
 def _do_reload_all(inputs):
     summary = _reload_all_now()
-    box = inputs.itemById(_INPUT_STATUS)
-    if box:
-        box.text = summary
+    show = inputs.itemById(_INPUT_SHOW_SHIPPED)
+    _build_table(inputs, show_shipped=bool(show and show.value), note=summary)
 
 
 # ---------------------------------------------------------------------------
@@ -430,6 +481,7 @@ def _live_entries(scan_roots):
             'path': path,
             'is_running': _safe(lambda: script.isRunning, False),
             'run_on_startup': _safe(lambda: script.isRunOnStartup, False),
+            'is_self': _norm_path(path) == _norm_path(_fusion_essentials_folder()),
             'kind': classification.kind,
             'classification': classification,
         })
@@ -440,6 +492,10 @@ def _script_path(script):
     """A representative path for classification: the folder, else the manifest/entry path."""
     folder = _safe(lambda: script.folder, '')
     return folder or _safe(lambda: script.id, '')
+
+
+def _norm_path(path):
+    return (path or '').replace('\\', '/').rstrip('/').lower()
 
 
 def _fusion_essentials_folder():
