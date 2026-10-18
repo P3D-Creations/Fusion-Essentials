@@ -2,3 +2,7 @@
 # eol=lf (not just text=auto) is what stops the "LF will be replaced by CRLF" churn on Windows
 # so external contributors get consistent line endings regardless of platform/core.autocrlf.
 * text=auto eol=lf
+
+# Windows batch files must keep CRLF line endings.
+*.bat text eol=crlf
+*.ps1 text eol=crlf
