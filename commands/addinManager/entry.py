@@ -15,13 +15,15 @@ TWO BUTTONS, ONE MACHINE
     reload.reload_all, so there is one reload sequence to be right, not two.
 
 WHAT THE DIALOG OFFERS, AND THE HONESTY BEHIND EACH CONTROL
+    Every control acts the moment it is clicked (there is no OK to apply), and the status line then
+    reports what Fusion actually did, read back rather than assumed.
     - Reload all running add-ins: stop/purge/run each, Fusion-Essentials deferred to last.
-    - Disable at startup (per add-in): sets Script.isRunOnStartup = False. Works for every kind, and
-      is the honest "make it stop coming back" action for a default-folder/bundle add-in that a list
-      removal cannot get rid of.
-    - Remove from list (per add-in): Script.unlink(). Offered only where it is a REAL removal (a
-      user-added path); for a rescanned default-folder/bundle add-in the classify verdict says so and
-      the control is disabled with the reason, rather than silently doing nothing that sticks.
+    - Run on startup (per add-in): a toggle switch over Script.isRunOnStartup. The switch is set from
+      the value Fusion reports after the change, so a refused change shows as unchanged.
+    - Remove (per add-in): asks first, then does what actually stops Fusion finding it again - see
+      removal.py. A user-added add-in is unlinked and its files are left alone; one in Fusion's own
+      add-ins folder (or an App Store bundle) has its folder moved to the Trash, never deleted
+      outright. Shipped add-ins and Fusion-Essentials itself are refused with the reason.
 """
 
 import os
@@ -34,6 +36,7 @@ from ... import config
 from ..genPanels import entry as genPanels
 from . import classify
 from . import reload as _reload
+from . import removal
 
 app = adsk.core.Application.get()
 ui = app.userInterface
@@ -102,6 +105,17 @@ _INPUT_TABLE = 'addin_table'
 _INPUT_STATUS = 'status'
 _INPUT_SHOW_SHIPPED = 'show_shipped'
 
+_RESOURCES = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'resources')
+TOGGLE_ON_ICON = os.path.join(_RESOURCES, 'toggleOn', '')
+TOGGLE_OFF_ICON = os.path.join(_RESOURCES, 'toggleOff', '')
+REMOVE_ICON = os.path.join(_RESOURCES, 'remove', '')
+
+# First-open size; Fusion remembers whatever the user drags it to after that.
+DIALOG_WIDTH = 640
+DIALOG_HEIGHT = 560
+DIALOG_MIN_WIDTH = 480
+DIALOG_MIN_HEIGHT = 360
+
 
 def command_created(args: adsk.core.CommandCreatedEventArgs):
     try:
@@ -109,12 +123,21 @@ def command_created(args: adsk.core.CommandCreatedEventArgs):
         futil.add_handler(cmd.inputChanged, command_input_changed, local_handlers=local_handlers)
         futil.add_handler(cmd.execute, command_execute, local_handlers=local_handlers)
         futil.add_handler(cmd.destroy, command_destroy, local_handlers=local_handlers)
+        # Every control acts the moment it is clicked, so there is nothing for OK to apply.
+        cmd.isOKButtonVisible = False
+        cmd.cancelButtonText = 'Close'
+        try:
+            cmd.setDialogInitialSize(DIALOG_WIDTH, DIALOG_HEIGHT)
+            cmd.setDialogMinimumSize(DIALOG_MIN_WIDTH, DIALOG_MIN_HEIGHT)
+        except Exception:
+            futil.log(f'{CMD_NAME}: could not size the dialog')
 
         inputs = cmd.commandInputs
-        inputs.addBoolValueInput(_INPUT_RELOAD_ALL, 'Reload all running add-ins', False, '', False)
+        inputs.addBoolValueInput(_INPUT_RELOAD_ALL, 'Reload all running add-ins', False,
+                                 RELOAD_ICON_FOLDER, False)
         inputs.addBoolValueInput(_INPUT_SHOW_SHIPPED, 'Also show Fusion internal/sample add-ins',
                                  True, '', False)
-        status = inputs.addTextBoxCommandInput(_INPUT_STATUS, '', 'Loading add-ins...', 2, True)
+        status = inputs.addTextBoxCommandInput(_INPUT_STATUS, '', 'Loading add-ins...', 3, True)
         status.isFullWidth = True
 
         _build_table(inputs, show_shipped=False)
@@ -122,7 +145,7 @@ def command_created(args: adsk.core.CommandCreatedEventArgs):
         futil.handle_error(f'{CMD_NAME}.command_created')
 
 
-def _build_table(inputs, show_shipped):
+def _build_table(inputs, show_shipped, note=''):
     """(Re)build the add-in table from the live app.scripts collection."""
     global _rows
     _rows = []
@@ -131,33 +154,37 @@ def _build_table(inputs, show_shipped):
     if existing:
         existing.deleteMe()
 
-    table = inputs.addTableCommandInput(_INPUT_TABLE, 'Add-ins', 4, '3:1:1:1')
+    table = inputs.addTableCommandInput(_INPUT_TABLE, 'Add-ins', 4, '6:2:2:1')
     table.maximumVisibleRows = 16
     table.minimumVisibleRows = 6
+    table.isFullWidth = True
     _add_header(table, inputs)
 
     scan_roots = classify.default_scan_roots(os.environ.get('APPDATA', ''))
     entries = _live_entries(scan_roots)
     shown = 0
     for entry in entries:
-        if not show_shipped and entry['classification'].kind in (classify.KIND_INTERNAL,
-                                                                  classify.KIND_SAMPLE):
+        if not show_shipped and classify.is_shipped(entry['classification'].kind):
             continue
         _add_row(table, inputs, entry, len(_rows))
         _rows.append(entry)
         shown += 1
 
     dup = classify.is_duplicate_group([e for e in entries])
-    note = f'{shown} add-in(s) shown.'
+    summary = f'{shown} add-in(s) shown.'
     if dup:
-        note += ' Duplicates: ' + ', '.join(f'{name} x{len(g)}' for (name, _k), g in dup.items())
+        summary += ' Duplicates: ' + ', '.join(f'{name} x{len(g)}' for (name, _k), g in dup.items())
+    _set_status(inputs, (note + '\n' + summary) if note else summary)
+
+
+def _set_status(inputs, text):
     box = inputs.itemById(_INPUT_STATUS)
     if box:
-        box.text = note
+        box.text = text
 
 
 def _add_header(table, inputs):
-    labels = ['Add-in (kind)', 'Running', 'Disable startup', 'Remove']
+    labels = ['Add-in (kind)', 'Running', 'Run on startup', 'Remove']
     for col, text in enumerate(labels):
         cell = inputs.addTextBoxCommandInput(f'hdr_{col}', '', f'<b>{text}</b>', 1, True)
         table.addCommandInput(cell, 0, col)
@@ -165,67 +192,136 @@ def _add_header(table, inputs):
 
 def _add_row(table, inputs, entry, row_index):
     row = table.rowCount
-    script = entry['script']
     classification = entry['classification']
 
     label = f"{entry['name']}  ({classification.kind.replace('_', ' ')})"
     name_cell = inputs.addTextBoxCommandInput(f'name_{row_index}', '', label, 1, True)
+    name_cell.tooltip = entry['path'] or entry['name']
     running_cell = inputs.addTextBoxCommandInput(
         f'run_{row_index}', '', 'yes' if entry['is_running'] else 'no', 1, True)
 
-    disable_cell = inputs.addBoolValueInput(f'disable_{row_index}', '', True, '', False)
-    disable_cell.tooltip = 'Turn OFF run-on-startup for this add-in'
+    # A toggle switch: a button-style bool whose icon shows the state. Clicking it sets
+    # run-on-startup immediately (see _toggle_startup).
+    on = bool(entry['run_on_startup'])
+    toggle = inputs.addBoolValueInput(f'toggle_{row_index}', '', False,
+                                      TOGGLE_ON_ICON if on else TOGGLE_OFF_ICON, on)
+    toggle.tooltip = _toggle_tooltip(on)
 
-    remove_cell = inputs.addBoolValueInput(f'remove_{row_index}', '', True, '', False)
-    if classification.unlink_suffices:
-        remove_cell.tooltip = classification.purge_meaning
-    else:
-        # Not a clean removal - show why, and leave the box (the execute step refuses it with the
-        # reason rather than doing something that will not stick).
-        remove_cell.tooltip = classification.purge_meaning
+    shipped = classify.is_shipped(classification.kind)
+    remove = inputs.addBoolValueInput(f'remove_{row_index}', '', False, REMOVE_ICON, False)
+    remove.tooltip = classification.purge_meaning if shipped else 'Remove this add-in from Fusion'
+    remove.isEnabled = not shipped
 
     table.addCommandInput(name_cell, row, 0)
     table.addCommandInput(running_cell, row, 1)
-    table.addCommandInput(disable_cell, row, 2)
-    table.addCommandInput(remove_cell, row, 3)
+    table.addCommandInput(toggle, row, 2)
+    table.addCommandInput(remove, row, 3)
+
+
+def _toggle_tooltip(on):
+    return ('Runs when Fusion starts - click to stop it running at startup' if on
+            else 'Does not run at startup - click to run it when Fusion starts')
 
 
 def command_input_changed(args: adsk.core.InputChangedEventArgs):
     try:
         changed = args.input
-        if changed.id == _INPUT_RELOAD_ALL and changed.value:
+        cid = changed.id
+        if cid == _INPUT_RELOAD_ALL and changed.value:
             _do_reload_all(args.inputs)
             changed.value = False
-        elif changed.id == _INPUT_SHOW_SHIPPED:
+        elif cid == _INPUT_SHOW_SHIPPED:
             _build_table(args.inputs, show_shipped=changed.value)
+        elif cid.startswith('toggle_'):
+            _toggle_startup(args.inputs, changed, int(cid.split('_', 1)[1]))
+        elif cid.startswith('remove_') and changed.value:
+            changed.value = False
+            _remove(args.inputs, int(cid.split('_', 1)[1]))
     except Exception:
         futil.handle_error(f'{CMD_NAME}.command_input_changed')
 
 
+def _toggle_startup(inputs, toggle, index):
+    """Apply the toggle to Script.isRunOnStartup, then show what Fusion actually reports."""
+    if index >= len(_rows):
+        return
+    entry = _rows[index]
+    want = bool(toggle.value)
+    _set_run_on_startup(entry['script'], want)
+    actual = bool(_safe(lambda: entry['script'].isRunOnStartup, not want))
+    entry['run_on_startup'] = actual
+    toggle.value = actual
+    toggle.resourceFolder = TOGGLE_ON_ICON if actual else TOGGLE_OFF_ICON
+    toggle.tooltip = _toggle_tooltip(actual)
+    if actual == want:
+        message = f"{entry['name']}: {'runs' if actual else 'will not run'} at startup."
+    else:
+        message = f"{entry['name']}: Fusion did not accept the change - run on startup is still {'on' if actual else 'off'}."
+    futil.log(f'{CMD_NAME}: {message}')
+    _set_status(inputs, message)
+
+
+def _remove(inputs, index):
+    """Confirm, then unlink (user-added) or move to the Trash (Fusion's own folders)."""
+    if index >= len(_rows):
+        return
+    entry = _rows[index]
+    scan_roots = classify.default_scan_roots(os.environ.get('APPDATA', ''))
+    linked = _is_linked(entry['script'])
+    scan_link = '' if linked else removal.find_scan_link(entry['path'], scan_roots)
+    plan = removal.plan_removal(entry['name'], entry['path'], entry['kind'], scan_roots,
+                                _fusion_essentials_folder(), linked=linked, scan_link=scan_link)
+    if plan.action == removal.ACTION_REFUSE:
+        _set_status(inputs, f'Not removed - {plan.summary}')
+        futil.log(f'{CMD_NAME}: remove refused - {plan.summary}')
+        return
+
+    answer = ui.messageBox(plan.summary + '\n\nContinue?', f'Remove {entry["name"]}',
+                           adsk.core.MessageBoxButtonTypes.YesNoButtonType,
+                           adsk.core.MessageBoxIconTypes.QuestionIconType)
+    if answer != adsk.core.DialogResults.DialogYes:
+        _set_status(inputs, f"{entry['name']}: not removed.")
+        return
+
+    script = entry['script']
+    if _safe(lambda: script.isRunning, False):
+        _safe(lambda: script.stop(), False)
+
+    if plan.action == removal.ACTION_UNLINK:
+        done = _unlink(script) and not _still_listed(entry['path'])
+        message = (f"{entry['name']} removed from Fusion's list; its files were not touched." if done
+                   else f"{entry['name']}: Fusion refused to unlink it - nothing changed. See the Text Commands log.")
+    else:
+        # Off the startup list first, so if the move fails it at least stops loading. Only a
+        # "+"-linked entry can be unlinked; Fusion raises for any other.
+        _set_run_on_startup(script, False)
+        if linked:
+            _safe(lambda: script.unlink(), False)
+        moved, detail = removal.move_to_trash(plan.target)
+        message = (f"{entry['name']} removed - its folder was {detail}. Fusion will not find it again."
+                   if moved else
+                   f"{entry['name']}: NOT removed - {detail}. Run on startup was turned off.")
+    futil.log(f'{CMD_NAME}: {message}', force_console=True)
+    show = inputs.itemById(_INPUT_SHOW_SHIPPED)
+    _build_table(inputs, show_shipped=bool(show and show.value), note=message)
+
+
+def _is_linked(script):
+    """Whether Fusion holds this entry as a "+"-linked add-in - the only kind unlink() accepts."""
+    linked = getattr(adsk.core.ScriptSourceLocations, 'LinkedScriptSourceLocation', 5)
+    return _safe(lambda: script.location, None) == linked
+
+
+def _still_listed(path):
+    target = (path or '').replace('\\', '/').rstrip('/').lower()
+    for script in _all_scripts():
+        if (_script_path(script) or '').replace('\\', '/').rstrip('/').lower() == target:
+            return True
+    return False
+
+
 def command_execute(args: adsk.core.CommandEventArgs):
-    """Apply the per-add-in disable/remove checkboxes on OK."""
-    try:
-        inputs = args.command.commandInputs
-        disabled, removed, refused = [], [], []
-        for i, entry in enumerate(_rows):
-            script = entry['script']
-            classification = entry['classification']
-            disable_in = inputs.itemById(f'disable_{i}')
-            remove_in = inputs.itemById(f'remove_{i}')
-
-            if disable_in and disable_in.value:
-                if _set_run_on_startup(script, False):
-                    disabled.append(entry['name'])
-
-            if remove_in and remove_in.value:
-                if not classification.purgeable or not classification.unlink_suffices:
-                    refused.append(f"{entry['name']} ({classification.purge_meaning})")
-                elif _unlink(script):
-                    removed.append(entry['name'])
-
-        _report_apply(disabled, removed, refused)
-    except Exception:
-        futil.handle_error(f'{CMD_NAME}.command_execute')
+    """Nothing to apply: every control in this dialog takes effect when it is clicked."""
 
 
 def command_destroy(args: adsk.core.CommandEventArgs):
@@ -304,20 +400,6 @@ def reload_all_destroy(args: adsk.core.CommandEventArgs):
     reload_handlers = []
 
 
-def _report_apply(disabled, removed, refused):
-    parts = []
-    if disabled:
-        parts.append(f'disabled at startup: {", ".join(disabled)}')
-    if removed:
-        parts.append(f'removed from list: {", ".join(removed)}')
-    if refused:
-        parts.append(f'NOT removed (would be re-added): {"; ".join(refused)}')
-    message = '\n'.join(parts) if parts else 'No changes.'
-    futil.log(f'{CMD_NAME}: {message}', force_console=True)
-    if (removed or refused) and ui:
-        ui.messageBox(message, CMD_NAME)
-
-
 # ---------------------------------------------------------------------------
 # Live add-in enumeration
 # ---------------------------------------------------------------------------
@@ -347,6 +429,7 @@ def _live_entries(scan_roots):
             'name': _safe(lambda: script.name, '(unknown)'),
             'path': path,
             'is_running': _safe(lambda: script.isRunning, False),
+            'run_on_startup': _safe(lambda: script.isRunOnStartup, False),
             'kind': classification.kind,
             'classification': classification,
         })
