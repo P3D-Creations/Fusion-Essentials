@@ -144,6 +144,14 @@ class TestUnitsMatchCamData:
         t = tj.from_tool_json(_end_mill(SIG=118))
         assert t.tip_angle == 118
 
+    @pytest.mark.parametrize("tool_type,ta,half", [
+        ("center drill", 60, 30), ("chamfer mill", 45, 45), ("tapered mill", 5, 5)])
+    def test_ta_is_included_for_a_center_drill_and_half_elsewhere(self, tj, tool_type, ta,
+                                                                  half):
+        j = _end_mill(TA=ta)
+        j["type"] = tool_type
+        assert tj.from_tool_json(j).taper_angle == half
+
     def test_a_tip_angle_already_read_from_parameters_is_kept(self, tj):
         t = tj.ToolInfo(tip_angle=135.0)
         tj.apply_tool_json(t, _end_mill(SIG=118))

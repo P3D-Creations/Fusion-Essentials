@@ -86,22 +86,22 @@ def strip_solid_tag(text: str) -> str:
 # Angle conventions: the one place.  ToolInfo.tip_angle is the FULL point angle
 # (118 for a jobber drill, 90 for a spot drill) and ToolInfo.taper_angle the
 # HALF angle from the tool axis (45 for a 90 deg chamfer mill, 30 for a 60 deg
-# center-drill countersink), for every tool type.  Both decoders (this module
-# and cam_data's parameter reads) go through these two helpers.
+# center-drill countersink), for every tool type.  Fusion stores a center
+# drill's TA as the included angle and every other TA as the half angle, so
+# both decoders (this module and cam_data's reads) go through these helpers.
 # ---------------------------------------------------------------------------
 
 def tip_full_angle(sig: float) -> float:
     """A point angle in degrees (JSON ``SIG``, ``tool_tipAngle``) as the full angle."""
-    # LIVE CHECK: read geometry.SIG of a stock 118 deg jobber drill: 118 proves the full
-    # angle (keep), 59 means the half angle (return sig * 2).
+    # Measured 2026-10-18 (Samples library): drills Y/#22 SIG 118, spot drills and counter sink 90.
     return sig
 
 
 def taper_half_angle(ta: float, tool_type: str = "") -> float:
     """A taper angle in degrees (JSON ``TA``, ``tool_taperedAngle``) as the half angle."""
-    # LIVE CHECK: read geometry.TA of a stock 90 deg chamfer mill (45 = half) and of a
-    # 60 deg center drill: 30 proves the half angle (keep); 60 means a center drill's TA is
-    # included (return ta / 2 when "center drill" is in tool_type).
+    # Measured 2026-10-18 (Samples): #4/#5 Center Drill TA 60 included; chamfer TA 45/60 half.
+    if "center drill" in (tool_type or "").lower():
+        return ta / 2
     return ta
 
 
