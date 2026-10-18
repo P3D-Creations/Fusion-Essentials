@@ -109,12 +109,25 @@ class FakeResourceFolderRefused(Exception):
     """What Fusion raises for a resource folder it cannot resolve."""
 
 
+class FakeControl(types.SimpleNamespace):
+    """Any input the dialog sets attributes on (tooltip, isFullWidth, ...)."""
+
+
+class FakeTable(FakeControl):
+    def __init__(self, key, columns, ratio):
+        super().__init__(id=key, columns=columns, ratio=ratio, cells={})
+
+    def addCommandInput(self, control, row, col):
+        self.cells[(row, col)] = control
+
+
 class FakeChildren:
     def __init__(self):
         self.inputs = []
 
     def addBoolValueInput(self, key, label, is_check, icon, default):
         self.inputs.append(('bool', key, label, default))
+        return FakeControl(id=key)
 
     def addDropDownCommandInput(self, key, label, style):
         dropdown = FakeDropdown(key, label)
@@ -123,11 +136,26 @@ class FakeChildren:
 
     def addStringValueInput(self, key, label, value):
         self.inputs.append(('text', key, label, value))
+        return FakeControl(id=key)
+
+    def addTextBoxCommandInput(self, key, label, text, rows, read_only):
+        self.inputs.append(('textbox', key, text, rows))
+        return FakeControl(id=key)
+
+    def addSeparatorCommandInput(self, key):
+        self.inputs.append(('separator', key))
+        return FakeControl(id=key)
+
+    def addTableCommandInput(self, key, label, columns, ratio):
+        table = FakeTable(key, columns, ratio)
+        self.inputs.append(('table', key, table))
+        return table
 
 
 class FakeDropdown:
     def __init__(self, key, label):
         self.id = key
+        self.tooltip = ''
         self.listItems = FakeListItems()
 
 
@@ -163,7 +191,9 @@ class FakeInputs:
 
 class FakeArgs:
     def __init__(self, inputs):
-        self.command = types.SimpleNamespace(commandInputs=inputs, inputChanged=object())
+        self.command = types.SimpleNamespace(commandInputs=inputs, inputChanged=object(),
+                                             setDialogInitialSize=lambda w, h: True,
+                                             setDialogMinimumSize=lambda w, h: True)
 
 
 # ── loading the real modules ────────────────────────────────────────────────────────────────────
@@ -282,6 +312,12 @@ class TestSelfHeal:
         assert mcp['activity_log_interval']['default'] == '60'
 
 
+#: Pages the stored file produces: the feature page, Automatic Import Settings, the shared Design
+#: Tools page (Clean Chamfer + Color Holes + Surface Offset), MCP Server, Backup Manager.
+PAGE_COUNT = len(STORED_SETTINGS) - 2
+P = 'GTF_Fusion-Essentials-P3D_'
+
+
 class TestTheDialogOpens:
     def test_command_created_builds_every_tab_without_a_failure_box(self, addin):
         for module_id, block in copy.deepcopy(STORED_SETTINGS).items():
@@ -290,9 +326,49 @@ class TestTheDialogOpens:
         inputs = FakeInputs()
         addin.entry.command_created(FakeArgs(inputs))
 
-        assert [tab.id for tab in inputs.tabs][0] == 'FEATURE_ENABLEMENT'
-        assert len(inputs.tabs) == len(STORED_SETTINGS)
+        assert [tab.id for tab in inputs.tabs][0] == 'page_FEATURE_ENABLEMENT'
+        assert len(inputs.tabs) == PAGE_COUNT
         assert not addin.entry.ui.messageBox.called
+
+    def test_design_tools_share_one_page_with_headings_and_dividers(self, addin):
+        inputs = FakeInputs()
+        addin.entry.command_created(FakeArgs(inputs))
+        page = next(tab for tab in inputs.tabs if tab.id == 'page_DESIGN_TOOLS')
+        kinds = [item[0] for item in page.children.inputs]
+        headings = [item[2] for item in page.children.inputs if item[0] == 'textbox']
+
+        assert headings == ['<b>Clean Chamfer</b>', '<b>Color Holes</b>', '<b>Surface Offset</b>']
+        assert kinds.count('separator') == 2
+        mapped = {module for module, _key in addin.entry._input_map.values()}
+        assert {P + 'CleanChamfer', P + 'Color_Holes', P + 'Surface_Offset'} <= mapped
+
+    def test_feature_page_is_two_columns(self, addin):
+        inputs = FakeInputs()
+        addin.entry.command_created(FakeArgs(inputs))
+        page = inputs.tabs[0]
+        table = next(item[2] for item in page.children.inputs if item[0] == 'table')
+
+        assert table.columns == 4
+        assert {col for _row, col in table.cells} == {0, 1, 2, 3}
+
+    def test_a_change_saves_to_the_right_module_even_with_shared_key_names(self, addin, monkeypatch):
+        # Clean Chamfer and Color Holes sit on one page; each change must land in its own module.
+        import adsk.core
+
+        class Bool:
+            pass
+        monkeypatch.setattr(adsk.core, 'BoolValueCommandInput', Bool, raising=False)
+        monkeypatch.setattr(adsk.core, 'DropDownCommandInput', type('DD', (), {}), raising=False)
+        monkeypatch.setattr(adsk.core, 'StringValueCommandInput', type('SV', (), {}), raising=False)
+        inputs = FakeInputs()
+        addin.entry.command_created(FakeArgs(inputs))
+        input_id = next(i for i, (m, k) in addin.entry._input_map.items()
+                        if m == P + 'CleanChamfer' and k == 'permissive')
+        changed = Bool()
+        changed.id, changed.value = input_id, True
+        addin.entry.input_changed_handler(types.SimpleNamespace(input=changed))
+        assert _read(addin)[P + 'CleanChamfer']['settings']['permissive']['default'] is True
+        assert _read(addin)[P + 'Color_Holes']['settings'].get('permissive') is None
 
     def test_each_setting_type_becomes_its_input(self, addin):
         for module_id, block in copy.deepcopy(STORED_SETTINGS).items():
@@ -300,7 +376,7 @@ class TestTheDialogOpens:
 
         inputs = FakeInputs()
         addin.entry.command_created(FakeArgs(inputs))
-        mcp = next(tab for tab in inputs.tabs if tab.id == 'GTF_Fusion-Essentials-P3D_MCP')
+        mcp = next(tab for tab in inputs.tabs if tab.id == 'page_GTF_Fusion-Essentials-P3D_MCP')
         kinds = {kind for kind, *_ in mcp.children.inputs}
 
         assert kinds == {'bool', 'dropdown', 'text'}
@@ -313,7 +389,7 @@ class TestTheDialogOpens:
         inputs = FakeInputs()
         addin.entry.command_created(FakeArgs(inputs))
 
-        assert len(inputs.tabs) == len(STORED_SETTINGS)
+        assert len(inputs.tabs) == PAGE_COUNT
         assert not addin.entry.ui.messageBox.called
 
     def test_a_malformed_block_costs_its_own_tab_only(self, addin):
@@ -327,9 +403,9 @@ class TestTheDialogOpens:
         addin.entry.command_created(FakeArgs(inputs))
 
         built = {tab.id for tab in inputs.tabs}
-        assert 'GTF_Fusion-Essentials-P3D_Backup' not in built      # no settings dict -> skipped
-        assert 'GTF_Fusion-Essentials-P3D_Color_Holes' in built     # missing name -> id is the label
-        assert len(built) == len(STORED_SETTINGS) - 1
+        assert 'page_GTF_Fusion-Essentials-P3D_Backup' not in built   # no settings dict -> skipped
+        assert 'page_DESIGN_TOOLS' in built          # Color Holes' missing name costs only its heading
+        assert len(built) == PAGE_COUNT - 1
         assert not addin.entry.ui.messageBox.called
 
     def test_a_file_with_no_feature_enablement_block_still_opens(self, addin):
@@ -340,7 +416,7 @@ class TestTheDialogOpens:
         inputs = FakeInputs()
         addin.entry.command_created(FakeArgs(inputs))
 
-        assert len(inputs.tabs) == len(STORED_SETTINGS) - 1
+        assert len(inputs.tabs) == PAGE_COUNT - 1
         assert not addin.entry.ui.messageBox.called
 
 

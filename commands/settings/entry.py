@@ -6,6 +6,7 @@ from ... import config
 from ... import shared_state
 from ..genPanels import entry as genPanels
 from . import icon_paths
+from . import layout
 import time
 import random
 from typing import List
@@ -30,6 +31,8 @@ ICON_FOLDER = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'resource
 # moved still points at the OLD absolute location (see icon_paths).
 ADDIN_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DEFAULT_ICON_FOLDER = os.path.join(ADDIN_ROOT, 'commands', 'resources', 'default', '')
+# The shared Design Tools page (Clean Chamfer + Color Holes + Surface Offset) has its own tab icon.
+DESIGN_TOOLS_ICON_FOLDER = os.path.join(ADDIN_ROOT, 'commands', 'resources', 'designTools', '')
 
 MODULE_PREFIX = f'{config.COMPANY_NAME}_{config.ADDIN_NAME}_'
 
@@ -82,103 +85,180 @@ def correct_path_relative(path: str) -> str:
     """
     return icon_paths.repair_icon_path(path, ADDIN_ROOT, DEFAULT_ICON_FOLDER)
 
+# Dialog geometry. Fusion remembers a size the user drags to, so this only sets the first-open
+# size and a floor - wide enough that the longest short label and its control sit on one line.
+DIALOG_WIDTH = 580
+DIALOG_HEIGHT = 640
+DIALOG_MIN_WIDTH = 440
+DIALOG_MIN_HEIGHT = 320
+
+# input id -> (module_id, setting_key). Input ids are generated, not the raw setting key, because two
+# modules sharing one page may both own a key of the same name, and ids must be unique per dialog.
+_input_map = {}
+
+
 def command_created(args):
     try:
         event_args = adsk.core.CommandCreatedEventArgs.cast(args)
         cmd = event_args.command
         inputs = cmd.commandInputs
+        _input_map.clear()
+        try:
+            cmd.setDialogInitialSize(DIALOG_WIDTH, DIALOG_HEIGHT)
+            cmd.setDialogMinimumSize(DIALOG_MIN_WIDTH, DIALOG_MIN_HEIGHT)
+        except Exception:
+            futil.log(f'{CMD_NAME}: could not size the dialog\n' + traceback.format_exc())
 
-        # Load all module settings
         all_module_settings = shared_state.get_all_module_settings()
+        pages = layout.plan_pages(list(all_module_settings.keys()), MODULE_PREFIX)
 
-        # make sure the "FEATURE_ENABLEMENT" settings are the first tab. It is written at import
-        # time by commands/__init__.py, but a settings file truncated by a crash can be missing it -
-        # that must cost the user that one tab, not the whole dialog.
-        feature_enablement = all_module_settings.pop("FEATURE_ENABLEMENT", None)
-        if feature_enablement is not None:
-            all_module_settings = {"FEATURE_ENABLEMENT": feature_enablement, **all_module_settings}
-
-        # Create a tab for each module. Each tab is built independently: one module whose stored
-        # block is malformed (no settings dict, a setting with no label/default) loses ITS tab and is
-        # logged, instead of raising out of the handler and leaving the user with a traceback box
-        # and no settings at all.
-        for module_id, module_data in all_module_settings.items():
+        # Each page is built independently: one module whose stored block is malformed (no settings
+        # dict, a setting with no label/default) loses ITS section and is logged, instead of raising
+        # out of the handler and leaving the user with a traceback box and no settings at all.
+        for page_id, page_title, members in pages:
             try:
-                if not isinstance(module_data, dict) or not isinstance(module_data.get("settings"), dict):
-                    futil.log(f'{CMD_NAME}: skipping malformed settings block for {module_id!r}')
+                usable = [m for m in members if _well_formed(all_module_settings.get(m))]
+                if not usable:
+                    futil.log(f'{CMD_NAME}: skipping malformed settings block(s) {members!r}')
+                    continue
+                first = all_module_settings[usable[0]]
+                title = page_title or first.get("name", usable[0])
+                icon = _page_icon(page_id, first)
+                tab = inputs.addTabCommandInput(f'page_{page_id}', title, icon)
+
+                if page_id == layout.FEATURE_PAGE_ID:
+                    _build_feature_page(tab.children, first["settings"])
                     continue
 
-                tabCmdInput = inputs.addTabCommandInput(module_id, module_data.get("name", module_id), correct_path_relative(module_data.get("img_path", "")))
-
-                for setting_key, setting_metadata in module_data["settings"].items():
-                    if not isinstance(setting_metadata, dict):
-                        continue
-                    setting_type = setting_metadata.get("type")
-                    label = setting_metadata.get("label", setting_key)
-
-                    if setting_type == "button" or setting_type == "checkbox":
-                        tabCmdInput.children.addBoolValueInput(setting_key, label, setting_type == "checkbox", "", bool(setting_metadata.get("default", False)))
-
-                    elif setting_type == "dropdown":
-                        dropdown = tabCmdInput.children.addDropDownCommandInput(setting_key, label, adsk.core.DropDownStyles.TextListDropDownStyle)
-                        for option in setting_metadata.get("options", []):
-                            dropdown.listItems.add(option, option == setting_metadata.get("default"))
-
-                    elif setting_type == "text":
-                        # A free-text value (e.g. the MCP server's bearer token): shown so the user can
-                        # copy it into a client config, and editable so they can paste their own.
-                        tabCmdInput.children.addStringValueInput(setting_key, label, str(setting_metadata.get("default", "")))
-
-                    # You can add support for more types as needed
+                for index, module_id in enumerate(usable):
+                    module_data = all_module_settings[module_id]
+                    if len(usable) > 1:
+                        # A shared page: each module under its own heading, a divider between.
+                        if index > 0:
+                            tab.children.addSeparatorCommandInput(f'sep_{page_id}_{index}')
+                        heading = tab.children.addTextBoxCommandInput(
+                            f'head_{page_id}_{index}', '',
+                            f'<b>{module_data.get("name", module_id)}</b>', 1, True)
+                        heading.isFullWidth = True
+                    _build_section(tab.children, module_id, module_data["settings"])
             except Exception:
-                futil.log(f'{CMD_NAME}: settings tab {module_id!r} failed to build\n' + traceback.format_exc())
+                futil.log(f'{CMD_NAME}: settings page {page_id!r} failed to build\n' + traceback.format_exc())
 
         futil.add_handler(args.command.inputChanged, input_changed_handler, local_handlers=local_handlers)
 
     except:
         ui.messageBox('Failed:\n{}'.format(traceback.format_exc()))
 
+
+def _well_formed(module_data):
+    return isinstance(module_data, dict) and isinstance(module_data.get("settings"), dict)
+
+
+def _page_icon(page_id, module_data):
+    if page_id == 'DESIGN_TOOLS':
+        return DESIGN_TOOLS_ICON_FOLDER if os.path.isdir(DESIGN_TOOLS_ICON_FOLDER) else DEFAULT_ICON_FOLDER
+    return correct_path_relative(module_data.get("img_path", ""))
+
+
+def _next_id(module_id, setting_key):
+    input_id = f'set_{len(_input_map)}'
+    _input_map[input_id] = (module_id, setting_key)
+    return input_id
+
+
+def _build_feature_page(children, settings):
+    """The feature on/off checkboxes, split into two columns.
+
+    A table cell shows a control but not its name, so each checkbox sits beside a text cell holding
+    the feature name ("Enable " is dropped - the page heading already says what the boxes do).
+    """
+    note = children.addTextBoxCommandInput(
+        'feature_note', '',
+        'Turn each tool on or off. Changes take effect the next time Fusion-Essentials starts '
+        '(restart Fusion, or use Reload All Add-ins).', 2, True)
+    note.isFullWidth = True
+
+    items = [(key, meta) for key, meta in settings.items() if isinstance(meta, dict)]
+    items.sort(key=lambda kv: _feature_name(kv[1]).lower())
+    cells = layout.two_columns(items)
+    table = children.addTableCommandInput('feature_table', '', 4, '1:7:1:7')
+    table.hasGrid = False
+    try:
+        table.tablePresentationStyle = adsk.core.TablePresentationStyles.transparentBackgroundTablePresentationStyle
+    except Exception:
+        pass
+    rows = max(1, max((row for row, _col, _item in cells), default=0) + 1)
+    # Maximum first: Fusion rejects a minimum larger than the current maximum.
+    table.maximumVisibleRows = rows
+    table.minimumVisibleRows = rows
+    for row, col, (key, meta) in cells:
+        box = children.addBoolValueInput(_next_id(layout.FEATURE_PAGE_ID, key), '', True, '',
+                                         bool(meta.get("default", False)))
+        box.tooltip = meta.get("label", key)
+        name = children.addTextBoxCommandInput(f'feat_name_{row}_{col}', '', _feature_name(meta), 1, True)
+        table.addCommandInput(box, row, col * 2)
+        table.addCommandInput(name, row, col * 2 + 1)
+
+
+def _feature_name(meta):
+    label = str(meta.get("label", ""))
+    return label[len('Enable '):] if label.startswith('Enable ') else label
+
+
+def _build_section(children, module_id, settings):
+    """One module's settings, top to bottom. Long labels wrap in their own text block."""
+    for setting_key, setting_metadata in settings.items():
+        if not isinstance(setting_metadata, dict):
+            continue
+        setting_type = setting_metadata.get("type")
+        label = str(setting_metadata.get("label", setting_key))
+        name = label
+        if layout.needs_wrap(label) and setting_type in ("button", "checkbox", "dropdown", "text"):
+            block = children.addTextBoxCommandInput(
+                f'lbl_{len(_input_map)}', '', label, layout.wrap_rows(label), True)
+            block.isFullWidth = True
+            name = ''
+        input_id = _next_id(module_id, setting_key)
+
+        if setting_type == "button" or setting_type == "checkbox":
+            control = children.addBoolValueInput(input_id, name, setting_type == "checkbox", "",
+                                                 bool(setting_metadata.get("default", False)))
+        elif setting_type == "dropdown":
+            control = children.addDropDownCommandInput(input_id, name, adsk.core.DropDownStyles.TextListDropDownStyle)
+            for option in setting_metadata.get("options", []):
+                control.listItems.add(option, option == setting_metadata.get("default"))
+        elif setting_type == "text":
+            # A free-text value (e.g. the MCP server's bearer token): shown so the user can copy it
+            # into a client config, and editable so they can paste their own.
+            control = children.addStringValueInput(input_id, name, str(setting_metadata.get("default", "")))
+        else:
+            _input_map.pop(input_id, None)
+            continue
+        control.tooltip = label
+
+
 def input_changed_handler(args: adsk.core.InputChangedEventArgs):
     try:
         changed_input = args.input
+        target = _input_map.get(changed_input.id)
+        if target is None:
+            return                      # a heading, label, or table - nothing to save
+        module_name, setting_key = target
 
-        # Assuming the id of the input matches the key in your settings
-        setting_key = changed_input.id
-
-        # Retrieve the module based on the parent (the tab) of the changed input
-        if changed_input.parentCommandInput is None: # sometimes this is none for no good reason, Valve pls fix
-            return
-        module_name = changed_input.parentCommandInput.id
-
-        # Load the existing settings for the module
         module_settings = shared_state.load_settings(module_name)
+        if setting_key not in module_settings or not isinstance(module_settings[setting_key], dict):
+            futil.log(f'{CMD_NAME}: {module_name}.{setting_key} is not in the settings file - not saved')
+            return
 
-        # Depending on the type of input, you can get the value differently
         if isinstance(changed_input, adsk.core.DropDownCommandInput):
             selected_item = changed_input.selectedItem
             if selected_item:
                 module_settings[setting_key]["default"] = selected_item.name
-
         elif isinstance(changed_input, adsk.core.StringValueCommandInput):
             module_settings[setting_key]["default"] = changed_input.value
-
         elif isinstance(changed_input, adsk.core.BoolValueCommandInput):
             module_settings[setting_key]["default"] = changed_input.value
-            # check if it was a feature enablement setting
 
-            # Realtime enable and disable doesn't work but this works fine for now
-            # if module_name == "FEATURE_ENABLEMENT":
-            #     # if it was, we need to start or stop the command based on the new value
-            #     for command in current_commands:
-            #         if command.CMD_ID.replace(" ", "_") == setting_key:
-            #             if changed_input.value:
-            #                 command.start()
-            #                 running_commands.append(command)
-            #             else:
-            #                 command.stop()
-            #                 running_commands.remove(command)
-
-        # Save the modified settings back
         shared_state.save_settings(module_name, module_settings)
 
     except:

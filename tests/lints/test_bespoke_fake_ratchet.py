@@ -35,7 +35,9 @@ CONFTEST_PATH = os.path.join(TESTS_DIR, "conftest.py")
 # +7: the Settings dialog's CommandInputs surface (tabs, children, dropdown list items) and a
 # resource-folder-refusing addTabCommandInput - a UI-builder shape, not a geometry one, so none of
 # conftest's design fakes model any of it.
-_BASELINE = 563
+# +2: the Settings dialog's generic control and table fakes (separators, headings, the two-column
+# feature table) - the same UI-builder surface as above, grown by the paged layout.
+_BASELINE = 565
 
 
 def _top_level_classes(path):
