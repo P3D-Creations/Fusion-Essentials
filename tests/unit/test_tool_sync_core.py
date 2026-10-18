@@ -1,7 +1,7 @@
 # Copyright (c) Fusion-Essentials contributors
 # Dual-licensed under the MIT and Apache-2.0 licenses; see LICENSE-MIT and LICENSE-APACHE.
 
-"""The tool-sync engine's pure core: matching, field-group sync, rpm clamping, machine folders."""
+"""The tool-sync engine's pure core: matching, field-group sync, rpm clamping, machine folders, plans."""
 
 import copy
 import importlib.util
@@ -30,10 +30,10 @@ def _load(name):
     return sys.modules[full]
 
 
-toolrecord, matching, sync, rpm, machines = (_load(n) for n in
-                                             ('toolrecord', 'matching', 'sync', 'rpm', 'machines'))
+toolrecord, matching, sync, rpm, machines, plan = (
+    _load(n) for n in ('toolrecord', 'matching', 'sync', 'rpm', 'machines', 'plan'))
 
-# A real tool's shape (Kern/_Main Library, read live), trimmed.
+# A synthetic inch bull-nose end mill in the shape Tool.toJson() returns.
 PRESET = {
     'name': 'Slotting', 'guid': 'p-1', 'n': 9167.32, 'n_ramp': 9167.32, 'v_c': 600.0, 'v_f': 82.506,
     'v_f_plunge': 24.752, 'v_f_ramp': 41.253, 'v_f_leadIn': 82.506, 'f_z': 0.003, 'f_n': 0.0027,
@@ -42,8 +42,8 @@ PRESET = {
 }
 TOOL = {
     'guid': 'g-1', 'type': 'bull nose end mill', 'unit': 'inches',
-    'description': '1/4" 3FL Bull', 'vendor': 'HAAS', 'product-id': '03-3156',
-    'product-link': 'https://example/03-3156',
+    'description': '1/4" 3FL Bull', 'vendor': 'ACME', 'product-id': 'AC-3156',
+    'product-link': 'https://example.invalid/AC-3156',
     'geometry': {'DC': 0.25, 'NOF': 3, 'RE': 0.01, 'LCF': 0.375, 'OAL': 4.0, 'LB': 1.5, 'SFDM': 0.25},
     'holder': {'description': 'HSK40E-SF.25', 'guid': 'h-1', 'unit': 'inches', 'gaugeLength': 2.5},
     'post-process': {'number': 78, 'length-offset': 78, 'diameter-offset': 78, 'comment': ''},
@@ -55,6 +55,12 @@ def tool(**changes):
     t = copy.deepcopy(TOOL)
     for k, v in changes.items():
         t[k] = v
+    return t
+
+
+def _lib_tool(**changes):
+    t = tool(**changes)
+    t['guid'] = changes.get('guid', 'lib-1')
     return t
 
 
@@ -79,6 +85,19 @@ class TestMatching:
         bigger = tool(geometry=dict(TOOL['geometry'], DC=0.26))
         assert matching.find(tool(), [('b', bigger)], 'geometry') == []
 
+    def test_geometry_ignores_the_tip_diameter_a_library_save_fills_in(self):
+        document = tool(geometry=dict(TOOL['geometry'], **{'tip-diameter': 0}))
+        saved = tool(geometry=dict(TOOL['geometry'], **{'tip-diameter': 0.25,
+                                                        'shoulder-diameter': 0.25}))
+        assert matching.find(document, [('lib', saved)], 'geometry') == ['lib']
+
+    def test_a_document_copy_with_a_new_guid_is_found_by_product_id_not_guid(self):
+        library_original = _lib_tool(guid='lib-guid')
+        document_copy = tool(guid='doc-guid')
+        assert matching.find(document_copy, [(0, library_original)], 'guid') == []
+        assert matching.find(document_copy, [(0, library_original)], 'product_id') == [0]
+        assert matching.DEFAULT_METHOD == 'product_id'
+
     def test_unknown_method_is_refused(self):
         with pytest.raises(ValueError):
             matching.key(tool(), 'colour')
@@ -96,6 +115,27 @@ class TestSync:
         out, _ = sync.apply(metric_target, tool(), ['lbh'])
         assert out['geometry']['LB'] == pytest.approx(38.1)
 
+    def test_float_noise_is_not_a_change(self):
+        target = tool(geometry=dict(TOOL['geometry'], assemblyGaugeLength=59.38))
+        source = tool(geometry=dict(TOOL['geometry'], assemblyGaugeLength=59.379999999999995))
+        _out, changes = sync.apply(target, source, ['geometry'])
+        assert changes == []
+        _out, changes = sync.apply(target, tool(geometry=dict(TOOL['geometry'],
+                                                              assemblyGaugeLength=59.4)), ['geometry'])
+        assert [c['field'] for c in changes] == ['geometry.assemblyGaugeLength']
+
+    def test_same_value_tolerance_is_relative_with_an_absolute_floor(self):
+        assert sync.same_value(34000.0, 34000.00001)
+        assert not sync.same_value(34000.0, 34001.0)
+        assert sync.same_value(0.0, 1e-12) and not sync.same_value(0.0, 1e-6)
+        assert sync.same_value({'a': [1.0, 'x']}, {'a': [1.0000000001, 'x']})
+        assert not sync.same_value(True, 1)
+
+    def test_number_is_off_by_default_both_ways_and_name_on(self):
+        for direction in ('pull', 'push'):
+            assert 'number' not in sync.DEFAULT_GROUPS[direction]
+            assert 'name' in sync.DEFAULT_GROUPS[direction]
+
     def test_presets_merge_by_name_and_keep_the_target_preset_id(self):
         faster = dict(PRESET, guid='other-id', n=12000.0)
         extra = dict(PRESET, name='Finishing', guid='p-9')
@@ -106,11 +146,39 @@ class TestSync:
         by_name = {p['name']: p for p in out['start-values']['presets']}
         assert by_name['Slotting']['n'] == 12000.0 and by_name['Slotting']['guid'] == 'p-1'
         assert 'Finishing' in by_name and 'Target only' in by_name
-        assert {c['field'] for c in changes} == {'preset Slotting', 'preset Finishing'}
+        assert {c['field'] for c in changes} == {'preset Slotting / n', 'preset Finishing'}
+
+    def test_a_preset_change_names_each_differing_key_even_when_rpm_and_feed_agree(self):
+        source = dict(PRESET, f_z=0.004, expressions=dict(PRESET['expressions'],
+                                                          tool_feedPerTooth='.004 in'))
+        _out, changes = sync.apply(tool(), tool(**{'start-values': {'presets': [source]}}),
+                                   ['presets'])
+        rows = {c['field']: (c['before'], c['after']) for c in changes}
+        assert rows == {'preset Slotting / f_z': (0.003, 0.004),
+                        'preset Slotting / expression tool_feedPerTooth': ('.003 in', '.004 in')}
 
     def test_presets_across_units_are_refused(self):
         with pytest.raises(sync.SyncRefused):
             sync.apply(tool(unit='millimeters'), tool(), ['presets'])
+
+    def test_preview_per_group_is_the_same_as_applying_them_together(self):
+        source = tool(description='Renamed', vendor='Other',
+                      geometry=dict(TOOL['geometry'], LB=2.0, LCF=0.5),
+                      holder={'description': 'Other holder', 'unit': 'inches', 'gaugeLength': 3},
+                      **{'start-values': {'presets': [dict(PRESET, n=12000.0)]}})
+        by_group, refused = sync.preview(tool(), source)
+        assert refused == {}
+        together = sync.apply(tool(), source, list(sync.GROUPS))[1]
+        flat = [c for g in sync.GROUPS for c in by_group[g]]
+        key = lambda c: (c['group'], c['field'])
+        assert sorted(flat, key=key) == sorted(together, key=key)
+        assert {c['group'] for c in flat} == {'lbh', 'geometry', 'holder', 'name', 'description',
+                                              'presets'}
+
+    def test_preview_reports_a_refused_group_and_keeps_the_others(self):
+        by_group, refused = sync.preview(tool(unit='millimeters', geometry={'LB': 10.0}), tool())
+        assert set(refused) == {'presets'} and 'untick Presets' in refused['presets']
+        assert [c['field'] for c in by_group['lbh']] == ['geometry.LB']
 
     def test_inputs_are_not_mutated(self):
         target, source = tool(), tool(description='x')
@@ -158,20 +226,20 @@ class TestRpmClamp:
     def test_literal_parsing(self):
         assert rpm.literal('600 fpm') == (600.0, 'fpm')
         assert rpm.literal('82.5in/min') == (82.5, 'in/min')
+        assert rpm.literal('34000.') == (34000.0, '')
         assert rpm.literal('tool_feedCutting*.3') is None
 
 
 class TestMachines:
     def test_machine_is_the_first_folder_under_the_hub(self):
-        assert machines.machine_of('hub://P3D Creations/Kern/Fraisa.hub') == \
-            ('hub://P3D Creations/Kern', 'Kern')
-        assert machines.machine_of('hub://P3D Creations/UMC500/Drills and Taps/Taps - All.hub') == \
-            ('hub://P3D Creations/UMC500', 'UMC500')
+        assert machines.machine_of('hub://Shop Hub/Kern/Fraisa.hub') == ('hub://Shop Hub/Kern', 'Kern')
+        assert machines.machine_of('hub://Shop Hub/UMC500/Drills and Taps/Taps - All.hub') == \
+            ('hub://Shop Hub/UMC500', 'UMC500')
 
     def test_root_level_libraries_have_no_machine(self):
-        assert machines.machine_of('hub://P3D Creations/Loose.hub') is None
+        assert machines.machine_of('hub://Shop Hub/Loose.hub') is None
         assert machines.machine_of('toollibraryroot://Local/Library') is None
-        assert machines.machine_of('cloud://API-TEST DELETE ME') is None
+        assert machines.machine_of('cloud://Scratch library') is None
 
     def test_rpm_cap_reads_zero_as_no_cap(self):
         key = machines.rpm_key('hub://H/Kern')
@@ -180,76 +248,107 @@ class TestMachines:
         assert machines.rpm_cap({}, 'hub://H/Kern') is None
 
 
-plan = _load('plan')
-
-
-def _lib_tool(**changes):
-    t = tool(**changes)
-    t['guid'] = changes.get('guid', 'lib-1')
-    return t
-
-
 class TestPlanPull:
-    def test_single_match_is_chosen_and_previewed(self):
+    def test_single_match_is_chosen_with_changes_by_group(self):
         ops = [{'ref': 'op1', 'name': 'Face', 'tool': tool(), 'preset': 'Slotting'},
                {'ref': 'op2', 'name': 'Pocket', 'tool': tool(), 'preset': 'Finishing'}]
-        lib = [(0, _lib_tool(description=TOOL['description'], geometry=dict(TOOL['geometry'], LB=1.75)))]
-        rows = plan.plan_pull(ops, lib, 'description', ['lbh'])
+        lib = [(0, _lib_tool(geometry=dict(TOOL['geometry'], LB=1.75)))]
+        rows = plan.plan_pull(ops, lib, 'description')
         assert len(rows) == 1
         row = rows[0]
         assert row['status'] == 'match' and row['chosen'] == 0
         assert [op['name'] for op in row['operations']] == ['Face', 'Pocket']
-        assert row['after']['geometry']['LB'] == 1.75
-        assert row['presets_missing'] == ['Finishing']      # the library tool has no such preset
+        cand = row['candidates'][0]
+        assert [c['field'] for c in cand['changes']['lbh']] == ['geometry.LB']
+        assert cand['changes']['name'] == [] and cand['refused'] == {}
+        assert cand['presets_missing'] == ['Finishing']
+        after, why = plan.resolve_pull(row, 0, ['lbh'])
+        assert why == '' and after['geometry']['LB'] == 1.75 and after['guid'] == 'g-1'
 
     def test_several_matches_are_ambiguous_not_guessed(self):
-        lib = [(0, _lib_tool()), (1, _lib_tool(guid='lib-2'))]
+        lib = [(0, _lib_tool()), (1, _lib_tool(guid='lib-2', geometry=dict(TOOL['geometry'], LB=9)))]
         rows = plan.plan_pull([{'ref': 'o', 'name': 'x', 'tool': tool(), 'preset': ''}], lib,
-                              'product_id', ['lbh'])
-        assert rows[0]['status'] == 'ambiguous' and rows[0]['candidates'] == [0, 1]
-        assert rows[0]['chosen'] is None and rows[0]['after'] is None
-        plan.choose(rows[0], 1, lib[1][1], ['lbh'])
-        assert rows[0]['status'] == 'match' and rows[0]['chosen'] == 1
+                              'product_id')
+        assert rows[0]['status'] == 'ambiguous' and rows[0]['chosen'] is None
+        assert [c['ref'] for c in rows[0]['candidates']] == [0, 1]
+        after, _ = plan.resolve_pull(rows[0], '1', ['lbh'])
+        assert after['geometry']['LB'] == 9
+
+    def test_resolving_a_ref_that_is_not_a_candidate_is_refused(self):
+        rows = plan.plan_pull([{'ref': 'o', 'name': 'x', 'tool': tool(), 'preset': ''}],
+                              [(0, _lib_tool())], 'product_id')
+        after, why = plan.resolve_pull(rows[0], 5, ['lbh'])
+        assert after is None and '5' in why
+
+    def test_resolving_with_a_refused_group_ticked_is_refused(self):
+        metric = _lib_tool(unit='millimeters')
+        rows = plan.plan_pull([{'ref': 'o', 'name': 'x', 'tool': tool(), 'preset': ''}],
+                              [(0, metric)], 'product_id')
+        after, why = plan.resolve_pull(rows[0], 0, ['lbh', 'presets'])
+        assert after is None and 'untick Presets' in why
+        assert plan.resolve_pull(rows[0], 0, ['lbh'])[0] is not None
 
     def test_a_toolless_operation_is_reported_and_the_rest_still_planned(self):
         ops = [{'ref': 'bare', 'name': 'Probe', 'tool': None, 'preset': ''},
                {'ref': 'op', 'name': 'Face', 'tool': tool(), 'preset': ''}]
-        rows = plan.plan_pull(ops, [(0, _lib_tool())], 'product_id', ['lbh'])
+        rows = plan.plan_pull(ops, [(0, _lib_tool())], 'product_id')
         assert [r['status'] for r in rows] == ['no_tool', 'match']
         assert rows[0]['operations'][0]['name'] == 'Probe'
 
     def test_index_zero_library_tool_is_a_real_match(self):
         rows = plan.plan_pull([{'ref': 'o', 'name': 'x', 'tool': tool(), 'preset': 'Slotting'}],
-                              [(0, _lib_tool(guid='g-1'))], 'guid', ['presets'])
+                              [(0, _lib_tool(guid='g-1'))], 'guid')
         assert rows[0]['status'] == 'match' and rows[0]['chosen'] == 0
-        assert rows[0]['presets_missing'] == []
 
     def test_no_match_is_reported(self):
-        rows = plan.plan_pull([{'ref': 'o', 'name': 'x', 'tool': tool(), 'preset': ''}], [],
-                              'guid', ['lbh'])
-        assert rows[0]['status'] == 'none'
+        rows = plan.plan_pull([{'ref': 'o', 'name': 'x', 'tool': tool(), 'preset': ''}], [], 'guid')
+        assert rows[0]['status'] == 'none' and rows[0]['candidates'] == []
 
 
 class TestPlanPush:
-    def test_every_match_in_every_library_is_a_row_with_rpm_clamp(self):
+    def test_every_match_in_every_library_is_a_candidate_with_rpm_clamp(self):
         doc = tool(description='Renamed')
         kern = {'url': 'hub://H/Kern/Main.hub', 'tools': [(0, _lib_tool()), (1, _lib_tool(guid='lib-2'))]}
         loose = {'url': 'hub://H/Loose.hub', 'tools': [(0, _lib_tool(guid='lib-3'))]}
         settings = {machines.rpm_key('hub://H/Kern'): {'default': 6000}}
-        rows = plan.plan_push(doc, [kern, loose], 'product_id', ['name', 'presets'], settings)
+        rows = plan.plan_push(doc, [kern, loose], 'product_id', settings)
         assert [(r['url'], r['index']) for r in rows] == [(kern['url'], 0), (kern['url'], 1),
                                                           (loose['url'], 0)]
         assert all(r['enabled'] for r in rows)
-        assert rows[0]['after']['description'] == 'Renamed'
-        assert rows[0]['rpm_cap'] == 6000 and rows[0]['after']['start-values']['presets'][0]['n'] == 6000
-        assert rows[0]['rpm_changes'][0]['name'] == 'Slotting'
-        assert rows[2]['rpm_cap'] is None and rows[2]['rpm_changes'] == []
+        assert [c['after'] for c in rows[0]['changes']['name']] == ['Renamed']
+        assert rows[0]['rpm_cap'] == 6000
+        assert [c['name'] for c in rows[0]['rpm_changes']['with_presets']] == ['Slotting']
+        assert rows[2]['rpm_cap'] is None and rows[2]['rpm_changes']['with_presets'] == []
+        after, _ = plan.resolve_push(rows[0], doc, ['name', 'presets'])
+        assert after['description'] == 'Renamed'
+        assert after['start-values']['presets'][0]['n'] == 6000
 
-    def test_a_refused_group_marks_the_row_instead_of_writing_it(self):
+    def test_clamps_follow_the_presets_tick(self):
+        doc = tool(**{'start-values': {'presets': [dict(PRESET, n=5000.0)]}})
+        lib = {'url': 'hub://H/Kern/Main.hub', 'tools': [(0, _lib_tool())]}   # library at 9167 rpm
+        settings = {machines.rpm_key('hub://H/Kern'): {'default': 6000}}
+        row = plan.plan_push(doc, [lib], 'product_id', settings)[0]
+        assert row['rpm_changes']['with_presets'] == []          # the pushed 5000 rpm fits
+        assert [c['name'] for c in row['rpm_changes']['without_presets']] == ['Slotting']
+        kept, _ = plan.resolve_push(row, doc, ['lbh'])
+        assert kept['start-values']['presets'][0]['n'] == 6000   # the library's own preset clamped
+        pushed, _ = plan.resolve_push(row, doc, ['presets'])
+        assert pushed['start-values']['presets'][0]['n'] == 5000
+
+    def test_a_refused_group_is_marked_and_resolving_it_is_refused(self):
         metric = _lib_tool(unit='millimeters')
-        rows = plan.plan_push(tool(), [{'url': 'hub://H/K/L.hub', 'tools': [(0, metric)]}],
-                              'description', ['presets'], {})
-        assert rows[0]['after'] is None and 'untick Presets' in rows[0]['refused']
+        row = plan.plan_push(tool(), [{'url': 'hub://H/K/L.hub', 'tools': [(0, metric)]}],
+                             'description', {})[0]
+        assert 'untick Presets' in row['refused']['presets']
+        assert plan.resolve_push(row, tool(), ['presets'])[0] is None
+        assert plan.resolve_push(row, tool(), ['lbh'])[0] is not None
+
+    def test_a_source_level_presets_refusal_reaches_every_candidate(self):
+        row = plan.plan_push(tool(), [{'url': 'hub://H/K/L.hub', 'tools': [(0, _lib_tool())]}],
+                             'product_id', {}, presets_refused='two operations disagree')[0]
+        assert row['refused'] == {'presets': 'two operations disagree'}
+        assert 'presets' not in row['changes']
+        assert plan.resolve_push(row, tool(), ['presets']) == (None, 'two operations disagree')
 
 
 class TestRpmAudit:
@@ -267,7 +366,7 @@ class TestPresetFromOperation:
     def test_inch_tool_values_convert_from_internal_units(self):
         values = {'tool_spindleSpeed': 8000.0, 'tool_surfaceSpeed': 182880.0,   # 600 fpm
                   'tool_feedCutting': 2095.5, 'tool_feedPlunge': 628.65,        # 82.5 / 24.75 ipm
-                  'tool_feedPerTooth': 0.0762, 'tool_coolant': 'flood'}
+                  'tool_feedPerTooth': 0.00762, 'tool_coolant': 'flood'}         # 0.003 in, in cm
         expressions = {'tool_surfaceSpeed': '600 fpm', 'tool_feedPerTooth': '.003 in',
                        'tool_coolant': "'flood'"}
         p = plan.preset_from_operation(PRESET, values, expressions, 'inches')
@@ -277,40 +376,29 @@ class TestPresetFromOperation:
         assert p['f_z'] == pytest.approx(0.003) and p['tool-coolant'] == 'flood'
         assert p['expressions'] == {'tool_surfaceSpeed': '600 fpm', 'tool_feedPerTooth': '.003 in'}
 
-    def test_mm_tool_surface_speed_is_m_per_min(self):
-        p = plan.preset_from_operation({'name': 'x'}, {'tool_surfaceSpeed': 125000.0,
-                                                        'tool_feedCutting': 800.0}, {}, 'millimeters')
+    def test_mm_tool_lengths_come_from_centimetres(self):
+        values = {'tool_surfaceSpeed': 125000.0, 'tool_feedCutting': 800.0,
+                  'tool_feedPerTooth': 0.015, 'tool_stepdown': 0.6}
+        p = plan.preset_from_operation({'name': 'x'}, values, {}, 'millimeters')
         assert p['v_c'] == pytest.approx(125) and p['v_f'] == 800
+        assert p['f_z'] == pytest.approx(0.15) and p['stepdown'] == pytest.approx(6.0)
 
+    def test_only_typed_values_become_expressions_not_fusion_default_formulas(self):
+        expressions = {
+            'tool_spindleSpeed': '34000.', 'tool_feedCutting': '5100.',
+            'tool_surfaceSpeed': 'tool_diameter * Math.PI * tool_spindleSpeed',
+            'tool_feedPlunge': "tool_type == 'probe' ? tool_feedProbe : tool_feedCutting",
+        }
+        p = plan.preset_from_operation({'name': 'x'}, {'tool_spindleSpeed': 34000.0}, expressions,
+                                       'millimeters')
+        assert p['expressions'] == {'tool_spindleSpeed': '34000.', 'tool_feedCutting': '5100.'}
 
-review_page = _load('review_page')
+    def test_a_formula_the_preset_itself_holds_is_kept(self):
+        p = plan.preset_from_operation(PRESET, {}, {'tool_feedPlunge': 'tool_feedCutting*.3',
+                                                    'tool_feedRamp': 'tool_feedCutting*.25'},
+                                       'inches')
+        assert p['expressions'] == {'tool_feedPlunge': 'tool_feedCutting*.3'}
 
-
-class TestReviewPage:
-    def test_page_carries_rows_changes_and_candidates(self):
-        rows = [{'id': '0', 'title': 'Tool A', 'tags': [('used by Face', '')],
-                 'before': {'summary': toolrecord.summarize(tool()), 'svg': '<svg></svg>'},
-                 'after': {'summary': toolrecord.summarize(tool(description='B')), 'svg': ''},
-                 'changes': [{'group': 'name', 'field': 'description', 'before': 'A', 'after': 'B'}],
-                 'rpm_changes': [{'name': 'Slotting', 'rpm_before': 9000, 'rpm_after': 6000,
-                                  'scale': 0.667, 'feed_before': 82.5, 'feed_after': 55.0,
-                                  'expressions': {'tool_surfaceSpeed': ('600 fpm', '400 fpm')}}],
-                 'candidates': [('3', 'Lib tool 3')], 'enabled': False}]
-        page = review_page.render('Pull', 'sub', rows)
-        assert '<b>Tool A</b>' in page and 'used by Face' in page
-        assert 'description' in page and '>A<' in page and '>B<' in page
-        assert '6000 rpm' in page and '600 fpm' in page and '400 fpm' in page
-        assert 'name="pick-0" value="3"' in page
-        assert 'class="row off"' in page                   # disabled row starts unticked
-        assert '<script>' in page and 'fusionSendData' in page
-
-    def test_decisions_round_trip(self):
-        got = review_page.decisions_from('{"action":"apply","rows":[{"id":"0","enabled":false,'
-                                         '"chosen":"3"},{"id":"doc","enabled":true,"chosen":null}]}')
-        assert got == {'0': (False, '3'), 'doc': (True, None)}
-        assert review_page.decisions_from('') == {}
-
-    def test_html_escapes_tool_text(self):
-        rows = [{'id': '0', 'title': '<b>x</b>', 'tags': [], 'before': {'summary': None, 'svg': ''},
-                 'after': None, 'changes': [], 'rpm_changes': [], 'candidates': [], 'enabled': True}]
-        assert '&lt;b&gt;x&lt;/b&gt;' in review_page.render('t', 's', rows)
+    def test_no_typed_values_leaves_no_stale_expressions(self):
+        p = plan.preset_from_operation(PRESET, {'tool_spindleSpeed': 5000.0}, {}, 'inches')
+        assert 'expressions' not in p
