@@ -671,9 +671,10 @@ def renumber_document_tool(cam, index, number):
     Two paths, each verified by re-reading:
       1. DocumentToolLibrary.updateTool(Tool.createFromJson(renumbered JSON)) - the tool keeps its
          guid; verified on the library and on every operation that uses it.
-      2. When 1 raises or does not verify and operations use the tool: relink each of them to the
-         renumbered JSON with relink_preserving (the pull path), then remove the old copy when it
-         is left unused while a renumbered copy now exists.
+      2. When 1 raises or does not verify and operations use the tool: relink the first one to the
+         renumbered JSON with relink_preserving (the pull path) and the rest to the document tool
+         that relink filed (when it filed exactly one), then remove the old copy when it is left
+         unused while a renumbered copy now exists.
     Every using operation's cutting values are captured first and restored / verified on either
     path. detail: {'path': 'updateTool'|'relink'|'', 'attempts': [str], 'operations':
     [{'operation', 'ok', 'why', 'restored'}], 'removed_old': bool}
@@ -724,12 +725,20 @@ def renumber_document_tool(cam, index, number):
     if not users:
         return False, 'renumber failed: ' + '; '.join(detail['attempts']), detail
 
-    # Path 2: relink every operation to the renumbered tool.
+    # Path 2: relink the first operation to the renumbered JSON; when that files exactly one new
+    # document tool carrying it, link every other operation to THAT tool instead of making a copy
+    # each.
     count_before = lib.count
-    rows, good = [], True
+    rows, good, linked = [], True, None
     for op, _captured in captured:
         preset = _safe(lambda: op.toolPreset.name, '')
-        ok, why, restored = relink_preserving(op, wanted, preset, cam=cam)
+        if linked is None:
+            ok, why, restored = relink_preserving(op, wanted, preset, cam=cam)
+            if ok and lib.count == count_before + 1 and _same_tool(
+                    json.loads(lib.item(lib.count - 1).toJson()), wanted):
+                linked = lib.count - 1
+        else:
+            ok, why, restored = relink_preserving(op, linked, preset, cam=cam)
         if ok and number_on(op) != number:
             ok, why = False, f'the operation reads back tool number {number_on(op)!r}'
         rows.append({'operation': _safe(lambda: op.name, ''), 'ok': ok, 'why': why,

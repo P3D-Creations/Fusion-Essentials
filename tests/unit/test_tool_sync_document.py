@@ -440,7 +440,9 @@ class _Job(FakeOperation):
     def tool(self, value):
         changed = self._tool is not None and value is not self._tool
         if value is not None and self._shelf is not None and value not in self._shelf.tools:
-            self._shelf.tools.append(value)        # Fusion files a new tool into the document
+            # Fusion files a tool it is handed into the document, under a NEW guid.
+            value.data = dict(value.data, guid=f"{value.data['guid']}-doc{len(self._shelf.tools)}")
+            self._shelf.tools.append(value)
         self._tool = value
         if changed:
             for name, expression in self._resets.items():
@@ -683,7 +685,9 @@ class TestRenumber:
         ok, why, detail = library.renumber_document_tool(cam, 0, 12)
         assert ok, why
         assert detail['path'] == 'relink' and 'updateTool raised' in detail['attempts'][0]
-        assert all(op.tool.data['post-process']['number'] == 12 for op in shelf.ops)
+        assert detail['removed_old'] is True and len(shelf.tools) == 1   # one copy, not one per op
+        assert all(op.tool is shelf.tools[0] for op in shelf.ops)
+        assert shelf.tools[0].data['post-process']['number'] == 12
         assert library.operation_cutting_values(shelf.ops[0])[0]['tool_spindleSpeed'] == 12000.0
 
     def test_an_unused_tool_with_no_update_path_fails_honestly(self, from_json):
