@@ -10,6 +10,25 @@ Requires the **Autodesk Fusion desktop application**. Windows is the tested plat
 also targets macOS, but macOS support is unverified. Fusion supplies the Python runtime: using the
 add-in does not require a separate Python, Node.js, or package installation.
 
+### Quick install (macOS and Windows)
+
+Download [`install/install-mac.command`](install/install-mac.command) (macOS - double-click it) or
+[`install/install-windows.bat`](install/install-windows.bat) with its `install-windows.ps1`
+(Windows - double-click the `.bat`). The installer downloads the latest release from GitHub into
+Fusion's add-ins folder as **Fusion-Essentials-P3D**; restart Fusion and it runs. Running the
+installer again updates an existing install, keeping the previous copy as
+`Fusion-Essentials-P3D.previous`. It refuses to overwrite a git checkout or a symlinked development
+copy.
+
+**Automatic updates.** Once installed, the add-in checks GitHub for a newer release when Fusion
+starts (at most every 12 hours) and asks before installing it; **Check for Updates** in the add-in's
+panel checks on demand. Choose *Ask before installing*, *Install automatically* or *Off* under
+**Fusion Essentials Settings > Updates**. A git checkout is never updated in place - use `git pull`.
+Maintainers publish a release with `python3 dev/release.py --publish` after bumping the manifest
+version.
+
+### Manual install
+
 1. Download and extract this repository, or clone it, into a folder named **Fusion-Essentials**.
    That folder must directly contain `Fusion-Essentials.py` and `Fusion-Essentials.manifest`, along
    with `commands/` and `lib/`; rename a ZIP's `Fusion-Essentials-main` folder if necessary.
@@ -37,6 +56,11 @@ file is retained; delete it separately if you want to reset preferences before r
 5. **Ability to Change Settings:** You can enable or disable features or change the default units, and the settings persist between sessions.
 6. **Color Holes:** Colors all same-sized holes in a part and tells you what nominal size they might be, based on the defaults in common CAD software.
 7. **Update Tools from Libraries:** In the Manufacturing workspace, replaces tools in your document with identical tools from the library they came from.
+8. **Setup Sheets:** Captures CAM setups and publishes a setup sheet to the clipboard, an Obsidian vault and optionally PDF (Manufacture tab, *Setup Sheets* panel).
+9. **Surface Offset:** Offsets model faces to pre-compensate coatings and asymmetric tolerances.
+10. **Auto-Name / Auto-Configure Setups, NC Path Remap, Setup Reveal palette:** CAM setup housekeeping.
+11. **Backup Manager:** Archives autosaves with age-tiered retention ("Auto") so recent work is dense and old work is sparse but never gone.
+12. **Add-in Manager:** Reload all add-ins in one click, toggle run-on-startup per add-in, and remove add-ins properly (custom-location add-ins are unlinked and their files left alone; ones in Fusion's own add-ins folder go to the Trash).
 
 ## The MCP server
 
