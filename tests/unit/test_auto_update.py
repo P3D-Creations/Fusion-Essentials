@@ -85,7 +85,8 @@ class TestVersions:
 
     def test_the_manifest_is_chosen_by_its_exact_name(self, tmp_path):
         root = _install(tmp_path, '1.0.0')
-        (root / 'aaa-stray.manifest').write_text(json.dumps({'version': '9.9.9'}))
+        # Sorts before the real one, so a first-by-name choice would read this file.
+        (root / 'AAA-stray.manifest').write_text(json.dumps({'version': '9.9.9'}))
         assert updater.installed_version(str(root)) == '1.0.0'
 
     def test_a_folder_without_its_named_manifest_has_no_version(self, tmp_path):
@@ -239,6 +240,9 @@ class TestSwapWhenTheFolderCannotBeRenamed:
         (root / 'obsolete.py').write_text('GONE = True\n')
         before = _tree(root)
         staging = updater.stage(_release_zip(), str(root))
+        # A file only the release has, moved in before 'commands' fails: it must come out again.
+        with open(os.path.join(staging, 'NEW_ONLY.py'), 'w', encoding='utf-8') as f:
+            f.write('NEW = True\n')
         _renames_failing(monkeypatch, root, {
             (os.path.join(staging, 'commands'), os.path.join(str(root), 'commands')): 'disk full'})
 
