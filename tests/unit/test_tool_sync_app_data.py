@@ -993,7 +993,7 @@ const ctx = {
 ctx.window = ctx;
 ctx.adsk = {fusionSendData: (action, text) => {
   const req = JSON.parse(text);
-  sent.push([action, req]);
+  sent.push([action, req, ctx.document.getElementById('msg').textContent]);
   const queue = scenario.replies[action];
   const reply = queue.length > 1 ? queue.shift() : queue[0];
   return Promise.resolve(JSON.stringify(Object.assign({}, reply, {rid: req.rid})));
@@ -1011,13 +1011,23 @@ vm.runInContext(script + `
     apply: button('btn-apply'), saveDoc: button('btn-save-doc'), next: button('btn-push-next'), rows: rows(),
     text: $('preset').textContent, toggle: $('btn-preset-fields') ? $('btn-preset-fields').textContent : '',
     fields: $('preset').all(e => (e.id || '').startsWith('preset-field-')).map(e => [e.id.slice(13), e.checked, e.parentNode.textContent]),
-    nameFocused: !!document.activeElement && document.activeElement === $('preset-name')});
+    nameFocused: !!document.activeElement && document.activeElement === $('preset-name'),
+    msg: $('msg').textContent, shownWhenSent: __sent.map(s => s[2])});
   const out = [];
   await settle();
   for (const [what, id, arg] of __scenario.steps) {
     const el = id ? $(id) : null;
     if (what === 'snap') out.push(snap());
     else if (what === 'click') { if (!el.disabled) el.fire('click'); }
+    else if (what === 'press') {
+      // A mouse press as a browser orders it: mousedown, the focused field's blur, then click.
+      if (el.disabled) continue;
+      el.fire('mousedown');
+      const was = document.activeElement;
+      if (was) { document.activeElement = null; was.fire('blur'); }
+      await settle();
+      if (!el.disabled) el.fire('click');
+    }
     else if (what === 'check') { el.checked = arg; el.fire('change'); }
     else if (what === 'focus') document.activeElement = el;
     else if (what === 'type') { el.value += arg; el.fire('input'); }
@@ -1058,7 +1068,17 @@ class TestSavePresetPage:
     VALUES = {'tool_spindleSpeed': 8000.0, 'tool_stepdown': 0.254, 'tool_stepover': 0.127,
               'tool_rampAngle': 2.0}
 
-    def _scenario(self, steps, op=None, apply_next=False):
+    def _reply(self, result, op, requested):
+        view = app_data.preset_view(result, op, tool(), None, requested)
+        view['fields'] = app_data.preset_fields_view(app_data.preset_fields({}), self.VALUES,
+                                                     tool())
+        view['library'] = {'rows': [{'library': 'hub/P3D/Datron/Fraisa.hub', 'title': '6mm 3FL',
+                                     'status': 'update', 'text': 'Presets: 1 change.',
+                                     'notes': []}]} if view['can_save'] else None
+        return view, {'ok': True, 'plan_id': 1, 'mode': 'preset', 'rows': [], 'notes': [],
+                      'preset': view, 'svgs': {}}
+
+    def _scenario(self, steps, op=None, apply_next=False, named=None):
         op = op or self.OP
         facts_out = app_data.document_facts([op], ['1'], [{'id': 's1', 'name': 'Setup1',
                                                             'machine': DATRON}])
@@ -1075,21 +1095,15 @@ class TestSavePresetPage:
                 'route': app_data.dialog_route(preselect, facts_out, suggestions, tree)}
         if op.get('preset'):
             result = presets.plan_preset_save(tool(), op['preset'], self.VALUES, {})
-            view = app_data.preset_view(result, op, tool(), None, 'update')
+            view, plan_reply = self._reply(result, op, 'update')
         else:
-            view = app_data.preset_view(app_data.blank_preset_plan(), op, tool(), None, 'new')
-        view['fields'] = app_data.preset_fields_view(app_data.preset_fields({}), self.VALUES,
-                                                     tool())
-        view['library'] = {'rows': [{'library': 'hub/P3D/Datron/Fraisa.hub', 'title': '6mm 3FL',
-                                     'status': 'update', 'text': 'Presets: 1 change.',
-                                     'notes': []}]}
-        plan_reply = {'ok': True, 'plan_id': 1, 'mode': 'preset', 'rows': [], 'notes': [],
-                      'preset': view, 'svgs': {}}
+            view, plan_reply = self._reply(app_data.blank_preset_plan(), op, 'new')
+        plans = [plan_reply] + ([self._reply(named, op, 'new')[1]] if named else [])
         apply_reply = {'ok': True, 'summary': '1 updated',
                        'results': [app_data.result_line('preset', 'done', 'Preset updated.')]}
         if apply_next:
             apply_reply['next'] = {'mode': 'push', 'operation_ids': ['1']}
-        return view, {'steps': steps, 'replies': {'init': [init], 'plan': [plan_reply],
+        return view, {'steps': steps, 'replies': {'init': [init], 'plan': plans,
                                                   'apply': [apply_reply]}}
 
     @pytest.mark.parametrize('click, one_shot', [('btn-apply', True), ('btn-save-doc', False)])
@@ -1148,3 +1162,26 @@ class TestSavePresetPage:
         assert entered['nameFocused']
         assert [p.get('new_name') for p in left['plans']] == [None, 'Fin', 'Fine']
         assert len(again['plans']) == 3
+
+    @pytest.mark.parametrize('button, one_shot, refused', [
+        ('btn-apply', True, False), ('btn-save-doc', False, False), ('btn-apply', True, True)])
+    def test_one_press_on_save_previews_a_typed_name_then_saves(self, tmp_path, button, one_shot,
+                                                                 refused):
+        named = presets.plan_preset_save(tool(), '', self.VALUES, {}, new_name='Fin')
+        if refused:
+            named = dict(named, error='The tool has 2 presets named Fin.')
+        _view, scenario = self._scenario([
+            ['focus', 'preset-name'], ['type', 'preset-name', 'F'], ['type', 'preset-name', 'i'],
+            ['type', 'preset-name', 'n'], ['snap'], ['press', button], ['snap']],
+            op=dict(self.OP, preset=''), named=named)
+        typed, pressed = _run_page(tmp_path, scenario)
+        busy = ('Saving the preset and updating the libraries...' if one_shot
+                else 'Saving the preset...')
+        assert not (typed['apply'] if one_shot else typed['saveDoc'])['disabled']
+        assert [p.get('new_name') for p in pressed['plans']] == [None, 'Fin']
+        if refused:
+            assert pressed['applies'] == [] and pressed['msg'] == 'The tool has 2 presets named Fin.'
+            return
+        (sent,) = pressed['applies']
+        assert (sent['name'], sent['action'], sent['update_library']) == ('Fin', 'new', one_shot)
+        assert pressed['shownWhenSent'][-2:] == [busy, busy]

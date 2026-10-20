@@ -1418,22 +1418,25 @@ function renderDedupeHint(row, box) {
 // Save Preset (Get Cutting Data)
 // ------------------------------------------------------------------------------------------------
 let presetTimer = null;
-async function runPresetPlan() {
+// Preview the preset; busyText is the Save button's text when the preview runs as its first step.
+// Returns true when the preview arrived.
+async function runPresetPlan(busyText) {
   const P = S.preset;
-  if (!P.opId) { setMsg('Select one operation to save a preset from.', 'bad'); return; }
+  if (!P.opId) { setMsg('Select one operation to save a preset from.', 'bad'); return false; }
   const req = {mode: 'preset', operation_ids: [P.opId], method: S.method, libraries: [...S.pushLibraries],
     fields: Object.assign({}, P.fields)};
   if (P.action) req.preset_action = P.action;
   if (P.action === 'new') req.new_name = P.name;
-  setBusy(true, 'Reading the operation...');
+  setBusy(true, busyText || 'Reading the operation...');
   const r = await call('plan', req);
   setBusy(false);
-  if (!r.ok) { setMsg(r.error, 'bad'); return; }
+  if (!r.ok) { setMsg(r.error, 'bad'); return false; }
   S.plan = r; S.results = null; P.view = r.preset; P.next = null; S.svgs = r.svgs || {};
   P.planLibs = req.libraries; P.planFields = req.fields; P.planName = req.new_name || '';
   if (!P.action) P.action = r.preset.mode;
   renderPreset(); renderBar();
   setMsg(r.preset.note || '', (r.preset.error || r.preset.collision) ? 'bad' : '');
+  return true;
 }
 
 function presetCollision() {
@@ -1476,6 +1479,7 @@ function renderPreset() {
   const nameBox = h('input', {type: 'text', id: 'preset-name', value: P.name, placeholder: 'Name', disabled: P.action !== 'new' || done,
     style: 'flex:1 1 160px',
     oninput: e => { P.name = e.target.value; renderPresetHint(); renderBar(); },
+    onfocus: () => { P.pressed = false; },
     onkeydown: e => { if (e.key === 'Enter') previewPresetName(); },
     onblur: () => previewPresetName()});
   opts.appendChild(h('div', {class: 'row'}, h('label', {class: 'opt'},
@@ -1518,10 +1522,21 @@ function renderPresetParts() {
   renderPresetHint();
 }
 
-// Preview the typed name once, when it differs from the name last previewed.
+// Preview the typed name once, when it differs from the name last previewed. Not when the field
+// lost focus to a Save button being pressed: that button previews and saves in one step.
 function previewPresetName() {
   const P = S.preset;
+  if (P.pressed) return;
   if (P.action === 'new' && oneSpace(P.name) !== oneSpace(P.planName)) runPresetPlan();
+}
+
+// True when a Save button may preview the typed name and then save: a new name, not yet
+// previewed, that collides with no preset, and the rest of the preview still current.
+function presetNamePending(updateLibrary) {
+  const P = S.preset, name = oneSpace(P.name);
+  if (!P.view || S.results || S.busy || P.action !== 'new' || P.view.mode !== 'new') return false;
+  if (!name || name === oneSpace(P.planName) || presetCollision() || !sameFields(P.fields, P.planFields)) return false;
+  return !updateLibrary || (S.pushLibraries.size > 0 && presetLibsCurrent());
 }
 
 // The preset's fields: the ones that change, or every field when All Fields is selected.
@@ -1622,8 +1637,18 @@ function presetLibraryReady() {
 
 async function runPresetApply(updateLibrary) {
   const P = S.preset;
-  if (!(updateLibrary ? presetLibraryReady() : presetReady())) return;
-  setBusy(true, updateLibrary ? 'Saving the preset and updating the libraries...' : 'Saving the preset...');
+  const ready = () => (updateLibrary ? presetLibraryReady() : presetReady());
+  const busy = updateLibrary ? 'Saving the preset and updating the libraries...' : 'Saving the preset...';
+  P.pressed = false;
+  if (!ready()) {
+    // A typed name not yet previewed: preview it, then save in the same action.
+    if (!presetNamePending(updateLibrary) || !(await runPresetPlan(busy))) return;
+    if (!ready()) {
+      if ($('msg').className !== 'bad') setMsg('The preview changed. Check it, then select the button again.', 'bad');
+      return;
+    }
+  }
+  setBusy(true, busy);
   const r = await call('apply', {plan_id: S.plan.plan_id, action: P.action, name: P.name.trim(),
     fields: P.planFields, update_library: !!updateLibrary, libraries: updateLibrary ? P.planLibs : []});
   setBusy(false);
@@ -1664,10 +1689,10 @@ function renderBar() {
   $('btn-plan').classList.toggle('default', !applyShown);
   if (preset) {
     apply.textContent = 'Save and Update Library';
-    apply.disabled = !presetLibraryReady();
+    apply.disabled = !presetLibraryReady() && !presetNamePending(true);
     apply.title = S.pushLibraries.size ? 'Save the preset to the document tool, then copy the presets to the library tools listed.'
       : 'Select at least one library.';
-    $('btn-save-doc').disabled = !presetReady();
+    $('btn-save-doc').disabled = !presetReady() && !presetNamePending(false);
   } else {
     apply.title = '';
     apply.textContent = 'Apply';
@@ -1738,6 +1763,10 @@ document.querySelectorAll('.tabs button').forEach(b => b.addEventListener('click
 $('btn-plan').addEventListener('click', () => { if (S.view === 'preset') runPresetPlan(); else runPlan(planRequest()); });
 $('btn-apply').addEventListener('click', runApply);
 $('btn-save-doc').addEventListener('click', () => runPresetApply(false));
+// Pressing a Save button takes focus from the name field first; the button's click then previews.
+['btn-apply', 'btn-save-doc'].forEach(id => $(id).addEventListener('mousedown', () => {
+  if (S.view === 'preset') S.preset.pressed = true;
+}));
 $('btn-push-next').addEventListener('click', continueToPush);
 $('btn-toggle-choose').addEventListener('click', () => {
   S.chooseCollapsed = !S.chooseCollapsed; renderChooseState(); renderBar();
