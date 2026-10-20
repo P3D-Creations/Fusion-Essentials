@@ -623,3 +623,38 @@ class TestPresetFromOperation:
     def test_no_typed_values_leaves_no_stale_expressions(self):
         p = plan.preset_from_operation(PRESET, {'tool_spindleSpeed': 5000.0}, {}, 'inches')
         assert 'expressions' not in p
+
+    STORED = {'name': 'x', 'stepdown': 2.0, 'use-stepdown': True, 'stepover': 1.0,
+              'use-stepover': True, 'ramp-angle': 3.0, 'expressions': {'tool_stepdown': '2 mm'}}
+    OP = {'tool_stepdown': 0.6, 'tool_stepover': 0.18, 'tool_rampAngle': 2.0,
+          'tool_feedCutting': 800.0}
+
+    @pytest.mark.parametrize('field, keys', [
+        ('stepdown', ('stepdown', 'use-stepdown')), ('stepover', ('stepover', 'use-stepover')),
+        ('ramp_angle', ('ramp-angle',))])
+    def test_a_field_left_out_of_a_new_preset_is_not_written(self, field, keys):
+        include = set(plan.OPTIONAL_FIELDS) - {field}
+        p = plan.preset_from_operation(self.STORED, self.OP, {'tool_stepdown': '6 mm'},
+                                       'millimeters', 8.0, include)
+        assert keys[0] not in p and p.get(keys[-1], False) is False
+        assert p['v_f'] == 800.0
+        everything = plan.preset_from_operation(self.STORED, self.OP, {}, 'millimeters', 8.0)
+        assert {k: v for k, v in everything.items() if k not in keys and k != 'expressions'} == \
+            {k: v for k, v in p.items() if k not in keys and k != 'expressions'}
+        assert ('tool_stepdown' in p.get('expressions', {})) is (field != 'stepdown')
+
+    @pytest.mark.parametrize('field, keys', [
+        ('stepdown', ('stepdown', 'use-stepdown')), ('stepover', ('stepover', 'use-stepover')),
+        ('ramp_angle', ('ramp-angle',))])
+    def test_a_field_left_out_of_an_update_keeps_the_stored_value(self, field, keys):
+        include = set(plan.OPTIONAL_FIELDS) - {field}
+        p = plan.preset_from_operation(self.STORED, self.OP, {'tool_stepdown': '6 mm'},
+                                       'millimeters', 8.0, include, kept=self.STORED)
+        assert {k: p[k] for k in keys} == {k: self.STORED[k] for k in keys}
+        assert p['expressions'].get('tool_stepdown') == ('2 mm' if field == 'stepdown'
+                                                         else '6 mm')
+
+    def test_every_field_included_is_what_no_choice_writes(self):
+        assert plan.preset_from_operation(self.STORED, self.OP, {}, 'millimeters', 8.0,
+                                          set(plan.OPTIONAL_FIELDS), kept=self.STORED) == \
+            plan.preset_from_operation(self.STORED, self.OP, {}, 'millimeters', 8.0)

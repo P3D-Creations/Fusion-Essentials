@@ -873,6 +873,30 @@ class TestPreset:
         with pytest.raises(app_data.PageError):
             app_data.preset_view({'mode': None}, self.OP, tool())
 
+    def test_the_saved_cutting_values_follow_the_choice_and_an_apply_must_match_it(self):
+        stored = dict(PRESET, stepdown=0.05, stepover=0.02, **{'use-stepdown': True,
+                                                               'use-stepover': True})
+        tool_json = tool(**{'start-values': {'presets': [stored]}})
+        values = {'tool_stepdown': 0.254, 'tool_stepover': 0.127, 'tool_feedCutting': 800.0}
+        update = presets.plan_preset_save(tool_json, 'Slotting', values, {},
+                                          include={'stepdown', 'ramp_angle'})
+        assert (update['preset']['stepdown'], update['preset']['stepover']) == \
+            (pytest.approx(0.1), 0.02)
+        new = presets.plan_preset_save(tool_json, 'Slotting', values, {}, new_name='Fin',
+                                       include={'stepover', 'ramp_angle'})
+        assert 'stepdown' not in new['preset'] and new['preset']['use-stepdown'] is False
+        assert app_data.preset_fields({'fields': {'stepover': False}}) == {
+            'stepdown': True, 'stepover': False, 'ramp_angle': True}
+        held = {'mode': 'preset', 'plan': update, 'action': 'update',
+                'fields': {'stepdown': True, 'stepover': False, 'ramp_angle': True}}
+        assert app_data.preset_check({'action': 'update', 'fields': {'stepover': False}},
+                                     held) is update
+        with pytest.raises(app_data.PageError, match='cutting values to save changed'):
+            app_data.preset_check({'action': 'update'}, held)
+        for bad in ({'coolant': False}, {'stepover': 'no'}, ['stepover']):
+            with pytest.raises(app_data.PageError, match='Unknown preset fields'):
+                app_data.preset_fields({'fields': bad})
+
     def test_requests_default_to_update_and_refuse_an_update_without_a_preset(self):
         assert app_data.preset_request({}, self.OP) == ('Slotting', None)
         assert app_data.preset_request({'preset_action': 'new', 'new_name': ' Finish '}, self.OP) == \
@@ -939,7 +963,7 @@ class El {
   set innerHTML(_t) { this.children = []; this.text = ''; }
   setAttribute(k, v) { this.attrs[k] = String(v); if (k === 'id') this.id = String(v); }
   addEventListener(t, f) { (this.listeners[t] = this.listeners[t] || []).push(f); }
-  fire(t) { (this.listeners[t] || []).forEach(f => f({target: this})); }
+  fire(t, extra) { (this.listeners[t] || []).forEach(f => f(Object.assign({target: this}, extra))); }
   scrollIntoView() {}
   all(pred, out = []) { if (pred(this)) out.push(this); this.children.forEach(c => c instanceof El && c.all(pred, out)); return out; }
 }
@@ -953,39 +977,55 @@ for (const m of markup.matchAll(/<(\w+)([^>]*)>/g)) {
   el.className = cls ? cls[1] : '';
   el.text = markup.slice(m.index + m[0].length).split('<')[0].trim();
 }
-const sent = [];
+const sent = [], timers = new Map();
+let timerId = 0;
 const ctx = {
   document: {createElement: t => new El(t), createTextNode: t => new Txt(t), querySelectorAll: () => [],
-    getElementById: id => body.all(e => e.id === id)[0] || null},
+    getElementById: id => body.all(e => e.id === id)[0] || null, activeElement: null},
   localStorage: {getItem: () => null, setItem: () => {}},
-  setTimeout: () => 0, clearTimeout: () => {}, console: console,
+  // Short timers wait for a 'flush' step; the long reply wait never fires.
+  setTimeout: (f, ms) => { timerId += 1; if (ms < 1000) timers.set(timerId, f); return timerId; },
+  clearTimeout: id => { timers.delete(id); }, console: console,
   __scenario: scenario, __sent: sent, __immediate: setImmediate,
+  __flush: () => { const due = [...timers.values()]; timers.clear(); due.forEach(f => f()); },
   __done: o => { process.stdout.write(JSON.stringify(o)); },
 };
 ctx.window = ctx;
 ctx.adsk = {fusionSendData: (action, text) => {
   const req = JSON.parse(text);
   sent.push([action, req]);
-  return Promise.resolve(JSON.stringify(Object.assign({}, scenario.replies[action].shift(), {rid: req.rid})));
+  const queue = scenario.replies[action];
+  const reply = queue.length > 1 ? queue.shift() : queue[0];
+  return Promise.resolve(JSON.stringify(Object.assign({}, reply, {rid: req.rid})));
 }};
 vm.createContext(ctx);
+// Each step acts on an element by id; 'snap' records what the page shows and has sent so far.
 vm.runInContext(script + `
 ;(async () => {
   const settle = async () => { for (let i = 0; i < 30; i++) await new Promise(r => __immediate(r)); };
   const button = id => { const b = $(id); return {text: b.textContent, hidden: b.classList.contains('hidden'),
     default: b.classList.contains('default'), disabled: b.disabled}; };
   const rows = () => $('preset').all(e => e.tagName === 'TR').slice(1).map(tr => [tr.children[0].textContent, tr.classList.contains('muted')]);
+  const snap = () => ({
+    plans: __sent.filter(s => s[0] === 'plan').map(s => s[1]), applies: __sent.filter(s => s[0] === 'apply').map(s => s[1]),
+    apply: button('btn-apply'), saveDoc: button('btn-save-doc'), next: button('btn-push-next'), rows: rows(),
+    text: $('preset').textContent, toggle: $('btn-preset-fields') ? $('btn-preset-fields').textContent : '',
+    fields: $('preset').all(e => (e.id || '').startsWith('preset-field-')).map(e => [e.id.slice(13), e.checked, e.parentNode.textContent]),
+    nameFocused: !!document.activeElement && document.activeElement === $('preset-name')});
+  const out = [];
   await settle();
-  const out = {plan: __sent.find(s => s[0] === 'plan')[1], apply: button('btn-apply'), saveDoc: button('btn-save-doc'), rows: rows(),
-    text: $('preset').textContent};
-  out.toggle = $('btn-preset-fields').textContent;
-  $('btn-preset-fields').fire('click');
-  out.allRows = rows();
-  out.toggleBack = $('btn-preset-fields').textContent;
-  $(__scenario.click).fire('click');
-  await settle();
-  out.applied = __sent.find(s => s[0] === 'apply')[1];
-  out.next = button('btn-push-next');
+  for (const [what, id, arg] of __scenario.steps) {
+    const el = id ? $(id) : null;
+    if (what === 'snap') out.push(snap());
+    else if (what === 'click') { if (!el.disabled) el.fire('click'); }
+    else if (what === 'check') { el.checked = arg; el.fire('change'); }
+    else if (what === 'focus') document.activeElement = el;
+    else if (what === 'type') { el.value += arg; el.fire('input'); }
+    else if (what === 'key') el.fire('keydown', {key: arg});
+    else if (what === 'blur') { document.activeElement = null; el.fire('blur'); }
+    else if (what === 'flush') __flush();
+    await settle();
+  }
   __done(out);
 })().catch(e => __done({error: String((e && e.stack) || e)}));
 `, ctx);
@@ -993,8 +1033,8 @@ vm.runInContext(script + `
 
 
 def _run_page(tmp_path, scenario):
-    """The page script's observations ({'plan', 'apply', 'saveDoc', 'rows', ...}) for a scenario
-    of canned replies; skipped where Node.js is not installed."""
+    """The page's snapshots ([{'plans', 'applies', 'apply', 'rows', 'fields', ...}], one per
+    'snap' step) for a scenario of canned replies and steps; skipped without Node.js."""
     import shutil
     import subprocess
     node = shutil.which('node')
@@ -1015,10 +1055,14 @@ class TestSavePresetPage:
     PAIRS = TestDialogRoute.PAIRS
     OP = _op('1', 'Face', tool(), machine=DATRON)
 
-    def _scenario(self, click):
-        facts_out = app_data.document_facts([self.OP], ['1'], [{'id': 's1', 'name': 'Setup1',
-                                                                 'machine': DATRON}])
-        suggestions = app_data.machine_suggestions([self.OP], self.PAIRS, {})
+    VALUES = {'tool_spindleSpeed': 8000.0, 'tool_stepdown': 0.254, 'tool_stepover': 0.127,
+              'tool_rampAngle': 2.0}
+
+    def _scenario(self, steps, op=None, apply_next=False):
+        op = op or self.OP
+        facts_out = app_data.document_facts([op], ['1'], [{'id': 's1', 'name': 'Setup1',
+                                                            'machine': DATRON}])
+        suggestions = app_data.machine_suggestions([op], self.PAIRS, {})
         tree = app_data.library_tree(self.PAIRS, {})
         preselect = {'mode': 'preset', 'scope': 'selected', 'operation_ids': ['1'],
                      'source': 'context_menu'}
@@ -1029,8 +1073,13 @@ class TestSavePresetPage:
                              'groups': [], 'default_groups': sync.DEFAULT_GROUPS, 'columns': []},
                 'dialog_buttons': [], 'engine': [], 'preselect': preselect,
                 'route': app_data.dialog_route(preselect, facts_out, suggestions, tree)}
-        result = presets.plan_preset_save(tool(), 'Slotting', {'tool_spindleSpeed': 8000.0}, {})
-        view = app_data.preset_view(result, self.OP, tool(), None, 'update')
+        if op.get('preset'):
+            result = presets.plan_preset_save(tool(), op['preset'], self.VALUES, {})
+            view = app_data.preset_view(result, op, tool(), None, 'update')
+        else:
+            view = app_data.preset_view(app_data.blank_preset_plan(), op, tool(), None, 'new')
+        view['fields'] = app_data.preset_fields_view(app_data.preset_fields({}), self.VALUES,
+                                                     tool())
         view['library'] = {'rows': [{'library': 'hub/P3D/Datron/Fraisa.hub', 'title': '6mm 3FL',
                                      'status': 'update', 'text': 'Presets: 1 change.',
                                      'notes': []}]}
@@ -1038,34 +1087,64 @@ class TestSavePresetPage:
                       'preset': view, 'svgs': {}}
         apply_reply = {'ok': True, 'summary': '1 updated',
                        'results': [app_data.result_line('preset', 'done', 'Preset updated.')]}
-        if click == 'btn-save-doc':
+        if apply_next:
             apply_reply['next'] = {'mode': 'push', 'operation_ids': ['1']}
-        return view, {'click': click, 'replies': {'init': [init], 'plan': [plan_reply],
+        return view, {'steps': steps, 'replies': {'init': [init], 'plan': [plan_reply],
                                                   'apply': [apply_reply]}}
 
     @pytest.mark.parametrize('click, one_shot', [('btn-apply', True), ('btn-save-doc', False)])
     def test_save_and_update_library_is_the_default_beside_save_to_document_only(
             self, tmp_path, click, one_shot):
-        view, scenario = self._scenario(click)
-        seen = _run_page(tmp_path, scenario)
-        assert sorted(seen['plan']['libraries']) == ['hub://P3D/Datron/Drills.hub',
-                                                     'hub://P3D/Datron/Fraisa.hub']
-        assert seen['apply'] == {'text': 'Save and Update Library', 'hidden': False,
-                                 'default': True, 'disabled': False}
-        assert seen['saveDoc'] == {'text': 'Save to Document Only', 'hidden': False,
-                                   'default': False, 'disabled': False}
-        assert '6mm 3FL hub/P3D/Datron/Fraisa.hub: Presets: 1 change.' in seen['text']
-        applied = seen['applied']
-        assert (applied['update_library'], applied['action']) == (one_shot, 'update')
-        assert sorted(applied['libraries']) == (sorted(seen['plan']['libraries']) if one_shot
-                                                else [])
-        assert seen['next']['hidden'] is one_shot
+        _view, scenario = self._scenario([['snap'], ['click', click], ['snap']],
+                                         apply_next=not one_shot)
+        opened, applied = _run_page(tmp_path, scenario)
+        assert sorted(opened['plans'][0]['libraries']) == ['hub://P3D/Datron/Drills.hub',
+                                                           'hub://P3D/Datron/Fraisa.hub']
+        assert opened['apply'] == {'text': 'Save and Update Library', 'hidden': False,
+                                   'default': True, 'disabled': False}
+        assert opened['saveDoc'] == {'text': 'Save to Document Only', 'hidden': False,
+                                     'default': False, 'disabled': False}
+        assert '6mm 3FL hub/P3D/Datron/Fraisa.hub: Presets: 1 change.' in opened['text']
+        (sent,) = applied['applies']
+        assert (sent['update_library'], sent['action']) == (one_shot, 'update')
+        assert sorted(sent['libraries']) == (sorted(opened['plans'][0]['libraries'])
+                                             if one_shot else [])
+        assert applied['next']['hidden'] is one_shot
 
     def test_the_differences_list_the_changed_fields_until_all_fields_is_selected(self, tmp_path):
-        view, scenario = self._scenario('btn-apply')
-        seen = _run_page(tmp_path, scenario)
+        view, scenario = self._scenario([['snap'], ['click', 'btn-preset-fields'], ['snap']])
+        changed_only, every = _run_page(tmp_path, scenario)
         changed = [d['label'] for d in view['diff'] if d['changed']]
         assert 0 < len(changed) < len(view['diff'])
-        assert seen['rows'] == [[label, False] for label in changed]
-        assert (seen['toggle'], seen['toggleBack']) == ('All Fields', 'Differences Only')
-        assert seen['allRows'] == [[d['label'], not d['changed']] for d in view['diff']]
+        assert changed_only['rows'] == [[label, False] for label in changed]
+        assert (changed_only['toggle'], every['toggle']) == ('All Fields', 'Differences Only')
+        assert every['rows'] == [[d['label'], not d['changed']] for d in view['diff']]
+
+    def test_the_cutting_values_to_save_are_checked_and_previewed_with_the_choice(self, tmp_path):
+        _view, scenario = self._scenario([
+            ['snap'], ['check', 'preset-field-stepover', False], ['snap'], ['flush'], ['snap'],
+            ['click', 'btn-apply'], ['snap']])
+        opened, unchecked, previewed, applied = _run_page(tmp_path, scenario)
+        assert opened['fields'] == [['stepdown', True, 'Save stepdown (0.1 in)'],
+                                    ['stepover', True, 'Save stepover (0.05 in)'],
+                                    ['ramp_angle', True, 'Save ramp angle (2 deg)']]
+        everything = {'stepdown': True, 'stepover': True, 'ramp_angle': True}
+        assert opened['plans'][0]['fields'] == everything
+        assert len(unchecked['plans']) == 1 and unchecked['apply']['disabled']
+        choice = dict(everything, stepover=False)
+        assert len(previewed['plans']) == 2 and previewed['plans'][1]['fields'] == choice
+        assert [a['fields'] for a in applied['applies']] == [choice]
+
+    def test_typing_a_name_previews_it_only_on_enter_or_when_the_field_is_left(self, tmp_path):
+        _view, scenario = self._scenario([
+            ['focus', 'preset-name'], ['type', 'preset-name', 'F'], ['type', 'preset-name', 'i'],
+            ['type', 'preset-name', 'n'], ['flush'], ['snap'], ['key', 'preset-name', 'Enter'],
+            ['snap'],
+            ['type', 'preset-name', 'e'], ['blur', 'preset-name'], ['snap'],
+            ['blur', 'preset-name'], ['snap']], op=dict(self.OP, preset=''))
+        typed, entered, left, again = _run_page(tmp_path, scenario)
+        assert len(typed['plans']) == 1 and typed['nameFocused']
+        assert [p.get('new_name') for p in entered['plans']] == [None, 'Fin']
+        assert entered['nameFocused']
+        assert [p.get('new_name') for p in left['plans']] == [None, 'Fin', 'Fine']
+        assert len(again['plans']) == 3

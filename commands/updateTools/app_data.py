@@ -1624,7 +1624,8 @@ def preset_view(result, op_row, tool_json, svg_fn=None, requested=None):
      'collision', 'error', 'notes', 'diff': [{'key', 'label', 'before', 'after', 'changed'}]
      (every labelled key, formatted by the engine), 'compared': the preset the diff's 'before'
      column is ('' for none), 'can_update', 'can_save', 'note', 'library': None}
-    'library' is filled by the caller (preset_library_view) when the preset can be saved.
+    'library' is filled by the caller (preset_library_view) when the preset can be saved, and
+    'fields' (preset_fields_view) always.
     """
     result = result or {}
     mode = result.get('mode')
@@ -1751,15 +1752,50 @@ def preset_request(data, op_row):
     return op_row.get('preset', ''), str(data.get('new_name') or '').strip()
 
 
+#: Save Preset's check boxes: plan.OPTIONAL_FIELDS field -> label.
+PRESET_FIELD_LABELS = {'stepdown': 'Save stepdown', 'stepover': 'Save stepover',
+                       'ramp_angle': 'Save ramp angle'}
+
+
+def preset_fields(data):
+    """{field: bool} of the page's 'fields' choice for every plan.OPTIONAL_FIELDS field; a field
+    the page leaves out is saved. Refuses an unknown field or a value that is not a bool."""
+    raw = data.get('fields') or {}
+    if not isinstance(raw, dict):
+        raise PageError(f'Unknown preset fields {raw!r}.')
+    unknown = sorted(set(raw) - set(plan.OPTIONAL_FIELDS))
+    if unknown or any(not isinstance(v, bool) for v in raw.values()):
+        raise PageError(f'Unknown preset fields {raw!r}; expected true or false for '
+                        f'{sorted(plan.OPTIONAL_FIELDS)}.')
+    return {f: raw.get(f, True) for f in plan.OPTIONAL_FIELDS}
+
+
+def preset_fields_view(choice, values, tool_json):
+    """[{'key', 'label', 'value', 'checked'}] for the check boxes: the operation's value in the
+    tool's unit ('2 mm', '2 deg'), '' when the operation has none."""
+    inch = _inch(tool_json)
+    converted = plan.preset_from_operation(None, values or {}, {}, (tool_json or {}).get('unit', ''))
+    out = []
+    for field, (_param, key, _flag) in plan.OPTIONAL_FIELDS.items():
+        value = converted.get(key)
+        out.append({'key': field, 'label': PRESET_FIELD_LABELS[field], 'checked': choice[field],
+                    'value': '' if value is None else _with_unit(value, preset_field(key, inch)[1])})
+    return out
+
+
 def preset_check(payload, held):
     """The held preset plan when the page's Apply matches the previewed choice and it can be
-    saved; else refuses. held: {'mode': 'preset', 'plan': engine result, 'action': requested}."""
+    saved; else refuses. held: {'mode': 'preset', 'plan': engine result, 'action': requested,
+    'fields': preset_fields choice (default: all)}."""
     if held.get('mode') != 'preset':
         raise PageError('The preview is not Save Preset. Select Preview again.')
     result = held['plan']
     requested = held.get('action') or result.get('mode')
     if payload.get('action') != requested:
         raise PageError('The preset choice changed since the preview. Select Preview again.')
+    if preset_fields(payload) != held.get('fields', preset_fields({})):
+        raise PageError('The cutting values to save changed since the preview. Select Preview '
+                        'again.')
     if result.get('error'):
         raise PageError(sentence(result['error']))
     name = _one_space(result.get('name'))

@@ -14,7 +14,10 @@
     adsk.fusionSendData('plan',      {rid, mode, ...})
         pull / push / audit: {scope, operation_ids, setups, machines, method, library | libraries, push_values}
         clean / dedupe:      {}            (the document tool library)
-        preset:              {operation_ids: [id], preset_action: 'update'|'new', new_name, method, libraries: [url]}
+        preset:              {operation_ids: [id], preset_action: 'update'|'new', new_name, method, libraries: [url],
+                              fields: {stepdown, stepover, ramp_angle}: bool each, default true}
+                             An unchecked field is not written to a new preset and keeps its stored
+                             value in an updated one; preset.fields is [{key, label, value, checked}].
                              The reply's preset.diff lists every field ({key, label, before, after, changed}),
                              compared with preset.compared; preset.library is {rows: [{library, title,
                              status: 'update'|'skip', text, notes}]} for the libraries, or null when the
@@ -24,7 +27,8 @@
         push: {rows: [{id, update_document, candidates}]}
         audit / clean: {rows: [{id, enabled}]}
         dedupe: {rows: [{id, action: 'merge'|'renumber'|'skip', keep: guid, renumber: {guid: number}}]}
-        preset: {action: 'update'|'new', name, update_library: bool, libraries: [url]}
+        preset: {action: 'update'|'new', name, fields, update_library: bool, libraries: [url]}
+                fields must be the choice the preview was made with.
                 Save and Update Library (update_library true): the document tool first; the matched
                 library tools (Presets only) only after that write is verified. libraries must be
                 the ones the preview matched. Results: one line for the document tool (row
@@ -291,6 +295,9 @@ const MODE_INFO = {
     needs: ['library.document_tool_usage', 'document_tools.find_duplicates', 'document_tools.plan_dedupe',
       'library.apply_dedupe']},
 };
+// Save Preset's optional cutting values, all saved by default.
+function allPresetFields() { return {stepdown: true, stepover: true, ramp_angle: true}; }
+function sameFields(a, b) { return !!a && !!b && Object.keys(a).every(k => a[k] === b[k]); }
 // The engine names this view needs that this build lacks (init.engine lists the missing ones).
 function missingEngine(mode) {
   const missing = (S.init && S.init.engine) || [];
@@ -311,7 +318,8 @@ const S = {
   libsTouched: {pull: false, push: false}, // the user changed the selection: stop following suggestions
   suggestSig: null,
   remembered: {},               // {machine_key: library url}: the default library per machine
-  preset: {opId: null, action: null, name: '', view: null, next: null, planLibs: null, allFields: false},
+  preset: {opId: null, action: null, name: '', view: null, next: null, planLibs: null, allFields: false,
+    fields: allPresetFields(), planFields: null},
 };
 
 // ------------------------------------------------------------------------------------------------
@@ -497,7 +505,7 @@ function applyRoute(route) {
   if (route.mode === 'preset') {
     S.view = 'preset';
     S.preset = {opId: route.operation_ids.length === 1 ? route.operation_ids[0] : null, action: null, name: '', view: null, next: null,
-      planLibs: null, allFields: false};
+      planLibs: null, allFields: false, fields: allPresetFields(), planFields: null};
     presetDefaultLibraries();
     renderAll();
     if (route.note) setMsg(route.note, 'bad');
@@ -1413,7 +1421,8 @@ let presetTimer = null;
 async function runPresetPlan() {
   const P = S.preset;
   if (!P.opId) { setMsg('Select one operation to save a preset from.', 'bad'); return; }
-  const req = {mode: 'preset', operation_ids: [P.opId], method: S.method, libraries: [...S.pushLibraries]};
+  const req = {mode: 'preset', operation_ids: [P.opId], method: S.method, libraries: [...S.pushLibraries],
+    fields: Object.assign({}, P.fields)};
   if (P.action) req.preset_action = P.action;
   if (P.action === 'new') req.new_name = P.name;
   setBusy(true, 'Reading the operation...');
@@ -1421,7 +1430,7 @@ async function runPresetPlan() {
   setBusy(false);
   if (!r.ok) { setMsg(r.error, 'bad'); return; }
   S.plan = r; S.results = null; P.view = r.preset; P.next = null; S.svgs = r.svgs || {};
-  P.planLibs = req.libraries;
+  P.planLibs = req.libraries; P.planFields = req.fields; P.planName = req.new_name || '';
   if (!P.action) P.action = r.preset.mode;
   renderPreset(); renderBar();
   setMsg(r.preset.note || '', (r.preset.error || r.preset.collision) ? 'bad' : '');
@@ -1435,11 +1444,15 @@ function presetCollision() {
   return name && hit ? hit : (P.view.collision || '');
 }
 
+// The Save Preset view. While the name field has focus only the parts below the Preset group are
+// drawn again, so typing is never interrupted.
 function renderPreset() {
-  const sec = clear($('preset'));
-  sec.classList.remove('hidden');
   const P = S.preset;
   const v = P.view;
+  const name = $('preset-name');
+  if (v && name && document.activeElement === name && $('preset-diff')) { renderPresetParts(); return; }
+  const sec = clear($('preset'));
+  sec.classList.remove('hidden');
   if (!v) { sec.appendChild(h('div', {class: 'muted', text: S.busy ? '' : 'Select Preview to read the operation.'})); return; }
   const done = !!S.results;
   sec.appendChild(h('div', {class: 'group'},
@@ -1459,19 +1472,26 @@ function renderPreset() {
   opts.appendChild(h('label', {class: 'opt' + (v.can_update ? '' : ' dis'), title: v.can_update ? '' : 'The operation uses no preset.'},
     h('input', {type: 'radio', name: 'preset-action', checked: P.action === 'update', disabled: !v.can_update || done, onchange: () => pick('update')}),
     h('span', {text: v.can_update ? 'Update preset ' + v.operation.preset : 'Update preset'})));
-  const nameBox = h('input', {type: 'text', value: P.name, placeholder: 'Name', disabled: P.action !== 'new' || done, style: 'flex:1 1 160px',
-    oninput: e => {
-      P.name = e.target.value;
-      renderPresetHint(); renderBar();
-      clearTimeout(presetTimer);
-      presetTimer = setTimeout(runPresetPlan, 400);
-    }});
+  // Typing updates only the name hint; the name is previewed on Enter or when the field loses focus.
+  const nameBox = h('input', {type: 'text', id: 'preset-name', value: P.name, placeholder: 'Name', disabled: P.action !== 'new' || done,
+    style: 'flex:1 1 160px',
+    oninput: e => { P.name = e.target.value; renderPresetHint(); renderBar(); },
+    onkeydown: e => { if (e.key === 'Enter') previewPresetName(); },
+    onblur: () => previewPresetName()});
   opts.appendChild(h('div', {class: 'row'}, h('label', {class: 'opt'},
     h('input', {type: 'radio', name: 'preset-action', checked: P.action === 'new', disabled: done, onchange: () => pick('new')}),
     h('span', {text: 'Save as new preset'})), nameBox));
+  opts.appendChild(h('div', {class: 'checks line'}, (v.fields || []).map(f => h('label', {class: 'opt'},
+    h('input', {type: 'checkbox', id: 'preset-field-' + f.key, checked: P.fields[f.key], disabled: done, onchange: e => {
+      P.fields[f.key] = e.target.checked;
+      renderBar();
+      clearTimeout(presetTimer);
+      presetTimer = setTimeout(runPresetPlan, 400);
+    }}),
+    h('span', {text: f.label + (f.value ? ' (' + f.value + ')' : '')})))));
   opts.appendChild(h('div', {id: 'preset-hint', class: 'lines'}));
   sec.appendChild(h('div', {class: 'group', style: 'margin-top:10px'}, h('div', {class: 'group-head'}, h('span', {text: 'Preset'})), opts));
-  sec.appendChild(presetDiffGroup(v));
+  sec.appendChild(h('div', {id: 'preset-diff'}));
   sec.appendChild(h('div', {class: 'group', style: 'margin-top:10px'},
     h('div', {class: 'group-head'}, h('span', {text: 'Libraries'}), h('span', {class: 'muted', text: 'Select one or more'})),
     h('div', {class: 'group-body'},
@@ -1482,10 +1502,26 @@ function renderPreset() {
       h('div', {id: 'preset-libs-picked', class: 'muted line'}))));
   sec.appendChild(h('div', {class: 'group', style: 'margin-top:10px'},
     h('div', {class: 'group-head'}, h('span', {text: 'Library tools'}), h('span', {class: 'muted', text: 'Presets copied by Save and Update Library'})),
-    presetLibraryTools(v)));
-  if (S.results) sec.appendChild(outcomeLines(S.results.results) || h('span'));
-  renderPresetHint();
+    h('div', {id: 'preset-library-tools'})));
+  sec.appendChild(h('div', {id: 'preset-results'}));
+  renderPresetParts();
   renderPresetLibs();
+}
+
+// The parts of the view a preview changes: the differences, the library tools, the results, the hint.
+function renderPresetParts() {
+  const v = S.preset.view;
+  clear($('preset-diff')).appendChild(presetDiffGroup(v));
+  clear($('preset-library-tools')).appendChild(presetLibraryTools(v));
+  const results = clear($('preset-results'));
+  if (S.results) results.appendChild(outcomeLines(S.results.results) || h('span'));
+  renderPresetHint();
+}
+
+// Preview the typed name once, when it differs from the name last previewed.
+function previewPresetName() {
+  const P = S.preset;
+  if (P.action === 'new' && oneSpace(P.name) !== oneSpace(P.planName)) runPresetPlan();
 }
 
 // The preset's fields: the ones that change, or every field when All Fields is selected.
@@ -1497,7 +1533,7 @@ function presetDiffGroup(v) {
   if (changed.length < v.diff.length) {
     head.appendChild(h('button', {class: 'link', id: 'btn-preset-fields', text: P.allFields ? 'Differences Only' : 'All Fields',
       title: P.allFields ? 'Show only the fields that change.' : 'Show every field of the preset.',
-      onclick: () => { P.allFields = !P.allFields; renderPreset(); }}));
+      onclick: () => { P.allFields = !P.allFields; renderPresetParts(); }}));
   }
   const shown = P.allFields ? v.diff : changed;
   if (v.mode === 'update' && v.unchanged && !P.allFields) box.appendChild(h('div', {class: 'muted', text: v.note}));
@@ -1573,7 +1609,7 @@ function oneSpace(text) { return String(text || '').trim().split(/\s+/).join(' '
 function presetReady() {
   const P = S.preset, v = P.view;
   if (!v || S.results || S.busy) return false;
-  if (P.action !== v.mode) return false;
+  if (P.action !== v.mode || !sameFields(P.fields, P.planFields)) return false;
   if (P.action === 'new') return !!oneSpace(P.name) && oneSpace(P.name) === v.target && !presetCollision() && v.can_save;
   return v.can_save;
 }
@@ -1589,7 +1625,7 @@ async function runPresetApply(updateLibrary) {
   if (!(updateLibrary ? presetLibraryReady() : presetReady())) return;
   setBusy(true, updateLibrary ? 'Saving the preset and updating the libraries...' : 'Saving the preset...');
   const r = await call('apply', {plan_id: S.plan.plan_id, action: P.action, name: P.name.trim(),
-    update_library: !!updateLibrary, libraries: updateLibrary ? P.planLibs : []});
+    fields: P.planFields, update_library: !!updateLibrary, libraries: updateLibrary ? P.planLibs : []});
   setBusy(false);
   if (!r.ok) { setMsg(r.error, 'bad'); return; }
   S.results = r; P.next = r.next || null;

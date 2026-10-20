@@ -2509,6 +2509,16 @@ class TestSaveAndUpdateLibrary:
                         'preset_action': 'new', 'new_name': 'Finish', 'libraries': [SHOP, other]})
         assert rig.reads[written:] == [SHOP, other]
 
+    def test_the_planner_saves_only_the_checked_cutting_values(self, rig):
+        request = {'mode': 'preset', 'operation_ids': ['100'], 'preset_action': 'update'}
+        entry._on_plan(request)
+        assert entry._session['state']['plan']['preset']['stepdown'] == pytest.approx(2.0)
+        reply = entry._on_plan(dict(request, fields={'stepdown': False}))
+        held = entry._session['state']
+        assert 'stepdown' not in held['plan']['preset'] and held['fields']['stepdown'] is False
+        assert [(f['key'], f['checked']) for f in reply['preset']['fields']][0] == \
+            ('stepdown', False)
+
     def test_an_apply_for_other_libraries_or_an_old_preview_is_refused(self, rig):
         reply = self._plan()
         with pytest.raises(app_data.PageError, match='libraries changed since the preview'):

@@ -276,6 +276,10 @@ _LENGTH_LIKE = ('f_z', 'f_n', 'stepdown', 'stepover')
 _FLAGGED_KEYS = {'stepdown': 'use-stepdown', 'stepover': 'use-stepover'}
 #: A stepover within this relative tolerance of the tool diameter is a full-width cut: no stepover.
 FULL_WIDTH_REL_TOL = 1e-3
+#: The cutting values Save Preset may leave out: field -> (operation parameter, preset key, flag).
+OPTIONAL_FIELDS = {'stepdown': ('tool_stepdown', 'stepdown', 'use-stepdown'),
+                   'stepover': ('tool_stepover', 'stepover', 'use-stepover'),
+                   'ramp_angle': ('tool_rampAngle', 'ramp-angle', None)}
 
 #: Fusion's internal length unit is the centimetre: a 0.15 mm chip load reads 0.015.
 _CM_TO_MM = 10.0
@@ -292,7 +296,8 @@ def full_width_stepover(values, unit, diameter):
         FULL_WIDTH_REL_TOL * diameter)
 
 
-def preset_from_operation(base_preset, values, expressions, unit, diameter=None):
+def preset_from_operation(base_preset, values, expressions, unit, diameter=None, include=None,
+                          kept=None):
     """A preset JSON carrying an operation's current cutting values.
 
     base_preset: the document tool's preset the operation uses (its name/id/material are kept)
@@ -307,10 +312,15 @@ def preset_from_operation(base_preset, values, expressions, unit, diameter=None)
     diameter:    the tool's DC in its unit. A written stepdown / stepover sets its use-* flag True;
                  a full-width stepover (full_width_stepover) is not written and sets use-stepover
                  False; with no value on the operation the flag stays as the base has it.
+    include:     the OPTIONAL_FIELDS taken from the operation (None: all). A field left out takes
+                 its key, flag and expression from kept (the preset being updated); with no kept
+                 preset the key is not written and its flag is False.
     """
     out = copy.deepcopy(base_preset) if base_preset else {'name': 'From operation'}
     base_expressions = (base_preset or {}).get('expressions') or {}
-    skipped = set()
+    left_out = [OPTIONAL_FIELDS[f] for f in OPTIONAL_FIELDS
+                if include is not None and f not in include]
+    skipped = {param for param, _key, _flag in left_out}
     if full_width_stepover(values, unit, diameter):
         skipped.add('tool_stepover')
         out.pop('stepover', None)
@@ -333,11 +343,25 @@ def preset_from_operation(base_preset, values, expressions, unit, diameter=None)
         if key in _FLAGGED_KEYS:
             out[_FLAGGED_KEYS[key]] = True
     for param, key in _PRESET_TEXT_KEYS.items():
-        if param in values and values[param] is not None:
+        if param in values and values[param] is not None and param not in skipped:
             out[key] = values[param]
     typed = {p: e for p, e in (expressions or {}).items()
              if p in _PRESET_VALUE_KEYS and p not in skipped and isinstance(e, str) and e.strip()
              and (rpm.literal(e) is not None or base_expressions.get(p) == e)}
+    kept_expressions = (kept or {}).get('expressions') or {}
+    for param, key, flag in left_out:
+        if kept is None:
+            out.pop(key, None)
+            if flag:
+                out[flag] = False
+            continue
+        for name in (key, flag) if flag else (key,):
+            if name in kept:
+                out[name] = copy.deepcopy(kept[name])
+            else:
+                out.pop(name, None)
+        if param in kept_expressions:
+            typed[param] = kept_expressions[param]
     if typed:
         out['expressions'] = typed
     else:

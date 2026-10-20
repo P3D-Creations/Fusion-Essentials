@@ -143,13 +143,16 @@ def _find_preset(presets, name):
     return (hits[0], '') if hits else (None, '')
 
 
-def plan_preset_save(doc_tool_json, op_preset_name, op_values, op_expressions, new_name=None):
+def plan_preset_save(doc_tool_json, op_preset_name, op_values, op_expressions, new_name=None,
+                     include=None):
     """What saving the operation's cutting values as a preset would do.
 
     doc_tool_json:  the operation's document tool (Tool.toJson)
     op_preset_name: the operation's current preset name ('' / None when it has none)
     op_values / op_expressions: library.operation_cutting_values(op)
     new_name:       None / '' to update the operation's preset; otherwise the preset to write
+    include:        the plan.OPTIONAL_FIELDS saved from the operation (None: all); a field left
+                    out keeps the updated preset's value, and a new preset does not get it
 
     Returns {'mode': 'update'|'new'|None, 'name', 'target': existing preset or None,
              'preset': the preset to write, 'base': the operation's preset or None,
@@ -194,13 +197,15 @@ def plan_preset_save(doc_tool_json, op_preset_name, op_values, op_expressions, n
         else:
             mode, name = 'new', wanted
     candidate = plan.preset_from_operation(base, op_values or {}, op_expressions or {},
-                                           tool_json.get('unit', ''), _diameter(tool_json))
+                                           tool_json.get('unit', ''), _diameter(tool_json),
+                                           include, target if mode == 'update' else None)
     candidate['name'] = name
     if mode == 'update' and target.get('guid'):
         candidate['guid'] = target['guid']
     elif mode == 'new':
         candidate['guid'] = str(uuid.uuid4())   # Fusion gives an id-less preset one of its own
-    if plan.full_width_stepover(op_values, tool_json.get('unit', ''), _diameter(tool_json)):
+    if (include is None or 'stepover' in include) and \
+            plan.full_width_stepover(op_values, tool_json.get('unit', ''), _diameter(tool_json)):
         out['notes'].append('Stepover equals the tool diameter and is not saved.')
     # A new preset is compared with the operation's preset (its base); with none, all differ.
     diff = preset_diff(target if mode == 'update' else base, candidate, tool_json)

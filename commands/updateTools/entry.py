@@ -697,16 +697,19 @@ def _plan_preset(data, settings, labels, method, thumbs):
     op, row, tool_json = _preset_operation(data)
     preset_name, new_name = app_data.preset_request(data, row)
     requested = 'update' if new_name is None else 'new'
+    fields = app_data.preset_fields(data)
     values, expressions = library.operation_cutting_values(op)
     if new_name == '':
         result = app_data.blank_preset_plan()
     else:
         result = _engine(presets, 'plan_preset_save', 'Save Preset')(
-            tool_json, preset_name, values, expressions, new_name=new_name)
+            tool_json, preset_name, values, expressions, new_name=new_name,
+            include={f for f, on in fields.items() if on})
     view = app_data.preset_view(result, row, tool_json, thumbs, requested)
+    view['fields'] = app_data.preset_fields_view(fields, values, tool_json)
     state = {'mode': 'preset', 'plan': result, 'action': requested, 'op_id': row['ref'],
              'tool': tool_json, 'preset': row.get('preset', ''), 'values': values,
-             'name': row['name'], 'library': None}
+             'name': row['name'], 'library': None, 'fields': fields}
     if view['can_save'] and isinstance(data.get('libraries'), list):
         saved = _engine(presets, 'apply_preset_save', 'Save Preset')(tool_json, result)
         view['library'], state['library'], state['push'] = _plan_preset_libraries(
