@@ -202,3 +202,25 @@ leading underscore, e.g. `_ZN4Iron14LocaleRegistry3getEv`):
 - Continuing blind risks writing a result through an undefined pointer (memory corruption, a
   later crash). A safe continuation needs the real signatures from disassembly (otool -tv on the
   two functions, read the prologue for x8 use) before another call is made. Paused here.
+
+## Decision and patcher (2026-10-19)
+
+The owner chose option 4 after a Fusion update (pre-production 709ef58f, 2706.1.14): the runtime
+override (option 2) stays parked after its probe crashed Fusion. `commands/updateTools/dialog_labels.py`
+holds the replacement table and the byte rewrite; `dev/patch_dialog_labels.py status|apply|restore`
+runs it by hand. Facts measured on 709ef58f:
+
+- The literals sit at the same libIronCore10 offsets as on 5503b0b9; NaNeuCAMUI10's moved by 0x30.
+  The patcher searches for whole NUL-terminated strings, so offsets do not matter.
+- Replacements (must fit the original length; strings are packed): "Select Assembly..." ->
+  "Update Tool...", "Get Cutting Data" -> "Save Preset", "Powered by CoroPlus%1" and the uic
+  default "Powered by CoroPlus(R)" -> "Tool Sync" (no %1: QString::arg leaves the text as is),
+  the two tooltips -> "Opens Update Tool from Library." / "Opens Save Preset for this operation."
+- 18 literals rewritten across the three dylibs (8 / 4 / 6, both fat slices). `codesign -f -s -`
+  re-signs each (adhoc, flags=0x2); the files shrink by the Developer ID signature blob. Originals
+  kept beside them as `*.fe-original`.
+- The webdeploy streamer registry (`meta/registry`, SQLite) records only a package checksum per
+  file, no per-file hash. Each update installs a new build folder, so the patch is per build.
+- Fusion launched on the patched build and mapped the patched inodes (lsof); the add-in loaded.
+- The `sandvik_*` slots are not in `Operation.parameters` (447 rows, none match), so the API
+  cannot read the titles back; only the open dialog shows them.

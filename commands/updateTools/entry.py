@@ -55,6 +55,7 @@ MATCHING
 
 import json
 import os
+import sys
 import traceback
 
 import adsk.cam
@@ -63,7 +64,7 @@ import adsk.core
 from ...lib import fusion360utils as futil
 from ... import config
 from ... import shared_state
-from . import app_data, integration, library, machines, matching, sync, toolrecord
+from . import app_data, dialog_labels, integration, library, machines, matching, sync, toolrecord
 
 app = adsk.core.Application.get()
 ui = app.userInterface
@@ -133,7 +134,17 @@ DEFAULT_SETTINGS = {
     'dialog_buttons': {
         'type': 'checkbox', 'label': 'Add buttons to the operation dialog', 'default': True,
     },
+    'dialog_labels': {
+        'type': 'checkbox', 'default': True,
+        'label': 'Relabel the operation dialog buttons for Tool Sync (macOS). At start, Tool Sync '
+                 'asks once per Fusion build to change Select Assembly..., Get Cutting Data and '
+                 'Powered by CoroPlus to Update Tool..., Save Preset and Tool Sync. Restart Fusion '
+                 'after the change. A Fusion update restores the original labels.',
+    },
 }
+#: A plain string in the settings file (the Settings dialog shows only dict rows): the build whose
+#: relabel prompt was cancelled.
+DECLINED_BUILD_KEY = 'dialog_labels_declined_build'
 shared_state.load_settings_init(CMD_ID, CMD_NAME, DEFAULT_SETTINGS, ICON_FOLDER)
 # The machine sections stay at indices 1 and 2: _walk_libraries fills them in place.
 RPM_SECTION = 'Maximum spindle speed (rpm, 0 = no limit)'
@@ -147,9 +158,14 @@ SETTINGS_SECTIONS = [
     (RPM_SECTION, []),
     (MATCH_SECTION, []),
     ('Operation dialog', [('dialog_buttons', 'Add buttons to the operation dialog',
-                           "The buttons carry Fusion's fixed labels: Select Assembly... opens "
-                           'Update Tool from Library; Get Cutting Data opens Save Preset. Takes '
-                           'effect the next time an operation dialog opens.')]),
+                           'Select Assembly... opens Update Tool from Library; '
+                           'Get Cutting Data opens Save Preset. Fusion draws those labels unless '
+                           'they are relabeled below. Takes effect the next time an operation '
+                           'dialog opens.'),
+                          ('dialog_labels', 'Relabel the operation dialog buttons (macOS)',
+                           'Asks at start, once per Fusion build, to relabel the buttons Update '
+                           'Tool..., Save Preset and Tool Sync. Restart Fusion after relabeling; a '
+                           'Fusion update restores the original labels.')]),
 ]
 
 local_handlers = []
@@ -181,6 +197,7 @@ def start():
     futil.add_handler(ui.markingMenuDisplaying, _marking_menu)
     integration.start(_open_palette, _dialog_buttons_enabled,
                       lambda text: futil.log(text, force_console=True))
+    _offer_dialog_labels()
     # The library walk is a network read of up to MAX_FOLDERS folders: it waits for the first
     # palette open (_on_init); Settings shows the machine rows stored by an earlier walk.
     _refresh_machine_sections()
@@ -189,6 +206,59 @@ def start():
 def _dialog_buttons_enabled():
     value = (_settings().get('dialog_buttons') or {}).get('default', True)
     return value is not False
+
+
+def _offer_dialog_labels():
+    """On macOS, offer once per Fusion build to relabel the operation dialog buttons
+    (dialog_labels). Never raises: a failure is logged and start goes on."""
+    try:
+        settings = _settings()
+        # adsk.__file__ is None inside Fusion (a namespace package); sys.executable is the app.
+        root = (dialog_labels.contents_root_from(os.path.realpath(sys.executable))
+                if sys.platform == 'darwin' else None)
+        state = dialog_labels.status(root)['state'] if root else dialog_labels.MISSING
+        build = dialog_labels.build_id(root) if root else ''
+        enabled = (settings.get('dialog_labels') or {}).get('default', True) is not False
+        declined = settings.get(DECLINED_BUILD_KEY)
+        if not dialog_labels.should_prompt(sys.platform, enabled and _dialog_buttons_enabled(),
+                                           state, build, declined):
+            return
+        answer = ui.messageBox(
+            'This Fusion build still shows the Sandvik labels on the operation dialog buttons '
+            'Tool Sync uses: Select Assembly..., Get Cutting Data and Powered by CoroPlus.\n\n'
+            'Click OK to relabel them Update Tool..., Save Preset and Tool Sync. Fusion must be '
+            'restarted to show the new labels. A Fusion update restores the original labels.\n\n'
+            'Click Cancel to keep the Sandvik labels in this build.',
+            CMD_NAME, adsk.core.MessageBoxButtonTypes.OKCancelButtonType,
+            adsk.core.MessageBoxIconTypes.QuestionIconType)
+        if answer != adsk.core.DialogResults.DialogOK:
+            # Read again without _settings' fallback: saving its {} would erase every setting.
+            stored = shared_state.load_settings(CMD_ID)
+            stored[DECLINED_BUILD_KEY] = build
+            shared_state.save_settings(CMD_ID, stored)
+            return
+        _relabel_dialog_buttons(root)
+    except Exception:
+        futil.log(f'{CMD_NAME}: the operation dialog relabel check failed\n'
+                  + traceback.format_exc(), force_console=True)
+
+
+def _relabel_dialog_buttons(root):
+    """Apply dialog_labels to root and tell the user the outcome in one message box."""
+    try:
+        report = dialog_labels.apply(root)
+        if report.get('state') != dialog_labels.PATCHED:
+            raise RuntimeError(f"the libraries read as {report.get('state')} after the write: "
+                               f"{report.get('libraries')}")
+    except Exception as failure:
+        futil.log(f'{CMD_NAME}: the operation dialog buttons were not relabeled\n'
+                  + traceback.format_exc(), force_console=True)
+        ui.messageBox(f'The operation dialog buttons were not relabeled.\n\n{failure}', CMD_NAME,
+                      adsk.core.MessageBoxButtonTypes.OKButtonType,
+                      adsk.core.MessageBoxIconTypes.WarningIconType)
+        return
+    futil.log(f'{CMD_NAME}: operation dialog buttons relabeled in {root}', force_console=True)
+    ui.messageBox('Restart Fusion to see the new labels.', CMD_NAME)
 
 
 def stop():
