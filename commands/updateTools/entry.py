@@ -137,9 +137,9 @@ DEFAULT_SETTINGS = {
     'dialog_labels': {
         'type': 'checkbox', 'default': True,
         'label': 'Relabel the operation dialog buttons for Tool Sync (macOS). At start, Tool Sync '
-                 'asks once per Fusion build to change Select Assembly..., Get Cutting Data and '
-                 'Powered by CoroPlus to Update Tool..., Save Preset and Tool Sync. Restart Fusion '
-                 'after the change. A Fusion update restores the original labels.',
+                 'asks once per Fusion build to change Select Assembly... and Get Cutting Data to '
+                 'Update Tool and Save Preset and to blank the Powered by CoroPlus caption. '
+                 'Restart Fusion after the change. A Fusion update restores the original labels.',
     },
 }
 #: A plain string in the settings file (the Settings dialog shows only dict rows): the build whose
@@ -164,8 +164,8 @@ SETTINGS_SECTIONS = [
                            'dialog opens.'),
                           ('dialog_labels', 'Relabel the operation dialog buttons (macOS)',
                            'Asks at start, once per Fusion build, to relabel the buttons Update '
-                           'Tool..., Save Preset and Tool Sync. Restart Fusion after relabeling; a '
-                           'Fusion update restores the original labels.')]),
+                           'Tool and Save Preset and blank the Powered by CoroPlus caption. Restart '
+                           'Fusion after relabeling; a Fusion update restores the original labels.')]),
 ]
 
 local_handlers = []
@@ -226,8 +226,9 @@ def _offer_dialog_labels():
         answer = ui.messageBox(
             'This Fusion build still shows the Sandvik labels on the operation dialog buttons '
             'Tool Sync uses: Select Assembly..., Get Cutting Data and Powered by CoroPlus.\n\n'
-            'Click OK to relabel them Update Tool..., Save Preset and Tool Sync. Fusion must be '
-            'restarted to show the new labels. A Fusion update restores the original labels.\n\n'
+            'Click OK to relabel them Update Tool and Save Preset and blank the caption. Fusion '
+            'must be restarted to show the new labels. A Fusion update restores the original '
+            'labels.\n\n'
             'Click Cancel to keep the Sandvik labels in this build.',
             CMD_NAME, adsk.core.MessageBoxButtonTypes.OKCancelButtonType,
             adsk.core.MessageBoxIconTypes.QuestionIconType)

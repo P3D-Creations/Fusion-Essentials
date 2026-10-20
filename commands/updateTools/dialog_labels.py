@@ -27,10 +27,10 @@ import subprocess
 #: Original literal -> replacement, both ASCII/UTF-8 bytes; the replacement never exceeds the
 #: original length (the strings are packed back to back in the dylib's string table).
 REPLACEMENTS = (
-    (b'Select Assembly...', b'Update Tool...'),
+    (b'Select Assembly...', b'Update Tool'),
     (b'Get Cutting Data', b'Save Preset'),
-    (b'Powered by CoroPlus%1', b'Tool Sync'),
-    (b'Powered by CoroPlus\xc2\xae', b'Tool Sync'),
+    (b'Powered by CoroPlus%1', b''),             # the caption row stays, drawn blank
+    (b'Powered by CoroPlus\xc2\xae', b''),
     (b'Opens the Sandvik dialog for selecting assembly.', b'Opens Update Tool from Library.'),
     (b'Opens the Sandvik dialog for retrieving cutting data.',
      b'Opens Save Preset for this operation.'),
@@ -39,8 +39,9 @@ REPLACEMENTS = (
 LIBRARIES = ('libIronCore10.dylib', 'NaNeuCAMUI10.dylib', 'NaNeuCAM10.dylib')
 LIBRARY_FOLDER = os.path.join('Libraries', 'Applications', 'CAM360')
 BACKUP_SUFFIX = '.fe-original'
-#: Two buttons' labels and the caption: when these three read as replaced, the build is patched.
-MARKERS = (b'Update Tool...', b'Save Preset', b'Tool Sync')
+#: The two button labels and the blanked caption (a whole string of 21 spaces): a library that
+#: holds any of them, and no original, is patched.
+MARKERS = (b'Update Tool', b'Save Preset', b' ' * len(b'Powered by CoroPlus%1'))
 
 ORIGINAL, PATCHED, MIXED, MISSING = 'original', 'patched', 'mixed', 'missing'
 
@@ -79,7 +80,7 @@ def patch_bytes(data, replacements=REPLACEMENTS):
 def library_state(data, replacements=REPLACEMENTS, markers=MARKERS):
     """'original', 'patched', 'mixed' or 'missing' for one library's bytes."""
     originals = [o for o, _ in replacements if o in data]
-    replaced = [m for m in markers if re.search(re.escape(m) + b' *\x00', data)]
+    replaced = [m for m in markers if re.search(b'\x00' + re.escape(m) + b' *\x00', data)]
     if originals and not replaced:
         return ORIGINAL
     if replaced and not originals:
