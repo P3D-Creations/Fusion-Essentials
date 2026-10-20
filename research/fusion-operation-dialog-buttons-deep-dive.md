@@ -224,3 +224,8 @@ runs it by hand. Facts measured on 709ef58f:
 - Fusion launched on the patched build and mapped the patched inodes (lsof); the add-in loaded.
 - The `sandvik_*` slots are not in `Operation.parameters` (447 rows, none match), so the API
   cannot read the titles back; only the open dialog shows them.
+- Seen live (2026-10-19, two dialog captures): with NUL padding the buttons read "Update Tool...",
+  then four boxes, and "Save Preset" then five - Fusion registers each label with its compiled
+  length, so the padding is part of the text. The caption "Tool Sync" was clean (c_str path).
+  With space padding (6a005d2) the buttons read "Update Tool..." and "Save Preset", caption
+  "Tool Sync" above each, in both the Tool and Feed & Speed groups.
