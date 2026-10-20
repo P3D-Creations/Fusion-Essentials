@@ -23,7 +23,7 @@ from urllib.parse import quote, unquote
 
 import pytest
 
-from conftest import FakeCAMParameter, FakeCAMParameters, FakeOperation, FakeTool, _NamedCollection
+from conftest import FakeCAMParameter, FakeCAMParameters, FakeOperation, FakeTool
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 _ROOT = 'fetoolsyncdoc'
@@ -533,17 +533,167 @@ class _Knob(FakeCAMParameter):
         self._expression = expression
 
 
-class _PresetShelf(_NamedCollection):
+#: ToolPreset parameter -> (preset JSON key, kind). MEASURED: tool_spindleSpeed '30000' and
+#: tool_feedCutting '4000 mm/min' read back as n 30000 and v_f 4000 with no 'expressions' entry,
+#: and tool_stepdown / tool_stepover exist only while use-stepdown / use-stepover is on. The
+#: other parameters are paired with their keys by name (ASSUMED).
+_PRESET_PARAMS = {
+    'tool_spindleSpeed': ('n', 'rpm'), 'tool_rampSpindleSpeed': ('n_ramp', 'rpm'),
+    'tool_surfaceSpeed': ('v_c', 'speed'), 'tool_feedCutting': ('v_f', 'feed'),
+    'tool_feedPerTooth': ('f_z', 'length'), 'tool_feedEntry': ('v_f_leadIn', 'feed'),
+    'tool_feedExit': ('v_f_leadOut', 'feed'), 'tool_feedTransition': ('v_f_transition', 'feed'),
+    'tool_feedRamp': ('v_f_ramp', 'feed'), 'tool_feedPlunge': ('v_f_plunge', 'feed'),
+    'tool_feedPerRevolution': ('f_n', 'length'), 'tool_coolant': ('tool-coolant', 'text'),
+    'tool_rampAngle': ('ramp-angle', 'deg'), 'tool_stepdown': ('stepdown', 'length'),
+    'tool_stepover': ('stepover', 'length')}
+_UNITS = {'feed': {'': 1.0, 'mm/min': 1.0, 'in/min': 25.4}, 'length': {'mm': 1.0, 'in': 25.4}}
+
+
+def _preset_value(expression, kind, inch):
+    """A preset parameter expression as the entry JSON stores it, in the tool's unit. A bare feed
+    is mm/min (measured); an expression this fake cannot read raises, as Fusion refuses one."""
+    text = str(expression).strip()
+    if kind == 'text':
+        if len(text) < 2 or text[0] != "'" or text[-1] != "'":
+            raise RuntimeError(f'3 : invalid expression {text!r}')
+        return text[1:-1]
+    number, _, unit = text.partition(' ')
+    value = float(number)
+    if kind in _UNITS:
+        if unit not in _UNITS[kind]:
+            raise RuntimeError(f'3 : invalid expression {text!r}')
+        mm = value * _UNITS[kind][unit]
+        return mm / 25.4 if inch else mm
+    if unit:
+        raise RuntimeError(f'3 : invalid expression {text!r}')
+    return value
+
+
+class _PresetParameter:
+    """One ToolPreset parameter: writing .expression stores its value under the preset's JSON
+    key (dropping the key's typed 'expressions' entry); a name in the cutter's `stuck` set
+    drops the write silently (INJECTED)."""
+    def __init__(self, preset, name):
+        self._preset, self.name = preset, name
+
+    @property
+    def expression(self):
+        if self.name in self._preset.typed:
+            return self._preset.typed[self.name]
+        key, kind = _PRESET_PARAMS[self.name]
+        value = self._preset.data.get(key)
+        inch = toolrecord.unit_factor(self._preset.cutter.data) != 1.0
+        unit = {'feed': ' in/min' if inch else ' mm/min', 'length': ' in' if inch else ' mm'}
+        return f"'{value}'" if kind == 'text' else f'{value}{unit.get(kind, "")}'
+
+    @expression.setter
+    def expression(self, text):
+        if self.name in self._preset.cutter.stuck:
+            return
+        key, kind = _PRESET_PARAMS[self.name]
+        data = self._preset.data
+        data[key] = _preset_value(text, kind, toolrecord.unit_factor(self._preset.cutter.data)
+                                  != 1.0)
+        self._preset.typed[self.name] = text
+        typed = data.get('expressions')
+        if isinstance(typed, dict):
+            typed.pop(self.name, None)
+            if not typed:
+                data.pop('expressions')
+
+
+class _ToolPreset:
+    """A ToolPreset over its cutter's staged copy of one preset; id is the preset's guid."""
+    def __init__(self, data, cutter):
+        self.data, self.cutter, self.typed = data, cutter, {}
+        self.parameters = types.SimpleNamespace(itemByName=self._parameter)
+
+    @property
+    def name(self):
+        return self.data.get('name', '')
+
+    @name.setter
+    def name(self, value):
+        self.data['name'] = value
+
+    @property
+    def id(self):
+        return self.data.get('guid', '')
+
+    def _parameter(self, name):
+        if name not in _PRESET_PARAMS:
+            return None
+        key = _PRESET_PARAMS[name][0]
+        if key in ('stepdown', 'stepover') and not self.data.get(f'use-{key}'):
+            return None
+        return _PresetParameter(self, name)
+
+
+#: A preset ToolPresets.add() makes (ASSUMED defaults; MEASURED: it has no tool_stepdown or
+#: tool_stepover parameter, and Fusion gives it a guid on update).
+_ADDED_PRESET = {'name': '', 'description': '', 'use-stepdown': False, 'use-stepover': False,
+                 'material': {'category': 'all', 'query': '', 'use-hardness': False}}
+
+
+class _ToolPresets:
+    """Tool.presets of a document tool: edits stay on these objects until the library's
+    update(tool, ...) copies them into the entry's JSON."""
+    def __init__(self, cutter):
+        self._cutter = cutter
+        self._items = [_ToolPreset(copy.deepcopy(p), cutter) for p in toolrecord.presets(cutter.data)]
+
+    @property
+    def count(self):
+        return len(self._items)
+
+    def item(self, i):
+        return self._items[i]
+
     def itemsByName(self, name):
         return [p for p in self._items if p.name == name]
+
+    def add(self):
+        self._items.append(_ToolPreset(copy.deepcopy(_ADDED_PRESET), self._cutter))
+        return self._items[-1]
+
+    def remove(self, i):
+        del self._items[i]
+        return True
 
 
 class _Cutter(FakeTool):
     def __init__(self, data):
         super().__init__(description=data.get('description', ''))
         self.data = data
-        self.presets = _PresetShelf([types.SimpleNamespace(name=p['name'])
-                                     for p in toolrecord.presets(data)])
+        self.stuck = set()
+
+    @property
+    def data(self):
+        return self._data
+
+    @data.setter
+    def data(self, value):
+        self._data, self._presets = value, None
+
+    @property
+    def presets(self):
+        if self._presets is None:
+            self._presets = _ToolPresets(self)
+        return self._presets
+
+    @presets.setter
+    def presets(self, _ignored):
+        pass                                  # FakeTool's constructor; presets read from data
+
+    def commit_presets(self, guid_seed):
+        """update(tool, ...): the staged presets become the entry's; an id-less one gets a guid."""
+        staged = self.presets
+        for k, preset in enumerate(staged._items):
+            if not preset.data.get('guid'):
+                preset.data['guid'] = '7a1e0000-0000-4000-8000-%012d' % (guid_seed * 100 + k)
+        self._data = dict(self._data, **{'start-values': dict(
+            self._data.get('start-values') or {},
+            presets=[copy.deepcopy(p.data) for p in staged._items])})
 
     def toJson(self):
         return json.dumps(self.data)
@@ -626,20 +776,27 @@ class _Job(FakeOperation):
 
     @tool.setter
     def tool(self, value):
-        if (value is not None and self._tool is not None and self._shelf is not None
-                and value not in self._shelf.tools and value.data == self._tool.data):
+        shelf = self._shelf
+        entry = value is not None and shelf is not None and value in shelf.tools
+        if (value is not None and not entry and self._tool is not None and shelf is not None
+                and value.data == self._tool.data):
             return                    # measured: JSON identical to the tool in use files nothing
-        changed = self._tool is not None and value is not self._tool
-        if value is not None and self._shelf is not None and value not in self._shelf.tools:
-            value.data = _filed(value.data, len(self._shelf.tools))
-            self._shelf.tools.append(value)
-        self._tool = value
+        linked = value
+        if value is not None and shelf is not None and not entry:
+            value.data = _filed(value.data, len(shelf.tools))
+            shelf.tools.append(value)
+            shelf.transient_links += 1
+            if shelf.dialog_open and self in shelf.ops:
+                linked = shelf.tools[0]
+        changed = self._tool is not None and linked is not self._tool
+        self._tool = linked
         if changed:
             # Fusion auto-selects a preset of the new tool (its first here) and writes its literals.
-            first = toolrecord.presets(value.data)[:1]
+            first = toolrecord.presets(linked.data)[:1]
             self._preset = types.SimpleNamespace(name=first[0]['name']) if first else None
-            for name, expression in self._resets.items():
-                self.parameters.itemByName(name).reset(expression)
+            if not (entry and shelf.link_keeps_values):
+                for name, expression in self._resets.items():
+                    self.parameters.itemByName(name).reset(expression)
 
 
 class _CopyingJob(_Job):
@@ -651,32 +808,30 @@ class _CopyingJob(_Job):
         _Job.tool.fset(self, value)
 
 
-class _KeepGuidJob(_Job):
-    """INJECTED: a tool filed under the JSON's OWN guid, as dtl.add does (fact 4), so two entries
-    share a guid. op.tool = createFromJson files a fresh brace guid instead (measured)."""
-    @_Job.tool.setter
-    def tool(self, value):
-        guid = value.data.get('guid') if value is not None else None
-        _Job.tool.fset(self, value)
-        if guid is not None:
-            value.data = dict(value.data, guid=guid)
-
-
 #: The filing behaviour every write path runs through (measured).
 JOBS = (_Job,)
 
 
 class _DetachedJob(_Job):
-    """INJECTED fault: op.tool = createFromJson files a copy in the document tool library but
-    leaves the operation on a transient tool that is not in the library."""
+    """INJECTED fault: given a document tool other than the first, the operation is left on a
+    copy of it that is not in the document tool library."""
     @_Job.tool.setter
     def tool(self, value):
-        if self._shelf is not None and self in self._shelf.ops and value not in self._shelf.tools:
-            filed = _Cutter(dict(copy.deepcopy(value.data), guid=f"{value.data['guid']}-doc"))
-            self._shelf.tools.append(filed)
-            _Job.tool.fset(self, filed)                  # resets the cutting values as live
-            self._tool = _Cutter(copy.deepcopy(filed.data))
-            return
+        _Job.tool.fset(self, value)
+        if (self._shelf is not None and self in self._shelf.ops
+                and value is not self._shelf.tools[0]):
+            self._tool = _Cutter(copy.deepcopy(self._tool.data))
+
+
+class _MislinkJob(_Job):
+    """INJECTED fault: the owner's report on an existing entry - given any document tool but its
+    own (`home`), the operation lands on the first document tool."""
+    home = None
+
+    @_Job.tool.setter
+    def tool(self, value):
+        if self._shelf is not None and self in self._shelf.ops and value is not self.home:
+            value = self._shelf.tools[0]
         _Job.tool.fset(self, value)
 
 
@@ -707,11 +862,18 @@ class _OpCollection:
 
 
 class _ToolShelf:
-    """The document tool library: count/item/remove/operationsByTool/update/updateTool.
+    """The document tool library: count/item/add/remove/operationsByTool/update/updateTool.
 
     update / updateTool behave as MEASURED live (fact 5): handed a Tool that is not the library's
     own object (a createFromJson one) they raise "Unknown tool id" AND leave a stray brace-guid
-    tool. Every call is recorded in update_calls, so a test can prove they are never used."""
+    tool. Handed the library's own tool, update commits its staged preset edits (MEASURED: count,
+    index and guid stay). add(tool) files the tool at the END keeping its guid (MEASURED); its
+    presets are re-derived as filing through op.tool does (ASSUMED). Every update call is recorded
+    in update_calls. Knobs: dialog_open - an operation given a TRANSIENT tool lands on document
+    tool 0 (the owner's report; an existing entry links correctly); link_keeps_values - an
+    operation given an existing entry keeps its cutting values (measured once, on a copy of its
+    own tool; off, it takes the new tool's preset literals as on a tool change); INJECTED faults:
+    add_drift (a preset key the added entry reads moved), add_refuses, update_noop."""
     def __init__(self, tools, shape=_OpVector):
         self.tools = [_Cutter(t) for t in tools]
         self.ops = []
@@ -721,6 +883,26 @@ class _ToolShelf:
         self.unreadable = set()
         self.shape = shape
         self.update_calls = []
+        self.added = []
+        self.dialog_open = False
+        self.link_keeps_values = False
+        self.transient_links = 0
+        self.add_drift = None
+        self.add_refuses = False
+        self.update_noop = False
+
+    def add(self, tool_):
+        self.added.append(tool_)
+        if self.add_refuses:
+            return False
+        data = _filed(tool_.data, len(self.tools))
+        data['guid'] = tool_.data.get('guid', '')
+        if self.add_drift:
+            for preset in toolrecord.presets(data):
+                preset[self.add_drift] += 100.0
+        tool_.data = data
+        self.tools.append(tool_)
+        return True
 
     @property
     def count(self):
@@ -755,6 +937,8 @@ class _ToolShelf:
         self.update_calls.append(('update', update_feed_and_speed))
         if tool_ not in self.tools:
             self._refuse_foreign(tool_)
+        if not self.update_noop:
+            tool_.commit_presets(len(self.update_calls))
         return True
 
     def updateTool(self, tool_):
@@ -930,13 +1114,13 @@ class TestRelinkPreserving:
             'tool_spindleSpeed': 12000.0, 'tool_feedCutting': 1500.0, 'tool_feedPlunge': 450.0,
             'tool_stepdown': 0.2, 'tool_coolant': 'flood'}
 
-    def test_the_json_path_files_one_tool_and_no_clone(self, from_json):
+    def test_the_json_path_adds_one_tool_under_its_guid_and_links_it(self, from_json):
         cam, shelf = _world([tool('a')], [('Face', 0)])
         op = shelf.ops[0]
         ok, why, _ = library.relink_preserving(op, tool('a', number=8), 'Slotting', cam=cam)
         assert ok and why == ''
         assert len(shelf.tools) == 2 and op._tool is shelf.tools[1]
-        assert [document_tools.is_brace_guid(t.data['guid']) for t in shelf.tools] == [False, True]
+        assert [t.data['guid'] for t in shelf.tools] == ['a', 'a'] and shelf.transient_links == 0
         assert library.operation_cutting_values(op)[0]['tool_feedCutting'] == 1500.0
 
     def test_a_json_relink_that_files_a_clone_too_is_a_failure(self, from_json):
@@ -953,7 +1137,9 @@ class TestRelinkPreserving:
         shelf.ops.append(op)
         ok, why, _ = library.relink_preserving(op, tool('a', number=8), '', cam=types.SimpleNamespace(
             documentToolLibrary=shelf))
-        assert not ok and 'added 2 document tools for one operation' in why
+        assert not ok and why.startswith('Fusion added a document tool instead of using the '
+                                         'existing one.')
+        assert 'was put back on T5 6mm 3FL.' in why and op._tool is shelf.tools[0]
 
     def test_relink_operation_keeps_values_and_never_clones(self, from_json, monkeypatch):
         cam, shelf = _world([tool('a')], [('Face', 0)])
@@ -1065,19 +1251,6 @@ class _StrayJob(_Job):
                 guid='{c94afbd9-7777-4000-8000-%012d}' % len(self._shelf.tools))))
 
 
-class _DriftJob(_Job):
-    """INJECTED fault: the entry filed from JSON reads its presets' `drift` key (n or v_f) moved."""
-    drift = 'n'
-
-    @_Job.tool.setter
-    def tool(self, value):
-        filing = value is not None and self._shelf is not None and value not in self._shelf.tools
-        _Job.tool.fset(self, value)
-        if filing:
-            for preset in toolrecord.presets(value.data):
-                preset[self.drift] += 100.0
-
-
 class TestWriteDocumentTool:
     def test_a_tool_written_identical_to_the_one_in_use_changes_nothing_and_is_ok(self,
                                                                                  from_json):
@@ -1092,9 +1265,11 @@ class TestWriteDocumentTool:
     def test_an_identical_write_is_not_skipped_when_an_operation_is_on_another_entry(
             self, from_json):
         cam, shelf = _world([tool('a'), tool('b')], [('Face', 0), ('Pocket', 1)])
-        ok, why, _detail = library.relink_group(cam, shelf.ops, tool('a'), 'a')
-        assert not ok and 'The new document tool was not found.' in why
-        assert len(from_json) == 1 and shelf.removed == []
+        ok, why, detail = library.relink_group(cam, shelf.ops, tool('a'), 'a')
+        assert ok, why
+        assert len(from_json) == 1 and shelf.removed == [0] and detail['new_index'] == 1
+        assert [t.data['guid'] for t in shelf.tools] == ['b', 'a']
+        assert all(op._tool is shelf.tools[1] for op in shelf.ops)
 
     def test_operations_sharing_a_tool_move_when_the_re_read_differs_only_where_fusion_derives(
             self, from_json):
@@ -1113,20 +1288,19 @@ class TestWriteDocumentTool:
         assert preset['v_c'] != 999.0 and preset['f_z'] != 0.5 and preset['f_n'] != 0.5
         assert preset['v_f_transition'] != 5100.0
         assert json.loads(shelf.ops[0].tool.toJson())['expressions'] == {}
-        assert filed.data['guid'] != 'a' and document_tools.is_brace_guid(filed.data['guid'])
+        assert filed.data['guid'] == 'a'                # DocumentToolLibrary.add keeps it
 
     @pytest.mark.parametrize('key', ['n', 'v_f'])
-    def test_a_filed_tool_whose_spindle_speed_or_feed_moved_fails_and_the_rest_stay(
+    def test_an_added_tool_whose_spindle_speed_or_feed_moved_is_removed_and_nothing_moves(
             self, from_json, key):
-        cam, shelf = _world([tool('a')], [('Face', 0), ('Pocket', 0), ('Drill', 0)], _DriftJob)
-        for op in shelf.ops:
-            op.drift = key
+        cam, shelf = _world([tool('a')], [('Face', 0), ('Pocket', 0), ('Drill', 0)])
+        shelf.add_drift = key
         ok, why, detail = library.relink_group(cam, shelf.ops, tool('a', number=12), 'a')
-        assert not ok and why.startswith(
-            'Face: The operation reads back a different tool than the one set.')
-        assert [r['ok'] for r in detail['operations']] == [False, False, False]
-        assert shelf.tools[0].data['guid'] == 'a' and shelf.removed == []
-        assert all(op._tool is shelf.tools[0] for op in shelf.ops[1:])
+        assert not ok and why == 'The new document tool does not read back as written.'
+        assert [(r['ok'], r['why']) for r in detail['operations']] == [(False, why)] * 3
+        assert len(shelf.added) == 1 and shelf.removed == [1]
+        assert [t.data['post-process']['number'] for t in shelf.tools] == [5]
+        assert all(op._tool is shelf.tools[0] for op in shelf.ops)
 
     @pytest.mark.parametrize('key, same', [('v_c', True), ('f_z', True), ('f_n', True),
                                            ('v_f_transition', True), ('n', False),
@@ -1156,6 +1330,7 @@ class TestWriteDocumentTool:
         assert ok, why
         assert detail['path'] == 'relink' and detail['removed_old'] is True
         assert shelf.update_calls == [] and len(from_json) == 1    # one createFromJson, not one per op
+        assert len(shelf.added) == 1 and shelf.transient_links == 0
         assert len(shelf.tools) == 1 and all(op._tool is shelf.tools[0] for op in shelf.ops)
         assert shelf.tools[0].data['post-process']['number'] == 12
         assert [library.operation_cutting_values(op)[0]['tool_spindleSpeed']
@@ -1179,14 +1354,14 @@ class TestWriteDocumentTool:
         cam, shelf = _world([tool('a')], [('Face', 0)])
         before = json.loads(shelf.ops[0].tool.toJson())
         shelf.unreadable.add('a')
-        ok, why, detail = library.replace_tool(cam, shelf.ops, tool('a', description='Library'),
+        ok, why, detail = library.replace_tool(cam, shelf.ops, tool('lib', description='Library'),
                                                before)
         assert not ok and why.startswith(library._KEPT + ' Which operations use it could not be '
                                          'read (RuntimeError: operationsByTool failed).')
         assert detail['operations'][0]['ok'] and len(shelf.tools) == 2
 
     def test_a_duplicated_id_resolves_to_the_entry_the_operation_uses(self, from_json):
-        cam, shelf = _world([tool('a')], [('Face', 0), ('Pocket', 0)], _KeepGuidJob)
+        cam, shelf = _world([tool('a')], [('Face', 0), ('Pocket', 0)])
         face, pocket = shelf.ops
         ok, why, detail = library.replace_tool(cam, [face], tool('a', description='Library'),
                                                json.loads(face.tool.toJson()))
@@ -1205,10 +1380,13 @@ class TestWriteDocumentTool:
         cam, shelf = _world([tool('a')], [('Face', 0), ('Pocket', 0)], _DetachedJob)
         ok, why, detail = library.replace_tool(cam, shelf.ops, tool('a', description='Library'),
                                                json.loads(shelf.ops[0].tool.toJson()))
-        assert not ok
-        assert why == 'Face: The operation does not use the new document tool after the change.'
-        assert [r['ok'] for r in detail['operations']] == [False, True]
-        assert [t.data['guid'] for t in shelf.tools] == ['a', 'a-doc']
+        assert not ok and why.startswith(
+            'Face: The operation does not use the new document tool after the change. The '
+            'operation was moved to a tool that is not in the document tool library during the '
+            'write and was put back on T5 6mm 3FL.')
+        assert [r['ok'] for r in detail['operations']] == [False, False]
+        assert len(shelf.tools) == 1 and all(op._tool is shelf.tools[0] for op in shelf.ops)
+        assert detail['new_index'] is None and shelf.removed == [1]
         assert 'The replaced document tool was kept, as the write did not complete.' in \
             detail['notes']
 
@@ -1218,14 +1396,15 @@ class TestWriteDocumentTool:
                                    resets=_RESETS))
         ok, why, detail = library.renumber_document_tool(
             types.SimpleNamespace(documentToolLibrary=shelf), 0, 12)
-        assert not ok and 'document tools for one operation' in why
-        assert detail['strays_removed'] == ['stray']
-        assert 'stray' not in [t.data['description'] for t in shelf.tools]
-        assert 'Removed 1 unused document tool Fusion added during the update: stray.' in \
-            detail['notes']
+        assert not ok and 'Fusion added a document tool instead of using the existing one.' in why
+        assert 'was put back on T5 6mm 3FL.' in why and shelf.ops[0]._tool is shelf.tools[0]
+        assert detail['strays_removed'] == ['stray', 'stray']        # the move and the put-back
+        assert [t.data['description'] for t in shelf.tools] == ['6mm 3FL']
+        assert 'Removed 2 unused document tools Fusion added during the update: stray, stray.' \
+            in detail['notes']
         assert 'The replaced document tool was kept, as the write did not complete.' in detail['notes']
 
-    def test_a_new_tool_filed_under_a_brace_guid_is_used_so_it_stays(self, from_json):
+    def test_the_new_tool_keeps_the_written_guid_and_stays(self, from_json):
         shelf = _ToolShelf([tool('a', number=5)])
         shelf.ops.append(_Job('Face', 1, _cutting_knobs(), shelf, tool_=shelf.tools[0],
                               resets=_RESETS))
@@ -1233,7 +1412,7 @@ class TestWriteDocumentTool:
             types.SimpleNamespace(documentToolLibrary=shelf), 0, 12)
         assert ok, why
         assert len(shelf.tools) == 1 and shelf.ops[0]._tool is shelf.tools[0]
-        assert document_tools.is_brace_guid(shelf.tools[0].data['guid'])
+        assert shelf.tools[0].data['guid'] == 'a' and shelf.transient_links == 0
         assert detail['strays_removed'] == [] and detail['notes'] == [
             'The replaced document tool was removed.']
 
@@ -1294,6 +1473,226 @@ class TestWriteDocumentTool:
         bare = _Job('Probe', 9, _cutting_knobs(), shelf)
         ok, why, _ = library.write_operation_tool(cam, bare, tool('a'))
         assert not ok and why == 'Operation Probe has no tool.'
+
+
+#: A preset as the document stores one (every key a live entry carries; stepdown off).
+_STORED = dict(PRESET, description='', material={'category': 'all', 'query': '',
+                                                 'use-hardness': False},
+               **{'use-stepdown': False, 'use-stepover': False, 'tool-coolant': 'mist'})
+
+
+def stored_tool(guid='a', base=None, **preset_changes):
+    """A tool with one stored preset (_STORED, or base's first) carrying preset_changes."""
+    out = copy.deepcopy(base) if base is not None else tool(guid)
+    first = toolrecord.presets(out)[0] if base is not None else _STORED
+    out['guid'] = guid
+    out['start-values'] = {'presets': [dict(first, **preset_changes)]}
+    return out
+
+
+def _flat_knobs(feed='1500', **extra):
+    """An operation without stepdown / stepover (a bore, a drill)."""
+    return [_Knob('tool_spindleSpeed', '12000'), _Knob('tool_feedCutting', feed),
+            _Knob('tool_feedPlunge', 'tool_feedCutting*.3'), _Knob('tool_coolant', "'flood'"),
+            _Knob('tool_diameter', '0.6')] + [_Knob(k, v) for k, v in extra.items()]
+
+
+_FLAT_RESETS = {k: v for k, v in _RESETS.items() if k != 'tool_stepdown'}
+
+
+def _shop(tools, users, knobs=_flat_knobs, job=_Job):
+    shelf = _ToolShelf(tools)
+    for n, (name, index) in enumerate(users):
+        shelf.ops.append(job(name, 100 + n, knobs(), shelf, tool_=shelf.tools[index],
+                             resets=_FLAT_RESETS if knobs is _flat_knobs else _RESETS))
+    return types.SimpleNamespace(documentToolLibrary=shelf), shelf
+
+
+def _save_preset(cam, op, new_name=None):
+    """Save Preset as entry._apply_preset runs it: plan, apply, write_operation_tool."""
+    values, expressions = library.operation_cutting_values(op)
+    doc_json = json.loads(op.tool.toJson())
+    plan_ = presets.plan_preset_save(doc_json, op.toolPreset.name, values, expressions,
+                                     new_name=new_name)
+    return plan_, library.write_operation_tool(cam, op, presets.apply_preset_save(doc_json, plan_),
+                                               preset_name=plan_['name'])
+
+
+class TestSavePresetInPlace:
+    def test_an_existing_preset_is_updated_in_place_and_no_operation_moves(self, from_json):
+        cam, shelf = _shop([stored_tool('x'), stored_tool('a')], [('Bore', 1), ('Pocket', 1)])
+        bore, pocket = shelf.ops
+        pocket.parameters.itemByName('tool_feedCutting').reset('700')
+        _plan, (ok, why, detail) = _save_preset(cam, bore)
+        assert (ok, why, detail['path']) == (True, '', 'preset')
+        assert shelf.update_calls == [('update', False)] and from_json == []
+        assert len(shelf.tools) == 2 and shelf.removed == [] and shelf.added == []
+        assert bore._tool is shelf.tools[1] and pocket._tool is shelf.tools[1]
+        (saved,) = toolrecord.presets(shelf.tools[1].data)
+        assert (saved['guid'], saved['n'], saved['v_f'], saved['v_f_plunge'],
+                saved['tool-coolant']) == ('p-1', 12000.0, 1500.0, 450.0, 'flood')
+        assert shelf.tools[1].data['guid'] == 'a' and shelf.tools[0].data == stored_tool('x')
+        assert library.operation_cutting_values(pocket)[0]['tool_feedCutting'] == 700.0
+        assert [r['restored'] for r in detail['operations']] == [[], []]
+
+    def test_a_new_preset_without_stepdown_is_added_in_place(self, from_json):
+        cam, shelf = _shop([stored_tool('a')], [('Bore', 0)])
+        plan_, (ok, why, detail) = _save_preset(cam, shelf.ops[0], new_name='Bore finish')
+        assert ok and detail['path'] == 'preset' and from_json == []
+        assert why.startswith('Cutting values kept. The operation shows preset Slotting')
+        old, new = toolrecord.presets(shelf.tools[0].data)
+        assert old == _STORED and (new['name'], new['n'], new['v_f']) == ('Bore finish', 12000.0,
+                                                                         1500.0)
+        assert new['guid'] and new['guid'] != plan_['preset']['guid']     # Fusion assigns it
+
+    def test_an_inch_tool_gets_inch_feeds(self, from_json):
+        cam, shelf = _shop([stored_tool('a', base=inch_twin('a'), **{
+            'use-stepdown': False, 'use-stepover': False, 'description': '',
+            'material': _STORED['material']})], [('Bore', 0)])
+        _plan, (ok, why, detail) = _save_preset(cam, shelf.ops[0])
+        assert ok and detail['path'] == 'preset', (why, detail['notes'])
+        (saved,) = toolrecord.presets(shelf.tools[0].data)
+        assert saved['v_f'] == pytest.approx(1500.0 / 25.4)
+
+    def test_a_stepdown_is_written_in_place_on_a_preset_that_uses_it(self, from_json):
+        cam, shelf = _shop([stored_tool('a', stepdown=1.0, **{'use-stepdown': True})],
+                           [('Pocket', 0)], knobs=_cutting_knobs)
+        _plan, (ok, why, detail) = _save_preset(cam, shelf.ops[0])
+        assert ok and detail['path'] == 'preset', (why, detail['notes'])
+        assert toolrecord.presets(shelf.tools[0].data)[0]['stepdown'] == pytest.approx(2.0)
+
+    @pytest.mark.parametrize('new_name, reason', [
+        ('Bore finish', 'Maximum stepdown cannot be set on a new preset'),
+        (None, 'Maximum stepdown cannot be set while the preset does not use it')])
+    def test_a_stepdown_the_preset_cannot_hold_replaces_the_tool_and_says_why(
+            self, from_json, new_name, reason):
+        cam, shelf = _shop([stored_tool('a')], [('Pocket', 0)], knobs=_cutting_knobs)
+        _plan, (ok, why, detail) = _save_preset(cam, shelf.ops[0], new_name=new_name)
+        assert ok, why
+        assert detail['path'] == 'relink' and shelf.update_calls == [] and len(from_json) == 1
+        assert detail['notes'][0] == ('The document tool was replaced, as the preset could not be '
+                                      f'written in place ({reason}).')
+        assert len(shelf.tools) == 1 and shelf.ops[0]._tool is shelf.tools[0]
+        assert toolrecord.presets(shelf.tools[0].data)[-1]['stepdown'] == pytest.approx(2.0)
+
+    def test_a_parameter_that_does_not_land_is_undone_and_the_tool_replaced(self, from_json):
+        cam, shelf = _shop([stored_tool('a')], [('Bore', 0)])
+        shelf.tools[0].stuck = {'tool_feedCutting'}
+        _plan, (ok, why, detail) = _save_preset(cam, shelf.ops[0])
+        assert ok, why
+        assert shelf.update_calls == [('update', False)] * 2 and detail['path'] == 'relink'
+        assert detail['notes'][0] == (
+            'The document tool was replaced, as the preset could not be written in place (it '
+            'read back differently: preset Slotting: Cutting feedrate).')
+        (saved,) = toolrecord.presets(shelf.tools[0].data)
+        assert (saved['n'], saved['v_f']) == (12000.0, 1500.0)
+
+    def test_a_write_that_cannot_be_undone_fails_and_says_so(self, from_json, monkeypatch):
+        cam, shelf = _shop([stored_tool('a')], [('Bore', 0)])
+        shelf.tools[0].stuck = {'tool_feedCutting'}
+        real = shelf.update
+        monkeypatch.setattr(shelf, 'update', lambda t, f: (real(t, f), setattr(
+            shelf, 'update_noop', True))[0])
+        _plan, (ok, why, detail) = _save_preset(cam, shelf.ops[0])
+        assert not ok and detail['path'] == 'preset' and from_json == []
+        assert why == ('The preset was written in place but it read back differently: preset '
+                       'Slotting: Cutting feedrate, and it could not be put back. Select Refresh '
+                       'and check the document tool.')
+
+    def test_a_tool_that_already_reads_as_written_writes_nothing(self, from_json):
+        cam, shelf = _shop([stored_tool('a')], [('Bore', 0)])
+        ok, why, detail = library.write_operation_tool(cam, shelf.ops[0], stored_tool('a'))
+        assert ok and detail['notes'] == ['The document tool already reads as written. Nothing '
+                                          'was changed.']
+        assert shelf.update_calls == [] and from_json == []
+
+    @pytest.mark.parametrize('old, new, reason', [
+        ([_STORED], [_STORED, dict(_STORED, name='B', guid='p-2', n=1.0)], ''),
+        ([_STORED, dict(_STORED, name='B', guid='p-2')], [_STORED], 'a preset was removed'),
+        ([_STORED, dict(_STORED, name='B', guid='p-2')],
+         [dict(_STORED, n=1.0), dict(_STORED, name='B', guid='p-2', n=1.0)],
+         'more than one preset changed'),
+        ([_STORED], [dict(_STORED, material={'category': 'aluminum'})], 'Material changed')])
+    def test_only_one_preset_the_parameters_carry_is_written_in_place(self, old, new, reason):
+        edit, why = library._in_place_plan(tool(**{'start-values': {'presets': old}}),
+                                           tool(**{'start-values': {'presets': new}}))
+        assert why == reason and (edit is None) == bool(reason)
+        edit, why = library._in_place_plan(tool(), tool(description='other'))
+        assert (edit, why) == (None, 'more than a preset changed')
+
+
+class TestRelinkByAddingTheTool:
+    def test_the_tool_is_added_under_its_guid_and_linked_without_a_restore(self, from_json):
+        cam, shelf = _world([tool('a')], [('Face', 0), ('Pocket', 0), ('Drill', 0)])
+        shelf.link_keeps_values = True
+        ok, why, detail = library.replace_tool(cam, shelf.ops, tool('a', description='Library'),
+                                               json.loads(shelf.ops[0].tool.toJson()))
+        assert ok, why
+        assert len(shelf.added) == 1 and shelf.transient_links == 0 and shelf.removed == [0]
+        assert [t.data['guid'] for t in shelf.tools] == ['a']
+        assert all(op._tool is shelf.tools[0] for op in shelf.ops)
+        assert [r['restored'] for r in detail['operations']] == [[], [], []]
+
+    def test_an_add_fusion_refuses_changes_nothing(self, from_json):
+        cam, shelf = _world([tool('a')], [('Face', 0)])
+        shelf.add_refuses = True
+        ok, why, detail = library.replace_tool(cam, shelf.ops, tool('a', description='Library'),
+                                               json.loads(shelf.ops[0].tool.toJson()))
+        assert (ok, why) == (False, 'Fusion did not add the new document tool.')
+        assert len(shelf.tools) == 1 and shelf.ops[0]._tool is shelf.tools[0]
+        assert detail['operations'][0]['ok'] is False
+
+
+#: 8 mm at index 0, the 6 mm tool Bore1 uses at index 2 - the owner's document.
+def _bore_world(job=_Job, knobs=_cutting_knobs):
+    eight = tool('g-8', number=1, description='8mm', geometry=geo(DC=8.0))
+    return _shop([eight, tool('g-3', number=2, description='3mm', geometry=geo(DC=3.0)),
+                  stored_tool('g-6')], [('Bore1', 2)], knobs=knobs, job=job)
+
+
+class TestDialogOpen:
+    def test_the_fake_links_a_transient_tool_to_the_first_document_tool(self, from_json):
+        cam, shelf = _bore_world()
+        shelf.dialog_open = True
+        bore = shelf.ops[0]
+        bore.tool = library.adsk.cam.Tool.createFromJson(json.dumps(stored_tool('g-6', n=1.0)))
+        assert bore._tool is shelf.tools[0] and len(shelf.tools) == 4
+
+    @pytest.mark.parametrize('new_name, knobs, path', [(None, _flat_knobs, 'preset'),
+                                                       ('Bore finish', _cutting_knobs, 'relink')])
+    def test_save_preset_keeps_the_operation_on_its_tool(self, from_json, new_name, knobs, path):
+        cam, shelf = _bore_world(knobs=knobs)
+        shelf.dialog_open = True
+        bore = shelf.ops[0]
+        _plan, (ok, why, detail) = _save_preset(cam, bore, new_name=new_name)
+        assert ok and detail['path'] == path, why
+        assert shelf.transient_links == 0 and bore._tool.data['geometry']['DC'] == 6.0
+        assert [t.data['description'] for t in shelf.tools] == ['8mm', '3mm', '6mm 3FL']
+        assert library.operation_cutting_values(bore)[0]['tool_spindleSpeed'] == 12000.0
+
+    def test_an_operation_that_lands_on_another_tool_is_put_back_and_said(self, from_json):
+        cam, shelf = _bore_world(_MislinkJob)
+        bore = shelf.ops[0]
+        bore.home = shelf.tools[2]
+        ok, why, detail = library.replace_tool(cam, [bore], stored_tool('g-6', description='Lib'),
+                                               json.loads(bore.tool.toJson()))
+        assert not ok and why == (
+            'Bore1: The operation does not use the new document tool after the change. The '
+            'operation was moved to T1 8mm during the write and was put back on T5 6mm 3FL.')
+        assert bore._tool is shelf.tools[2] and len(shelf.tools) == 3
+        assert library.operation_cutting_values(bore)[0]['tool_spindleSpeed'] == 12000.0
+        assert detail['notes'] == ['The replaced document tool was kept, as the write did not '
+                                   'complete.']
+
+    def test_an_operation_that_cannot_be_put_back_is_never_called_kept(self, from_json):
+        cam, shelf = _bore_world(_MislinkJob)
+        bore = shelf.ops[0]
+        ok, why, detail = library.replace_tool(cam, [bore], stored_tool('g-6', description='Lib'),
+                                               json.loads(bore.tool.toJson()))
+        assert not ok and why.endswith('The operation was moved to T1 8mm during the write and '
+                                       'could not be put back; it now uses T1 8mm.')
+        assert bore._tool is shelf.tools[0]
+        assert not any('kept' in note for note in detail['notes'])
 
 
 class TestPullAndPushDocument:
@@ -1855,9 +2254,12 @@ class TestEntry:
         entry._relink([self._write(shelf, tool('a', description='Library'))], results)
         assert self._lines(results) == [
             ('failed', 'Face', 'The operation does not use the new document tool after the '
-                               'change. The replaced document tool was kept, as the write did '
+                               'change. The operation was moved to a tool that is not in the '
+                               'document tool library during the write and was put back on T5 '
+                               '6mm 3FL. The replaced document tool was kept, as the write did '
                                'not complete.'),
-            ('done', 'Pocket', 'Tool replaced.')]
+            ('failed', 'Pocket', 'Not changed: an earlier operation of this tool could not be '
+                                 'updated.')]
 
     def test_a_pull_that_raises_after_the_first_operation_says_which_moved(
             self, monkeypatch, from_json):
@@ -2056,10 +2458,13 @@ class TestSaveAndUpdateLibrary:
         monkeypatch.setattr(library, 'save_library',
                             lambda *_a: (False, 'Fusion did not update the library.'))
         reply = self._apply(self._plan(), True)
-        assert [(r['row'], r['status'], r['message']) for r in reply['results']][::2] == [
-            ('preset', 'done', 'Preset updated on the document tool. The replaced document '
-                                'tool was removed.'),
-            ('s0', 'failed', 'Fusion did not update the library.')]
+        lines = [(r['row'], r['status'], r['message']) for r in reply['results']][::2]
+        assert lines[0][:2] == ('preset', 'done')
+        # The planned stepdown is not usable in place on this preset, so the tool is replaced.
+        assert lines[0][2].startswith('Preset updated on the document tool. The document tool '
+                                      'was replaced, as the preset could not be written in place')
+        assert lines[0][2].endswith('The replaced document tool was removed.')
+        assert lines[1] == ('s0', 'failed', 'Fusion did not update the library.')
         assert self._slotting(rig.shelf.tools[0].data) == (12000.0, 1500.0)
         assert reply['summary'] == '1 updated, 1 failed, 1 skipped'
 
