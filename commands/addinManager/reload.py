@@ -13,7 +13,8 @@ SELF IS SPECIAL
     done inline. Other add-ins reload inline; Fusion-Essentials (if asked) is deferred to a custom
     event that fires after this returns - the same reason sys_reload_addin defers. Self is found by
     resolved path (a dev symlink and its target are the same add-in), and an inline purge never
-    removes this add-in's own modules, whatever folder it was asked to purge.
+    removes this add-in's own modules, whatever folder it was asked to purge. A self-restart whose
+    run returned True but is not running yet is checked again SELF_START_CHECK_S later.
 
 HONEST RESULTS
     The verdict is isRunning, re-read afterwards - not the bool stop()/run() return. Fusion can
@@ -48,6 +49,10 @@ _self_event = None
 _self_handler = None
 _self_script_folder = None
 _self_reload_pending = False
+
+#: A self-restart not yet running at the settle is looked at again on this event, this much later.
+_SELF_START_CHECK_EVENT_ID = 'GTF_Fusion-Essentials.AddinManager.SelfStartCheck'
+SELF_START_CHECK_S = 30.0
 
 #: The Fusion-Essentials root (this file is <root>/commands/addinManager/reload.py).
 SELF_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -321,11 +326,15 @@ def restart_self(folder, find=None, settle_s=None) -> tuple:
                            'running the code it had loaded.')
         purge_modules_under(folder, allow_self=True)
         returned = script.run(False)
-        if not _poll_running(script, True, settle_s):
-            return False, ('Fusion-Essentials did not start again after the restart (run returned '
-                           f'{returned!r}). Start it from Scripts and Add-Ins; the Text Commands '
-                           'log may show why.')
-        return True, 'Fusion-Essentials restarted.'
+        if _poll_running(script, True, settle_s):
+            return True, 'Fusion-Essentials restarted.'
+        if returned is not True:
+            return False, _not_started(f'run returned {returned!r}')
+        if not _schedule_start_check(folder, find):
+            return False, ('Fusion-Essentials was not running yet after the restart (run returned '
+                           'True), and the later check could not be scheduled. If it does not come '
+                           'up, start it from Scripts and Add-Ins.')
+        return True, 'Fusion-Essentials is starting again (run returned True).'
     except Exception as e:
         print('Add-in Manager self-restart\n' + traceback.format_exc())
         return False, (f'Fusion-Essentials restart failed ({type(e).__name__}: {e}). Start it from '
@@ -341,6 +350,68 @@ def _poll_running(script, want, settle_s=None) -> bool:
         if time.monotonic() >= deadline:
             return False
         time.sleep(0.05)
+
+
+def _not_started(why):
+    return (f'Fusion-Essentials did not start again after the restart ({why}). Start it from '
+            'Scripts and Add-Ins; the Text Commands log may show why.')
+
+
+def _schedule_start_check(folder, find=None) -> bool:
+    """Look at isRunning again SELF_START_CHECK_S from now, on the main thread via a custom event."""
+    try:
+        app.unregisterCustomEvent(_SELF_START_CHECK_EVENT_ID)
+    except Exception:
+        pass
+    try:
+        event = app.registerCustomEvent(_SELF_START_CHECK_EVENT_ID)
+        handler = _StartCheckHandler(folder, find)
+        event.add(handler)
+        held = (event, handler)
+    except Exception:
+        print('Add-in Manager self-start check\n' + traceback.format_exc())
+        return False
+
+    def _fire():
+        # The restart purges this module, so this thread holds event and handler until it ran.
+        # Only the fire call reaches adsk here; the handler reads and reports on the main thread.
+        try:
+            app.fireCustomEvent(_SELF_START_CHECK_EVENT_ID)
+        except Exception:
+            print('Add-in Manager: the Fusion-Essentials start check could not be fired.')
+            return
+        held[1].done.wait(SELF_START_CHECK_S)
+
+    timer = threading.Timer(SELF_START_CHECK_S, _fire)
+    timer.daemon = True
+    timer.start()
+    return True
+
+
+class _StartCheckHandler(adsk.core.CustomEventHandler):
+    """Reports a self-restart that is still not running when the start check fires."""
+
+    def __init__(self, folder, find=None):
+        super().__init__()
+        self._folder, self._find = folder, find
+        self.done = threading.Event()
+
+    def notify(self, args):
+        try:
+            message = check_started(self._folder, self._find)
+            if message:
+                _report_self_failure(message)
+        finally:
+            self.done.set()
+
+
+def check_started(folder, find=None):
+    """None when Fusion-Essentials is running now, else the failure message to report."""
+    script, problem = _safe(lambda: (find or _find_script_by_folder)(folder), (None, 'lookup raised'))
+    if script is not None and _safe(lambda: script.isRunning, False):
+        return None
+    why = f'run returned True, not running after {SELF_START_CHECK_S:g} s'
+    return _not_started(why if script is not None else f'{why}; {problem}')
 
 
 def _report_self_failure(message):

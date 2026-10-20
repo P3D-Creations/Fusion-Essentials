@@ -185,11 +185,59 @@ def test_a_click_that_arrives_mid_reload_is_refused(reload):
     assert reload.reload_all([first], '/x', scan_roots={})['busy'] is False
 
 
-def test_a_self_restart_that_does_not_start_again_is_reported(reload):
+@pytest.fixture
+def check_rig(reload, monkeypatch):
+    """A fresh app and a captured Timer, so a scheduled start check can be fired by hand."""
+    from unittest.mock import Mock
+    app, timers = Mock(), []
+
+    class Timer:
+        def __init__(self, delay, fire):
+            self.delay, self.fire, self.daemon = delay, fire, False
+            timers.append(self)
+
+        def start(self):
+            pass
+    monkeypatch.setattr(reload, 'app', app)
+    monkeypatch.setattr(reload.threading, 'Timer', Timer)
+    return app, timers
+
+
+def test_a_self_restart_whose_run_returned_false_fails_at_once(reload, check_rig):
+    app, timers = check_rig
     script = FakeScript(running=True, starts=False, run_returns=False, name='Fusion-Essentials')
     ok, message = reload.restart_self('/x/FE', find=lambda folder: (script, ''), settle_s=0.1)
-    assert ok is False and 'did not start again' in message
-    assert script.calls == ['stop', 'run']
+    assert ok is False and 'did not start again' in message and 'run returned False' in message
+    assert script.calls == ['stop', 'run'] and timers == []
+
+
+def test_a_slow_self_restart_is_starting_and_checked_later(reload, check_rig, monkeypatch):
+    app, timers = check_rig
+    script = FakeScript(running=True, starts=False, name='Fusion-Essentials')
+    ok, message = reload.restart_self('/x/FE', find=lambda folder: (script, ''), settle_s=0.1)
+    assert (ok, message) == (True, 'Fusion-Essentials is starting again (run returned True).')
+    [timer] = timers
+    assert timer.delay == reload.SELF_START_CHECK_S and timer.daemon is True
+    handler = app.registerCustomEvent.return_value.add.call_args[0][0]
+
+    monkeypatch.setattr(reload, 'SELF_START_CHECK_S', 0.01)    # the fire waits this long for notify
+    timer.fire()                                    # the timer thread: fires the event, no UI
+    app.fireCustomEvent.assert_called_once_with(reload._SELF_START_CHECK_EVENT_ID)
+    assert not app.userInterface.messageBox.called and not app.log.called
+
+    handler.notify(None)                            # the main thread: still not running -> failure
+    [(shown, _title)] = [c.args for c in app.userInterface.messageBox.call_args_list]
+    assert 'did not start again' in shown and 'not running after' in shown
+
+
+def test_a_self_restart_that_came_up_by_the_check_reports_nothing(reload, check_rig):
+    app, timers = check_rig
+    script = FakeScript(running=True, starts=False, name='Fusion-Essentials')
+    ok, message = reload.restart_self('/x/FE', find=lambda folder: (script, ''), settle_s=0.1)
+    assert ok is True and 'is starting again' in message and len(timers) == 1
+    script._running = True                          # it comes up before the check fires
+    app.registerCustomEvent.return_value.add.call_args[0][0].notify(None)
+    assert not app.userInterface.messageBox.called
 
 
 def test_a_self_restart_whose_stop_fails_never_runs_it(reload):
@@ -199,10 +247,12 @@ def test_a_self_restart_whose_stop_fails_never_runs_it(reload):
     assert script.calls == ['stop']
 
 
-def test_a_self_restart_that_comes_back_is_confirmed(reload):
+def test_a_self_restart_that_comes_back_is_confirmed(reload, check_rig):
+    _app, timers = check_rig
     script = FakeScript(running=True, name='Fusion-Essentials')
     assert reload.restart_self('/x/FE', find=lambda folder: (script, ''), settle_s=0.1) == (
         True, 'Fusion-Essentials restarted.')
+    assert timers == []
 
 
 def test_a_second_restart_request_does_not_schedule_a_second_restart(reload, monkeypatch):
