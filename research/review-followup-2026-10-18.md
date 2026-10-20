@@ -131,3 +131,23 @@ fix lands.
   folder).
 - Matcher migration moved a stored "Product ID" match method to "Automatic" once.
 - Sandbox tools in `FE Test Datron.hub` now carry the clamped 30000 rpm presets.
+
+## Fourth round (2026-10-19): dialog relabel, one-shot Save Preset, the Bore1 failure
+
+- Operation-dialog buttons relabelled by patching three CAM dylibs per Fusion build (see
+  `fusion-operation-dialog-buttons-deep-dive.md`); seen live on 709ef58f.
+- Owner-reported failure: Save Preset applied from the page while the operation dialog was open
+  moved Bore1 (6 mm, index 2) onto the index-0 tool (8 mm); the result line still said the
+  replaced tool was kept. Scripted runs of the same engine path on the reopened document pass
+  (new preset 0.0 s, update after a value change 0.3 s with nine values restored). Measured
+  alternatives: in-place preset writes through `tool.presets.add()` / parameter expressions /
+  `documentToolLibrary.update(tool, False)` (0.03-0.05 s, no relink, no new preset parameter for
+  stepdown/stepover), and `add(createFromJson)` keeping the written guid followed by
+  `op.tool = item(new_index)` (0.15 s, no restore). The write path is being reworked on those;
+  the owner tests it with the dialog open.
+- Save and Update Library (one-shot) live on Bore1 against the zDev sandbox: preview 0.4 s
+  (changed rows only, compared with Aluminum Full Cut; FE Test Datron matched with one preset
+  change, Dev Library "No tool in this library matches"); apply wrote the document tool, then the
+  hub copy ("Library tool updated"); the hub 6 mm tool reads Aluminum Boring 35000 / 5000 /
+  stepdown 2 / stepover 1.8 beside its untouched presets. Document closed without saving; the
+  sandbox library keeps the new preset.

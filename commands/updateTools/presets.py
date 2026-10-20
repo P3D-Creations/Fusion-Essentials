@@ -96,6 +96,7 @@ def preset_diff(before, after, tool_json):
 
     before: the preset as it is (None for a new preset); after: what will be written.
     Every labelled key either side holds is listed; expressions as 'expressions.<parameter>'.
+    An expression the preset does not store yet is a change only when its value row changes.
     """
     before = before or {}
     u = units(tool_json)
@@ -110,17 +111,20 @@ def preset_diff(before, after, tool_json):
                      'before_text': format_value(key, old, u),
                      'after_text': format_value(key, new, u), 'unit': _unit_of(key, u),
                      'changed': not sync.same_value(old, new)})
+    value_changed = {r['key']: r['changed'] for r in rows}
     old_e = before.get('expressions') if isinstance(before.get('expressions'), dict) else {}
     new_e = after.get('expressions') if isinstance(after.get('expressions'), dict) else {}
     for param in list(old_e) + [p for p in new_e if p not in old_e]:
         if not app_data.labelled(param):
             continue
         old, new = old_e.get(param), new_e.get(param)
+        changed = old != new and (old is not None or
+                                  value_changed.get(app_data._PARAM_TO_KEY.get(param, param), True))
         rows.append({'key': f'expressions.{param}',
                      'label': app_data.preset_field(f'expressions.{param}', False)[0], 'before': old,
                      'after': new, 'before_text': '-' if old is None else str(old),
                      'after_text': '-' if new is None else str(new), 'unit': '',
-                     'changed': old != new})
+                     'changed': changed})
     return rows
 
 
@@ -149,7 +153,8 @@ def plan_preset_save(doc_tool_json, op_preset_name, op_values, op_expressions, n
 
     Returns {'mode': 'update'|'new'|None, 'name', 'target': existing preset or None,
              'preset': the preset to write, 'base': the operation's preset or None,
-             'diff': [preset_diff row], 'unchanged': bool, 'units', 'notes': [str],
+             'diff': [preset_diff row] against the target (update) or the base (new),
+             'unchanged': bool (update only), 'units', 'notes': [str],
              'error': '' or why nothing can be saved, 'tool_guid'}
     """
     tool_json = doc_tool_json or {}
@@ -197,7 +202,8 @@ def plan_preset_save(doc_tool_json, op_preset_name, op_values, op_expressions, n
         candidate['guid'] = str(uuid.uuid4())   # Fusion gives an id-less preset one of its own
     if plan.full_width_stepover(op_values, tool_json.get('unit', ''), _diameter(tool_json)):
         out['notes'].append('Stepover equals the tool diameter and is not saved.')
-    diff = preset_diff(target if mode == 'update' else None, candidate, tool_json)
+    # A new preset is compared with the operation's preset (its base); with none, all differ.
+    diff = preset_diff(target if mode == 'update' else base, candidate, tool_json)
     out.update({'mode': mode, 'name': name, 'target': target, 'preset': candidate, 'diff': diff,
                 'unchanged': mode == 'update' and not any(r['changed'] for r in diff)})
     return out

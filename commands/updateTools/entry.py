@@ -18,7 +18,9 @@ ONE PAGE DOES THE WHOLE JOB
             scaled, feed per tooth held).
     Clean   document tools no operation uses are removed (document_tools.plan_clean).
     Dedupe  identical document tools are merged; near ones merged or renumbered, as chosen.
-    Preset  one operation's cutting values are saved into its tool's preset (presets engine).
+    Preset  one operation's cutting values are saved into its tool's preset (presets engine);
+            Save and Update Library then writes that tool's presets into the matching library
+            tools (the push path), only after the document write is verified.
     What is written is exactly the plan's JSON for the final choices (plan.resolve_*); every
     library write is re-read and compared (library.save_library), every relink read back.
 
@@ -173,7 +175,7 @@ _palette_handlers = []
 _library_pairs = None           # [(url, display)] from the last walk this session
 _library_notes = []
 _pending_preselect = None       # what a right-click entry asked for, until the page reads it
-_session = {'plan_id': 0, 'state': None, 'document': ''}
+_session = {'plan_id': 0, 'state': None, 'document': '', 'libraries': None}
 
 
 # ---------------------------------------------------------------------------------------------
@@ -473,6 +475,7 @@ def _svg(tool_json):
 
 def _on_init(data):
     global _pending_preselect
+    _session['libraries'] = None        # Refresh reads the libraries Save Preset holds again
     if data.get('refresh_libraries') or _library_pairs is None:
         _walk_libraries()
     settings = _settings()
@@ -690,7 +693,7 @@ def _preset_operation(data):
     return op, row, row['tool']
 
 
-def _plan_preset(data, _settings_, _labels, _method, thumbs):
+def _plan_preset(data, settings, labels, method, thumbs):
     op, row, tool_json = _preset_operation(data)
     preset_name, new_name = app_data.preset_request(data, row)
     requested = 'update' if new_name is None else 'new'
@@ -703,8 +706,48 @@ def _plan_preset(data, _settings_, _labels, _method, thumbs):
     view = app_data.preset_view(result, row, tool_json, thumbs, requested)
     state = {'mode': 'preset', 'plan': result, 'action': requested, 'op_id': row['ref'],
              'tool': tool_json, 'preset': row.get('preset', ''), 'values': values,
-             'name': row['name']}
+             'name': row['name'], 'library': None}
+    if view['can_save'] and isinstance(data.get('libraries'), list):
+        saved = _engine(presets, 'apply_preset_save', 'Save Preset')(tool_json, result)
+        view['library'], state['library'], state['push'] = _plan_preset_libraries(
+            [str(u) for u in data['libraries']], dict(row, tool=saved), settings, labels, method)
     return {'rows': [], 'notes': [], 'preset': view}, state
+
+
+def _plan_preset_libraries(urls, entry_row, settings, labels, method):
+    """(page view, held plan, push state) of Save and Update Library: the push plan of the tool as
+    the preset save leaves it (its stored presets, as Update Library Tools pushes them), one row
+    per selected library. A library that is excluded, unlisted or unreadable is a row saying so."""
+    known = {u for u, _d in (_library_pairs or [])}
+    refused = {u: 'Not in the library list. Select Refresh, then select the library again.'
+               for u in urls if u not in known}
+    _kept, excluded = app_data.split_excluded([u for u in urls if u in known], labels, settings)
+    refused.update({u: 'Excluded from matching in Settings > Tool Sync.' for u in excluded})
+    loaded = _preset_libraries([u for u in urls if u not in refused], labels, entry_row['ref'])
+    read = {lib['url'] for lib in loaded}
+    refused.update({u: 'The library could not be read. Select Refresh and try again.'
+                    for u in urls if u not in refused and u not in read})
+    rows, push_state = [], None
+    if loaded:
+        sources = app_data.push_sources([entry_row], False)
+        rows, push_state = app_data.push_plan(sources, loaded, method, settings, labels, None,
+                                              library.write_note,
+                                              {'prefs': app_data.match_prefs(settings), 'ctx': {}})
+    page, matched = app_data.preset_library_view(urls, refused, rows, push_state, labels, method)
+    return ({'rows': [{k: r[k] for k in ('library', 'title', 'status', 'text', 'notes')}
+                      for r in page]},
+            {'urls': urls, 'rows': page, 'matched': matched}, push_state)
+
+
+def _preset_libraries(urls, labels, op_id):
+    """_load_libraries for Save Preset, read once while the operation, the document and the
+    library selection stay the same: a re-preview reuses them; Refresh, another selection, Close
+    or any write reads them again. The apply re-reads each library before it writes it."""
+    key = (str(op_id), library.document_identity(), tuple(sorted(urls)))
+    held = _session.get('libraries')
+    if held is None or held['key'] != key:
+        held = _session['libraries'] = {'key': key, 'loaded': _load_libraries(urls, labels)[0]}
+    return held['loaded']
 
 
 _PLANNERS = {'pull': _plan_pull, 'push': _plan_push, 'audit': _plan_audit, 'clean': _plan_clean,
@@ -801,7 +844,11 @@ def _apply_dedupe(data, state, results):
 
 
 def _apply_preset(data, state, results):
+    """Save the preset to the document tool; with 'update_library', then write the matched
+    library tools, only after the document write is verified."""
     result = app_data.preset_check(data, state)
+    picks, skipped = (app_data.preset_library_writes(data, state) if data.get('update_library')
+                      else (None, []))
     apply_save = _engine(presets, 'apply_preset_save', 'Save Preset')
     op, row, tool_json = _preset_operation({'operation_ids': [state['op_id']]})
     target = f"Preset {result.get('name', '')} on {toolrecord.summarize(tool_json)['name']}"
@@ -816,6 +863,7 @@ def _apply_preset(data, state, results):
     except ValueError as refusal:
         results.append(app_data.result_line('preset', 'failed', app_data.sentence(refusal), None,
                                             target))
+        _libraries_not_updated(picks, state, results)
         return
     cam = _cam_or_refuse()
     _begin_write()
@@ -830,6 +878,24 @@ def _apply_preset(data, state, results):
         'Preset saved to the document tool.'
     results.append(app_data.result_line('preset', 'done' if ok else 'failed',
                                         _message(done if ok else '', why, detail), None, target))
+    if picks is None:
+        return
+    if not ok:
+        _libraries_not_updated(picks, state, results)
+        return
+    results += skipped
+    by_url, _documents, refused = app_data.push_writes(picks, state['push'])
+    results += refused
+    for url, writes in by_url.items():
+        results += _write_library(url, writes)
+
+
+def _libraries_not_updated(picks, state, results):
+    """A skipped line for every library of a Save and Update Library whose preset was not saved."""
+    for row in (state['library']['rows'] if picks is not None else ()):
+        results.append(app_data.result_line('library', 'skipped', 'Not updated: the preset was '
+                                            'not saved to the document tool.', None,
+                                            row['library']))
 
 
 def _apply_library_modes(data, state, results):
@@ -882,20 +948,24 @@ def _on_apply(data):
         f"  {r['status']}: {r['target'] or r['row']} - {r['message']}" for r in results),
         force_console=True)
     reply = {'ok': True, 'results': results, 'summary': summary}
-    if mode == 'preset' and any(r['status'] == 'done' for r in results):
+    if mode == 'preset' and not data.get('update_library') and \
+            any(r['row'] == 'preset' and r['status'] == 'done' for r in results):
         reply['next'] = {'mode': 'push', 'operation_ids': [state['op_id']]}
     return reply
 
 
 def _begin_write():
     """Drop the plan: its JSON is stale once anything is written. Each applier calls this right
-    before its first write, so a refusal before any write keeps the preview applicable."""
+    before its first write, so a refusal before any write keeps the preview applicable. Libraries
+    held for Save Preset are dropped too: the next preview reads them again."""
     _session['state'] = None
+    _session['libraries'] = None
 
 
 def _on_cancel(_data):
     """Close: hide the palette (it stays alive for the next open) and drop the plan."""
     _session['state'] = None
+    _session['libraries'] = None
     palette = ui.palettes.itemById(PALETTE_ID)
     if palette is not None:
         palette.isVisible = False

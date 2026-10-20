@@ -605,7 +605,7 @@ def test_the_page_copy_uses_fusion_wording():
     for retired in (r'>Pull<', r'>Push<', r'Audit RPM', r'>Sync<', r"'Sync'", r'stick-out',
                     r'RPM limit', r'Push to libraries'):
         assert not re.search(retired, shown), retired
-    assert "'Save Preset' : 'Update Preset'" in script     # buttons in Title Case
+    assert "'Save and Update Library'" in script and '>Save to Document Only<' in markup
     assert all(ord(c) < 128 for c in _page())
 
 
@@ -814,13 +814,19 @@ class TestPreset:
         assert app_data.preset_field('tool_mystery', True) == ('Cutting value', '')
         assert "no label for the field 'tool_mystery'" in capsys.readouterr().out
 
-    def test_an_update_shows_the_engines_labels_for_changed_keys_only(self):
+    def test_an_update_shows_every_field_flagged_with_whether_it_changes(self):
         _result, view = self._view('update', values={'tool_spindleSpeed': 8000.0})
         assert (view['mode'], view['target'], view['can_save']) == ('update', 'Slotting', True)
-        assert (view['diff'][0]['label'], view['diff'][0]['before'], view['diff'][0]['after']) == \
-            ('Spindle speed', '9167 rpm', '8000 rpm')
-        keys = [d['key'] for d in view['diff']]
-        assert 'v_f' not in keys and all(d['label'] for d in view['diff'])   # v_f is unchanged
+        assert view['diff'][0] == {'key': 'n', 'label': 'Spindle speed', 'before': '9167 rpm',
+                                   'after': '8000 rpm', 'changed': True}
+        flags = {d['key']: d['changed'] for d in view['diff']}
+        assert flags['v_f'] is False and all(d['label'] for d in view['diff'])
+        assert view['compared'] == 'Slotting'
+        _result, new = self._view('new', values={'tool_spindleSpeed': 8000.0}, new_name='Fin')
+        assert new['compared'] == 'Slotting'
+        _result, bare = self._view('new', preset='', values={'tool_spindleSpeed': 8000.0},
+                                   new_name='Fin')
+        assert bare['compared'] == ''
         assert view['operation']['machine'] == 'Datron M8Cube' and view['existing'] == ['Slotting']
         assert json.loads(json.dumps(view)) == view
 
@@ -899,3 +905,167 @@ def test_the_setup_sheet_renderer_draws_a_synced_tool():
                                  [(0, _lib_tool())], 'product_id', thumbs)
     assert thumbs.svgs[rows[0]['left']['svg']].lstrip().startswith('<svg')
     assert thumbs.svgs[rows[0]['candidates'][0]['svg']].lstrip().startswith('<svg')
+
+
+# ---------------------------------------------------------------------------------------------
+# The page script itself, run in Node.js on a minimal DOM: Save Preset's buttons, libraries, fields
+# ---------------------------------------------------------------------------------------------
+_PAGE_HARNESS = r"""
+const fs = require('fs'), vm = require('vm');
+const [pagePath, scenarioPath] = process.argv.slice(2);
+const html = fs.readFileSync(pagePath, 'utf8');
+const [markup, rest] = html.split('<script>');
+const script = rest.split('</script>')[0];
+const scenario = JSON.parse(fs.readFileSync(scenarioPath, 'utf8'));
+class Txt { constructor(t) { this.text = String(t); this.parentNode = null; } get textContent() { return this.text; } }
+class El {
+  constructor(tag) {
+    this.tagName = tag.toUpperCase(); this.children = []; this.attrs = {}; this.listeners = {}; this.text = '';
+    this.className = ''; this.style = {}; this.dataset = {}; this.parentNode = null; this.disabled = false;
+    this.checked = false; this.value = '';
+  }
+  get classList() {
+    const el = this, set = () => new Set(el.className.split(/\s+/).filter(Boolean)), put = s => { el.className = [...s].join(' '); };
+    return {add: (...c) => { const s = set(); c.forEach(x => s.add(x)); put(s); },
+      remove: (...c) => { const s = set(); c.forEach(x => s.delete(x)); put(s); },
+      contains: c => set().has(c),
+      toggle: (c, on) => { const s = set(), want = on === undefined ? !s.has(c) : !!on; if (want) s.add(c); else s.delete(c); put(s); return want; }};
+  }
+  appendChild(k) { if (k.parentNode) k.parentNode.removeChild(k); k.parentNode = this; this.children.push(k); return k; }
+  removeChild(k) { this.children.splice(this.children.indexOf(k), 1); k.parentNode = null; return k; }
+  get firstChild() { return this.children[0] || null; }
+  set textContent(t) { this.children = []; this.text = String(t); }
+  get textContent() { return this.text + this.children.map(c => c.textContent).join(''); }
+  set innerHTML(_t) { this.children = []; this.text = ''; }
+  setAttribute(k, v) { this.attrs[k] = String(v); if (k === 'id') this.id = String(v); }
+  addEventListener(t, f) { (this.listeners[t] = this.listeners[t] || []).push(f); }
+  fire(t) { (this.listeners[t] || []).forEach(f => f({target: this})); }
+  scrollIntoView() {}
+  all(pred, out = []) { if (pred(this)) out.push(this); this.children.forEach(c => c instanceof El && c.all(pred, out)); return out; }
+}
+const body = new El('body');
+for (const m of markup.matchAll(/<(\w+)([^>]*)>/g)) {
+  const id = /\sid="([^"]+)"/.exec(m[2]);
+  if (!id) continue;
+  const el = body.appendChild(new El(m[1]));
+  el.id = id[1];
+  const cls = /\sclass="([^"]*)"/.exec(m[2]);
+  el.className = cls ? cls[1] : '';
+  el.text = markup.slice(m.index + m[0].length).split('<')[0].trim();
+}
+const sent = [];
+const ctx = {
+  document: {createElement: t => new El(t), createTextNode: t => new Txt(t), querySelectorAll: () => [],
+    getElementById: id => body.all(e => e.id === id)[0] || null},
+  localStorage: {getItem: () => null, setItem: () => {}},
+  setTimeout: () => 0, clearTimeout: () => {}, console: console,
+  __scenario: scenario, __sent: sent, __immediate: setImmediate,
+  __done: o => { process.stdout.write(JSON.stringify(o)); },
+};
+ctx.window = ctx;
+ctx.adsk = {fusionSendData: (action, text) => {
+  const req = JSON.parse(text);
+  sent.push([action, req]);
+  return Promise.resolve(JSON.stringify(Object.assign({}, scenario.replies[action].shift(), {rid: req.rid})));
+}};
+vm.createContext(ctx);
+vm.runInContext(script + `
+;(async () => {
+  const settle = async () => { for (let i = 0; i < 30; i++) await new Promise(r => __immediate(r)); };
+  const button = id => { const b = $(id); return {text: b.textContent, hidden: b.classList.contains('hidden'),
+    default: b.classList.contains('default'), disabled: b.disabled}; };
+  const rows = () => $('preset').all(e => e.tagName === 'TR').slice(1).map(tr => [tr.children[0].textContent, tr.classList.contains('muted')]);
+  await settle();
+  const out = {plan: __sent.find(s => s[0] === 'plan')[1], apply: button('btn-apply'), saveDoc: button('btn-save-doc'), rows: rows(),
+    text: $('preset').textContent};
+  out.toggle = $('btn-preset-fields').textContent;
+  $('btn-preset-fields').fire('click');
+  out.allRows = rows();
+  out.toggleBack = $('btn-preset-fields').textContent;
+  $(__scenario.click).fire('click');
+  await settle();
+  out.applied = __sent.find(s => s[0] === 'apply')[1];
+  out.next = button('btn-push-next');
+  __done(out);
+})().catch(e => __done({error: String((e && e.stack) || e)}));
+`, ctx);
+"""
+
+
+def _run_page(tmp_path, scenario):
+    """The page script's observations ({'plan', 'apply', 'saveDoc', 'rows', ...}) for a scenario
+    of canned replies; skipped where Node.js is not installed."""
+    import shutil
+    import subprocess
+    node = shutil.which('node')
+    if node is None:
+        pytest.skip('Node.js is not installed, so the page script is not run.')
+    harness, data = tmp_path / 'harness.js', tmp_path / 'scenario.json'
+    harness.write_text(_PAGE_HARNESS, encoding='utf-8')
+    data.write_text(json.dumps(scenario), encoding='utf-8')
+    run = subprocess.run([node, str(harness), str(_PAGE), str(data)], capture_output=True,
+                         text=True, timeout=60)
+    assert run.returncode == 0, run.stderr
+    observed = json.loads(run.stdout)
+    assert 'error' not in observed, observed.get('error')
+    return observed
+
+
+class TestSavePresetPage:
+    PAIRS = TestDialogRoute.PAIRS
+    OP = _op('1', 'Face', tool(), machine=DATRON)
+
+    def _scenario(self, click):
+        facts_out = app_data.document_facts([self.OP], ['1'], [{'id': 's1', 'name': 'Setup1',
+                                                                 'machine': DATRON}])
+        suggestions = app_data.machine_suggestions([self.OP], self.PAIRS, {})
+        tree = app_data.library_tree(self.PAIRS, {})
+        preselect = {'mode': 'preset', 'scope': 'selected', 'operation_ids': ['1'],
+                     'source': 'context_menu'}
+        init = {'ok': True, 'document': {'name': 'Doc', 'has_cam': True}, 'facts': facts_out,
+                'suggestions': suggestions,
+                'libraries': {'tree': tree, 'count': len(self.PAIRS), 'notes': []},
+                'settings': {'method': 'auto', 'methods': [{'key': 'auto', 'label': 'Automatic'}],
+                             'groups': [], 'default_groups': sync.DEFAULT_GROUPS, 'columns': []},
+                'dialog_buttons': [], 'engine': [], 'preselect': preselect,
+                'route': app_data.dialog_route(preselect, facts_out, suggestions, tree)}
+        result = presets.plan_preset_save(tool(), 'Slotting', {'tool_spindleSpeed': 8000.0}, {})
+        view = app_data.preset_view(result, self.OP, tool(), None, 'update')
+        view['library'] = {'rows': [{'library': 'hub/P3D/Datron/Fraisa.hub', 'title': '6mm 3FL',
+                                     'status': 'update', 'text': 'Presets: 1 change.',
+                                     'notes': []}]}
+        plan_reply = {'ok': True, 'plan_id': 1, 'mode': 'preset', 'rows': [], 'notes': [],
+                      'preset': view, 'svgs': {}}
+        apply_reply = {'ok': True, 'summary': '1 updated',
+                       'results': [app_data.result_line('preset', 'done', 'Preset updated.')]}
+        if click == 'btn-save-doc':
+            apply_reply['next'] = {'mode': 'push', 'operation_ids': ['1']}
+        return view, {'click': click, 'replies': {'init': [init], 'plan': [plan_reply],
+                                                  'apply': [apply_reply]}}
+
+    @pytest.mark.parametrize('click, one_shot', [('btn-apply', True), ('btn-save-doc', False)])
+    def test_save_and_update_library_is_the_default_beside_save_to_document_only(
+            self, tmp_path, click, one_shot):
+        view, scenario = self._scenario(click)
+        seen = _run_page(tmp_path, scenario)
+        assert sorted(seen['plan']['libraries']) == ['hub://P3D/Datron/Drills.hub',
+                                                     'hub://P3D/Datron/Fraisa.hub']
+        assert seen['apply'] == {'text': 'Save and Update Library', 'hidden': False,
+                                 'default': True, 'disabled': False}
+        assert seen['saveDoc'] == {'text': 'Save to Document Only', 'hidden': False,
+                                   'default': False, 'disabled': False}
+        assert '6mm 3FL hub/P3D/Datron/Fraisa.hub: Presets: 1 change.' in seen['text']
+        applied = seen['applied']
+        assert (applied['update_library'], applied['action']) == (one_shot, 'update')
+        assert sorted(applied['libraries']) == (sorted(seen['plan']['libraries']) if one_shot
+                                                else [])
+        assert seen['next']['hidden'] is one_shot
+
+    def test_the_differences_list_the_changed_fields_until_all_fields_is_selected(self, tmp_path):
+        view, scenario = self._scenario('btn-apply')
+        seen = _run_page(tmp_path, scenario)
+        changed = [d['label'] for d in view['diff'] if d['changed']]
+        assert 0 < len(changed) < len(view['diff'])
+        assert seen['rows'] == [[label, False] for label in changed]
+        assert (seen['toggle'], seen['toggleBack']) == ('All Fields', 'Differences Only')
+        assert seen['allRows'] == [[d['label'], not d['changed']] for d in view['diff']]

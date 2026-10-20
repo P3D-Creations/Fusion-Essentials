@@ -22,6 +22,9 @@ entry.py reads Fusion (operations, libraries, settings) and writes it; this modu
     clean_view / clean_writes, dedupe_view / dedupe_decisions, preset_view / preset_check
                         the document-library views (Clean Unused Tools, Deduplicate Tools, Save
                         Preset) around the document_tools / presets engine rows
+    preset_library_view / preset_library_writes
+                        Save and Update Library: the push plan of the saved tool, one row per
+                        library, and the push_writes payload for the matched library tools
 Values reach the page already formatted (fmt), so the page never re-derives a number. A card's
 'svg' is a key into the reply's 'svgs' map (Thumbs), so a drawing crosses to the page once.
 """
@@ -1618,8 +1621,10 @@ def preset_view(result, op_row, tool_json, svg_fn=None, requested=None):
     whose name the engine resolves to an existing preset is a collision, never an overwrite.
     {'operation': {'id', 'name', 'setup', 'machine', 'preset'}, 'tool': card, 'unit': 'mm'|'in',
      'existing': [preset names], 'mode': requested, 'target': the preset name, 'unchanged',
-     'collision', 'error', 'notes', 'diff': [{'key', 'label', 'before', 'after'}] (changed keys
-     only, formatted by the engine), 'can_update', 'can_save', 'note'}
+     'collision', 'error', 'notes', 'diff': [{'key', 'label', 'before', 'after', 'changed'}]
+     (every labelled key, formatted by the engine), 'compared': the preset the diff's 'before'
+     column is ('' for none), 'can_update', 'can_save', 'note', 'library': None}
+    'library' is filled by the caller (preset_library_view) when the preset can be saved.
     """
     result = result or {}
     mode = result.get('mode')
@@ -1634,8 +1639,10 @@ def preset_view(result, op_row, tool_json, svg_fn=None, requested=None):
     unchanged = mode == 'update' and bool(result.get('unchanged'))
     diff = [{'key': str(d.get('key', '')), 'label': str(d.get('label') or d.get('key', '')),
              'before': str(d.get('before_text', fmt(d.get('before')))),
-             'after': str(d.get('after_text', fmt(d.get('after'))))}
-            for d in result.get('diff') or () if d.get('changed')]
+             'after': str(d.get('after_text', fmt(d.get('after')))),
+             'changed': bool(d.get('changed'))}
+            for d in result.get('diff') or ()]
+    compared = result.get('target') if mode == 'update' else result.get('base')
     notes = [sentence(n) for n in result.get('notes') or ()]
     if error:
         can_save, note = False, error
@@ -1655,7 +1662,79 @@ def preset_view(result, op_row, tool_json, svg_fn=None, requested=None):
             'unit': 'in' if inch else 'mm', 'existing': tool_summary['presets'],
             'mode': requested, 'target': name, 'unchanged': unchanged, 'collision': collision,
             'error': error, 'notes': notes, 'diff': diff,
-            'can_update': bool(op_row.get('preset')), 'can_save': can_save, 'note': note}
+            'compared': _one_space((compared or {}).get('name')),
+            'can_update': bool(op_row.get('preset')), 'can_save': can_save, 'note': note,
+            'library': None}
+
+
+#: The groups Save and Update Library copies into a library tool: the presets, nothing else.
+PRESET_PUSH_GROUPS = ('presets',)
+
+
+def preset_library_view(urls, refused, push_rows, push_state, labels, method):
+    """(rows, matched) for Save Preset's Library tools group: one row per selected library, in order.
+
+    refused: {url: why} for the libraries not matched (excluded, unreadable, not listed);
+    push_rows / push_state: push_plan of the ONE tool as the preset save leaves it.
+    row: {'url', 'library', 'title', 'status': 'update'|'skip', 'text', 'notes'}; matched:
+    {url: candidate ref} of the library tool each 'update' row writes (PRESET_PUSH_GROUPS only).
+    """
+    held = ((push_state or {}).get('rows') or {}).get('s0') or {'candidates': []}
+    cards = push_rows[0]['candidates'] if push_rows else []
+    rows, matched = [], {}
+    for url in urls:
+        row = {'url': url, 'library': library_label(labels, url), 'title': '', 'status': 'skip',
+               'text': refused.get(url, ''), 'notes': []}
+        rows.append(row)
+        if url in refused:
+            continue
+        here = [c for c in cards if held['candidates'][int(c['ref'])]['url'] == url]
+        picked = [c for c in here if c['enabled']]
+        if not picked:
+            if len(here) > 1:
+                row['text'] = ('Multiple matches, none selected automatically. Select one in '
+                               'Update Library.')
+            elif here:
+                row.update(title=here[0]['title'], text='One match, not selected automatically. '
+                                                        'Select it in Update Library.')
+            else:
+                by = '' if method == 'auto' else f' by {matching.METHOD_LABELS.get(method, method)}'
+                row['text'] = f'No tool in this library matches{by}.'
+            continue
+        card = picked[0]
+        row.update(title=card['title'], notes=list(card['notes']))
+        if 'presets' in card['refused']:
+            row['text'] = card['refused']['presets']
+            continue
+        count = sum(1 for c in card['changes'] if c['group'] in PRESET_PUSH_GROUPS)
+        clamps = card['clamps']['with_presets']
+        if not count and not clamps:
+            row['text'] = 'No differences in the presets.'
+            continue
+        text = f"Presets: {plural(count, 'change')}."
+        if clamps:
+            text += f" Spindle speed limited to {card['cap']:.0f} rpm."
+        row.update(status='update', text=text)
+        matched[url] = card['ref']
+    return rows, matched
+
+
+def preset_library_writes(payload, held):
+    """(push_writes payload for the matched library tools, a skipped line for every other
+    library) for Save and Update Library; refuses when the page's libraries are not the ones the
+    preview matched. held: the preset plan state, its 'library' {'urls', 'rows', 'matched'}."""
+    lib = held.get('library')
+    if lib is None:
+        raise PageError('The preview has no library tools. Select Preview again.')
+    if sorted(str(u) for u in payload.get('libraries') or ()) != sorted(lib['urls']):
+        raise PageError('The selected libraries changed since the preview. Select Preview again.')
+    if not lib['urls']:
+        raise PageError('Select at least one library to update.')
+    skipped = [result_line('library', 'skipped', r['text'], None, r['library'])
+               for r in lib['rows'] if r['url'] not in lib['matched']]
+    picks = [{'ref': ref, 'enabled': True, 'groups': list(PRESET_PUSH_GROUPS)}
+             for ref in lib['matched'].values()]
+    return {'rows': [{'id': 's0', 'update_document': False, 'candidates': picks}]}, skipped
 
 
 def preset_request(data, op_row):

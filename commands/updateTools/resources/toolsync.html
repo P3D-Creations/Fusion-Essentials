@@ -14,13 +14,21 @@
     adsk.fusionSendData('plan',      {rid, mode, ...})
         pull / push / audit: {scope, operation_ids, setups, machines, method, library | libraries, push_values}
         clean / dedupe:      {}            (the document tool library)
-        preset:              {operation_ids: [id], preset_action: 'update'|'new', new_name}
+        preset:              {operation_ids: [id], preset_action: 'update'|'new', new_name, method, libraries: [url]}
+                             The reply's preset.diff lists every field ({key, label, before, after, changed}),
+                             compared with preset.compared; preset.library is {rows: [{library, title,
+                             status: 'update'|'skip', text, notes}]} for the libraries, or null when the
+                             preset cannot be saved yet.
     adsk.fusionSendData('apply',     {rid, plan_id, ...})
         pull: {replace_in, rows: [{id, chosen, groups, presets_from: 'copy'|'master'}]}
         push: {rows: [{id, update_document, candidates}]}
         audit / clean: {rows: [{id, enabled}]}
         dedupe: {rows: [{id, action: 'merge'|'renumber'|'skip', keep: guid, renumber: {guid: number}}]}
-        preset: {action: 'update'|'new', name}
+        preset: {action: 'update'|'new', name, update_library: bool, libraries: [url]}
+                Save and Update Library (update_library true): the document tool first; the matched
+                library tools (Presets only) only after that write is verified. libraries must be
+                the ones the preview matched. Results: one line for the document tool (row
+                'preset') and one per library (row 's0' when written, 'library' when skipped).
     adsk.fusionSendData('cancel',    {rid})
   Python answers once, through returnData (the promise fusionSendData returns). A reply that
   arrives after the wait has run out is still read: a late Apply reply shows its results.
@@ -28,7 +36,8 @@
   Python may also push sendInfoToHTML('preselect', json) - the page then re-reads 'init'.
   'init' carries 'route' (app_data.dialog_route): an operation-dialog button or right-click entry
   that opens straight into Update Tool from Library (the pull review) or Save Preset.
-  A preset apply that succeeded replies 'next': {mode: 'push', operation_ids}, for Update Library Tools.
+  A Save to Document Only apply that saved the preset replies 'next': {mode: 'push', operation_ids},
+  for Update Library Tools; Save and Update Library replies no 'next'.
   Tabs and modes: Update from Library = pull, Update Library = push, Limit Spindle Speed = audit.
 -->
 <style>
@@ -259,6 +268,7 @@ table.picker .thumb.small svg { max-height: 26px; }
 <div id="bar">
   <button id="btn-plan" class="default">Preview</button>
   <button id="btn-apply" class="default hidden">Apply</button>
+  <button id="btn-save-doc" class="hidden" title="Save the preset to the document tool only. Update Library Tools then updates the libraries.">Save to Document Only</button>
   <button id="btn-push-next" class="hidden" title="Continue to Update Library for this tool, with the preset already saved.">Update Library Tools</button>
   <span id="msg"></span>
   <button id="btn-close">Close</button>
@@ -301,7 +311,7 @@ const S = {
   libsTouched: {pull: false, push: false}, // the user changed the selection: stop following suggestions
   suggestSig: null,
   remembered: {},               // {machine_key: library url}: the default library per machine
-  preset: {opId: null, action: null, name: '', view: null, next: null},
+  preset: {opId: null, action: null, name: '', view: null, next: null, planLibs: null, allFields: false},
 };
 
 // ------------------------------------------------------------------------------------------------
@@ -486,7 +496,9 @@ function applyRoute(route) {
   S.plan = null; S.results = null;
   if (route.mode === 'preset') {
     S.view = 'preset';
-    S.preset = {opId: route.operation_ids.length === 1 ? route.operation_ids[0] : null, action: null, name: '', view: null, next: null};
+    S.preset = {opId: route.operation_ids.length === 1 ? route.operation_ids[0] : null, action: null, name: '', view: null, next: null,
+      planLibs: null, allFields: false};
+    presetDefaultLibraries();
     renderAll();
     if (route.note) setMsg(route.note, 'bad');
     if (route.auto_plan) runPresetPlan();
@@ -704,7 +716,9 @@ function matches(node, q) {
   if (node.kind === 'library') return (node.name + ' ' + node.path).toLowerCase().includes(q);
   return node.name.toLowerCase().includes(q) || node.children.some(c => matches(c, q));
 }
-function pickedSet() { return S.mode === 'push' ? S.pushLibraries : S.auditLibraries; }
+// The tree's mode: Save Preset picks libraries as Update Library does, into the same set.
+function libMode() { return S.view === 'preset' ? 'push' : S.mode; }
+function pickedSet() { return libMode() === 'push' ? S.pushLibraries : S.auditLibraries; }
 
 function openPathTo(url) {
   const walk = (n, path) => {
@@ -766,7 +780,7 @@ function applySuggestion(s) {
 
 // Follow the scope's suggestion until the user changes the selection in this mode.
 function syncSuggestion(force) {
-  if (!S.init || !(S.mode === 'pull' || S.mode === 'push')) return;
+  if (!S.init || S.view === 'preset' || !(S.mode === 'pull' || S.mode === 'push')) return;
   const s = scopeSuggestion();
   const sig = s ? s.sig : S.mode + '|';
   if (!force && sig === S.suggestSig) return;
@@ -791,6 +805,7 @@ function renderSuggestion() {
 }
 
 function renderLibs() {
+  if (S.view === 'preset') { renderPresetLibs(); return; }
   if (!S.init || !MODE_INFO[S.mode].libs) return;
   const one = S.mode === 'pull';
   $('libs-title').textContent = one ? 'Library' : 'Libraries';
@@ -816,18 +831,26 @@ function libPath(url) {
   return hit ? hit.path : url;
 }
 
-function touchLibs() { if (S.mode in S.libsTouched) S.libsTouched[S.mode] = true; }
+function touchLibs() { const m = libMode(); if (m in S.libsTouched) S.libsTouched[m] = true; }
+// After the user changes the library selection: redraw, and in Save Preset match again.
+function libsChanged() {
+  if (S.view !== 'preset') { renderLibs(); renderChooseState(); return; }
+  renderPresetLibs(); renderBar();
+  clearTimeout(presetTimer);
+  presetTimer = setTimeout(runPresetPlan, 400);
+}
 
 function renderNode(node, q, root, suggested) {
   if (!matches(node, q)) return null;
+  const mode = libMode();
   if (node.kind === 'library') {
     // Limit Spindle Speed does not match tools, so an excluded library stays selectable there.
-    const off = !!node.excluded && S.mode !== 'audit';
-    const input = S.mode !== 'pull'
+    const off = !!node.excluded && mode !== 'audit';
+    const input = mode !== 'pull'
       ? h('input', {type: 'checkbox', checked: pickedSet().has(node.url), disabled: off, onchange: e => {
-          touchLibs(); if (e.target.checked) pickedSet().add(node.url); else pickedSet().delete(node.url); renderLibs(); renderChooseState(); }})
-      : h('input', {type: 'radio', name: 'pull-lib', checked: S.pullLibrary === node.url, disabled: off, onchange: () => { touchLibs(); S.pullLibrary = node.url; renderLibs(); renderChooseState(); }});
-    const on = S.mode === 'pull' ? S.pullLibrary === node.url : pickedSet().has(node.url);
+          touchLibs(); if (e.target.checked) pickedSet().add(node.url); else pickedSet().delete(node.url); libsChanged(); }})
+      : h('input', {type: 'radio', name: 'pull-lib', checked: S.pullLibrary === node.url, disabled: off, onchange: () => { touchLibs(); S.pullLibrary = node.url; libsChanged(); }});
+    const on = mode === 'pull' ? S.pullLibrary === node.url : pickedSet().has(node.url);
     return h('div', {class: 'tnode'}, h('label', {class: 'trow' + (on ? ' on' : '') + (off ? ' dis' : ''), title: node.path},
       h('span', {class: 'caret'}), input, h('span', {text: node.name}),
       node.excluded ? h('span', {class: 'marker', title: EXCLUDED_TIP, text: 'Excluded'}) : null,
@@ -839,12 +862,12 @@ function renderNode(node, q, root, suggested) {
   const row = h('div', {class: 'trow'},
     h('button', {type: 'button', class: 'caret', text: open ? '\u25BE' : '\u25B8', 'aria-label': open ? 'Collapse' : 'Expand',
       'aria-expanded': open ? 'true' : 'false', onclick: () => toggleOpen(node.id)}));
-  const usable = S.mode === 'audit' ? libs : usableLibs(node);
-  if (S.mode !== 'pull' && usable.length) {
+  const usable = mode === 'audit' ? libs : usableLibs(node);
+  if (mode !== 'pull' && usable.length) {
     const set = pickedSet();
     const n = usable.filter(l => set.has(l.url)).length;
     const box = h('input', {type: 'checkbox', checked: n === usable.length, title: 'Select every library in this folder.', onchange: e => {
-      touchLibs(); usable.forEach(l => e.target.checked ? set.add(l.url) : set.delete(l.url)); renderLibs(); renderChooseState(); }});
+      touchLibs(); usable.forEach(l => e.target.checked ? set.add(l.url) : set.delete(l.url)); libsChanged(); }});
     box.indeterminate = n > 0 && n < usable.length;
     row.appendChild(box);
   }
@@ -1390,7 +1413,7 @@ let presetTimer = null;
 async function runPresetPlan() {
   const P = S.preset;
   if (!P.opId) { setMsg('Select one operation to save a preset from.', 'bad'); return; }
-  const req = {mode: 'preset', operation_ids: [P.opId]};
+  const req = {mode: 'preset', operation_ids: [P.opId], method: S.method, libraries: [...S.pushLibraries]};
   if (P.action) req.preset_action = P.action;
   if (P.action === 'new') req.new_name = P.name;
   setBusy(true, 'Reading the operation...');
@@ -1398,6 +1421,7 @@ async function runPresetPlan() {
   setBusy(false);
   if (!r.ok) { setMsg(r.error, 'bad'); return; }
   S.plan = r; S.results = null; P.view = r.preset; P.next = null; S.svgs = r.svgs || {};
+  P.planLibs = req.libraries;
   if (!P.action) P.action = r.preset.mode;
   renderPreset(); renderBar();
   setMsg(r.preset.note || '', (r.preset.error || r.preset.collision) ? 'bad' : '');
@@ -1447,18 +1471,89 @@ function renderPreset() {
     h('span', {text: 'Save as new preset'})), nameBox));
   opts.appendChild(h('div', {id: 'preset-hint', class: 'lines'}));
   sec.appendChild(h('div', {class: 'group', style: 'margin-top:10px'}, h('div', {class: 'group-head'}, h('span', {text: 'Preset'})), opts));
-  const diffBox = h('div', {class: 'group-body'});
-  if (v.mode === 'update' && v.unchanged) diffBox.appendChild(h('div', {class: 'muted', text: v.note}));
-  else if (!v.diff.length) diffBox.appendChild(h('div', {class: 'muted', text: v.mode === 'new' && !v.target ? 'Enter a name to see the values.' : 'No differences.'}));
-  else {
-    const update = v.mode === 'update';
-    diffBox.appendChild(h('table', {class: 'changes diff'},
-      h('tr', {}, h('th', {text: 'Field'}), update ? h('th', {text: 'Preset ' + v.target}) : null, h('th', {text: 'Operation'})),
-      v.diff.map(x => h('tr', {}, h('td', {text: x.label}), update ? h('td', {class: 'before', text: x.before}) : null, h('td', {text: x.after})))));
-  }
-  sec.appendChild(h('div', {class: 'group', style: 'margin-top:10px'}, h('div', {class: 'group-head'}, h('span', {text: 'Differences'})), diffBox));
+  sec.appendChild(presetDiffGroup(v));
+  sec.appendChild(h('div', {class: 'group', style: 'margin-top:10px'},
+    h('div', {class: 'group-head'}, h('span', {text: 'Libraries'}), h('span', {class: 'muted', text: 'Select one or more'})),
+    h('div', {class: 'group-body'},
+      h('input', {type: 'search', placeholder: 'Search', 'aria-label': 'Search libraries', value: S.libFilter, style: 'width:100%;margin-bottom:4px',
+        oninput: e => { S.libFilter = e.target.value; renderPresetLibs(); }}),
+      h('div', {id: 'preset-libs-suggest', class: 'lines muted'}),
+      h('div', {id: 'preset-lib-tree', class: 'list tree'}),
+      h('div', {id: 'preset-libs-picked', class: 'muted line'}))));
+  sec.appendChild(h('div', {class: 'group', style: 'margin-top:10px'},
+    h('div', {class: 'group-head'}, h('span', {text: 'Library tools'}), h('span', {class: 'muted', text: 'Presets copied by Save and Update Library'})),
+    presetLibraryTools(v)));
   if (S.results) sec.appendChild(outcomeLines(S.results.results) || h('span'));
   renderPresetHint();
+  renderPresetLibs();
+}
+
+// The preset's fields: the ones that change, or every field when All Fields is selected.
+function presetDiffGroup(v) {
+  const P = S.preset;
+  const changed = v.diff.filter(x => x.changed);
+  const box = h('div', {class: 'group-body'});
+  const head = h('div', {class: 'group-head'}, h('span', {text: 'Differences'}));
+  if (changed.length < v.diff.length) {
+    head.appendChild(h('button', {class: 'link', id: 'btn-preset-fields', text: P.allFields ? 'Differences Only' : 'All Fields',
+      title: P.allFields ? 'Show only the fields that change.' : 'Show every field of the preset.',
+      onclick: () => { P.allFields = !P.allFields; renderPreset(); }}));
+  }
+  const shown = P.allFields ? v.diff : changed;
+  if (v.mode === 'update' && v.unchanged && !P.allFields) box.appendChild(h('div', {class: 'muted', text: v.note}));
+  else if (!shown.length) box.appendChild(h('div', {class: 'muted', text: v.mode === 'new' && !v.target ? 'Enter a name to see the values.' : 'No differences.'}));
+  else {
+    box.appendChild(h('table', {class: 'changes diff'},
+      h('tr', {}, h('th', {text: 'Field'}), v.compared ? h('th', {text: 'Preset ' + v.compared}) : null, h('th', {text: 'Operation'})),
+      shown.map(x => h('tr', {class: x.changed ? null : 'muted'}, h('td', {text: x.label}),
+        v.compared ? h('td', {class: 'before', text: x.before}) : null, h('td', {text: x.after})))));
+  }
+  return h('div', {class: 'group', style: 'margin-top:10px'}, head, box);
+}
+
+// The library tool each selected library updates, or why it updates none: one line each.
+function presetLibraryTools(v) {
+  const box = h('div', {class: 'group-body lines'});
+  if (!S.pushLibraries.size) box.appendChild(h('div', {class: 'muted', text: 'No library selected.'}));
+  else if (!v.library) box.appendChild(h('div', {class: 'muted', text: 'Library tools are matched when the preset can be saved.'}));
+  else if (!presetLibsCurrent()) box.appendChild(h('div', {class: 'muted', text: 'Matching the selected libraries...'}));
+  else v.library.rows.forEach(r => box.appendChild(h('div', {class: 'line'},
+    r.title ? h('span', {class: 'title', text: r.title + ' '}) : null,
+    h('span', {class: 'muted', text: r.library + ': '}),
+    h('span', {class: r.status === 'update' ? '' : 'warn', text: r.text}),
+    (r.notes || []).map(n => h('div', {class: 'muted small', text: n})))));
+  return box;
+}
+
+// The libraries Save Preset selects first: the user's earlier choice, else the operation's machine folder.
+function presetDefaultLibraries() {
+  if (S.libsTouched.push && S.pushLibraries.size) return;
+  const op = S.init && S.init.facts.operations.find(o => o.id === S.preset.opId);
+  const s = op && (S.init.suggestions || {})[op.machine_key];
+  const found = s ? suggestedFolders(s.folders.map(f => f.id)) : [];
+  S.pushLibraries = new Set(found.flatMap(f => usableLibs(f.node)).map(l => l.url));
+  found.forEach(f => f.path.forEach(id => S.open.add(id)));
+}
+
+function renderPresetLibs() {
+  const tree = $('preset-lib-tree');
+  if (!tree || !S.init) return;
+  clear(tree);
+  const op = S.init.facts.operations.find(o => o.id === S.preset.opId);
+  const s = op && (S.init.suggestions || {})[op.machine_key];
+  const suggest = clear($('preset-libs-suggest'));
+  if (s) suggest.appendChild(h('div', {text: s.text}));
+  const q = S.libFilter.trim().toLowerCase();
+  const suggested = new Set(s ? s.folders.map(f => f.id) : []);
+  S.init.libraries.tree.forEach(n => { const el = renderNode(n, q, true, suggested); if (el) tree.appendChild(el); });
+  if (!S.init.libraries.tree.length) tree.appendChild(h('div', {class: 'op muted', text: 'No Tool Libraries were found.'}));
+  $('preset-libs-picked').textContent = S.pushLibraries.size + ' of ' + plural(S.init.libraries.count, 'library', 'libraries') + ' selected.';
+}
+
+// True when the preview matched exactly the libraries selected now.
+function presetLibsCurrent() {
+  const planned = S.preset.planLibs || [];
+  return planned.length === S.pushLibraries.size && planned.every(u => S.pushLibraries.has(u));
 }
 
 function renderPresetHint() {
@@ -1483,17 +1578,24 @@ function presetReady() {
   return v.can_save;
 }
 
-async function runPresetApply() {
+// Save and Update Library also needs the preview's library tools for the libraries selected now.
+function presetLibraryReady() {
+  const v = S.preset.view;
+  return presetReady() && !!v.library && S.pushLibraries.size > 0 && presetLibsCurrent();
+}
+
+async function runPresetApply(updateLibrary) {
   const P = S.preset;
-  if (!presetReady()) return;
-  setBusy(true, 'Saving the preset...');
-  const r = await call('apply', {plan_id: S.plan.plan_id, action: P.action, name: P.name.trim()});
+  if (!(updateLibrary ? presetLibraryReady() : presetReady())) return;
+  setBusy(true, updateLibrary ? 'Saving the preset and updating the libraries...' : 'Saving the preset...');
+  const r = await call('apply', {plan_id: S.plan.plan_id, action: P.action, name: P.name.trim(),
+    update_library: !!updateLibrary, libraries: updateLibrary ? P.planLibs : []});
   setBusy(false);
   if (!r.ok) { setMsg(r.error, 'bad'); return; }
   S.results = r; P.next = r.next || null;
   renderPreset(); renderBar();
   const failed = r.results.some(x => x.status === 'failed');
-  setMsg(failed ? (r.summary + '.') : 'Preset saved to the document tool.', failed ? 'bad' : 'ok');
+  setMsg(failed || updateLibrary ? (r.summary + '.') : 'Preset saved to the document tool.', failed ? 'bad' : 'ok');
 }
 
 // Update Library Tools: the Update Library preview for this tool, its preset already saved to the document tool.
@@ -1519,14 +1621,19 @@ function renderBar() {
   $('btn-plan').classList.toggle('hidden', !preset && !!p && S.chooseCollapsed && !S.results);
   apply.classList.toggle('hidden', preset ? !S.preset.view : (!p || !!S.results));
   $('btn-push-next').classList.toggle('hidden', !(preset && S.preset.next));
+  $('btn-save-doc').classList.toggle('hidden', !(preset && S.preset.view));
   // One default button: Apply while it is shown, otherwise Preview.
   const applyShown = !apply.classList.contains('hidden');
   apply.classList.toggle('default', applyShown);
   $('btn-plan').classList.toggle('default', !applyShown);
   if (preset) {
-    apply.textContent = S.preset.action === 'new' ? 'Save Preset' : 'Update Preset';
-    apply.disabled = !presetReady();
+    apply.textContent = 'Save and Update Library';
+    apply.disabled = !presetLibraryReady();
+    apply.title = S.pushLibraries.size ? 'Save the preset to the document tool, then copy the presets to the library tools listed.'
+      : 'Select at least one library.';
+    $('btn-save-doc').disabled = !presetReady();
   } else {
+    apply.title = '';
     apply.textContent = 'Apply';
     apply.disabled = !p || !pendingWrites() || S.busy || !!S.results;
   }
@@ -1561,7 +1668,7 @@ function applyPayload() {
 }
 
 async function runApply() {
-  if (S.view === 'preset') { runPresetApply(); return; }
+  if (S.view === 'preset') { runPresetApply(true); return; }
   if (!S.plan || S.results) return;
   setBusy(true, 'Applying...');
   const r = await call('apply', applyPayload());
@@ -1575,7 +1682,7 @@ async function runApply() {
 
 function setBusy(on, text) {
   S.busy = on;
-  ['btn-plan', 'btn-apply', 'btn-refresh', 'btn-libs-refresh', 'btn-push-next'].forEach(id => { $(id).disabled = on; });
+  ['btn-plan', 'btn-apply', 'btn-save-doc', 'btn-refresh', 'btn-libs-refresh', 'btn-push-next'].forEach(id => { $(id).disabled = on; });
   if (on) setMsg(text || 'Working...', 'busy');
   else renderBar();
 }
@@ -1594,6 +1701,7 @@ document.querySelectorAll('.tabs button').forEach(b => b.addEventListener('click
 }));
 $('btn-plan').addEventListener('click', () => { if (S.view === 'preset') runPresetPlan(); else runPlan(planRequest()); });
 $('btn-apply').addEventListener('click', runApply);
+$('btn-save-doc').addEventListener('click', () => runPresetApply(false));
 $('btn-push-next').addEventListener('click', continueToPush);
 $('btn-toggle-choose').addEventListener('click', () => {
   S.chooseCollapsed = !S.chooseCollapsed; renderChooseState(); renderBar();

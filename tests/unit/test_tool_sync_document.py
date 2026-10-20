@@ -367,7 +367,8 @@ class TestPresetSave:
         doc = tool(**{'start-values': {'presets': [base]}})
         new = presets.plan_preset_save(doc, 'Slotting', {'tool_feedCutting': 900.0}, {},
                                        new_name='Finish')
-        assert {r['key'] for r in new['diff']} == {'n', 'v_c', 'v_f', 'v_f_plunge', 'f_z'}
+        assert {r['key'] for r in new['diff']} == {'n', 'v_c', 'v_f', 'v_f_plunge', 'f_z',
+                                                   'expressions.tool_surfaceSpeed'}
         update = presets.plan_preset_save(doc, 'Slotting', {'tool_feedCutting': 900.0}, {})
         assert 'expressions.tool_surfaceSpeed' in {r['key'] for r in update['diff']}
         assert not [r for r in update['diff'] if 'mystery' in r['key']]
@@ -411,10 +412,36 @@ class TestPresetSave:
                                      new_name='  Finishing ')
         assert p['mode'] == 'new' and p['name'] == 'Finishing' and p['target'] is None
         assert str(uuid.UUID(p['preset']['guid'])) == p['preset']['guid'] != PRESET['guid']
-        assert _by_key(p)['v_f']['before'] is None
         out = presets.apply_preset_save(tool(), p)
         assert [(x['name'], x['guid']) for x in toolrecord.presets(out)] == [
             ('Slotting', 'p-1'), ('Finishing', p['preset']['guid'])]
+
+    def test_a_new_preset_differs_only_where_it_leaves_the_operations_preset(self):
+        typed = {'tool_surfaceSpeed': '170 m/min'}
+        p = presets.plan_preset_save(tool(), 'Slotting', {'tool_feedCutting': 900.0}, typed,
+                                     new_name='Finishing')
+        changed = {r['key']: (r['before'], r['after']) for r in p['diff'] if r['changed']}
+        assert changed == {'v_f': (1200.0, 900.0)}
+        assert _by_key(p)['n']['before'] == 9000.0 and not _by_key(p)['n']['changed']
+        bare = presets.plan_preset_save(tool(), '', {'tool_feedCutting': 900.0}, {},
+                                        new_name='Finishing')
+        assert [(r['before'], r['changed']) for r in bare['diff']] == [(None, True)]
+
+    def test_an_expression_the_preset_lacks_is_a_change_only_with_its_value(self):
+        bare = tool(**{'start-values': {'presets': [dict(PRESET, expressions={
+            'tool_surfaceSpeed': '170 m/min'})]}})
+        typed = {'tool_spindleSpeed': '9000.', 'tool_feedCutting': '1500.',
+                 'tool_surfaceSpeed': '180 m/min'}
+        values = {'tool_spindleSpeed': 9000.0, 'tool_feedCutting': 1500.0}
+        flags = {r['key']: r['changed'] for r in presets.plan_preset_save(
+            bare, 'Slotting', values, typed, new_name='Finish')['diff']}
+        assert (flags['n'], flags['expressions.tool_spindleSpeed']) == (False, False)
+        assert (flags['v_f'], flags['expressions.tool_feedCutting']) == (True, True)
+        assert flags['expressions.tool_surfaceSpeed'] is True     # both stored, they differ
+        same = presets.plan_preset_save(bare, 'Slotting', dict(values, tool_feedCutting=1200.0),
+                                        dict(typed, tool_feedCutting='1200.',
+                                             tool_surfaceSpeed='170 m/min'))
+        assert same['unchanged'] is True
 
     def test_naming_an_existing_preset_updates_it_whatever_the_case(self):
         p = presets.plan_preset_save(tool(), 'Slotting', {}, {}, new_name='SLOTTING')
@@ -1942,3 +1969,147 @@ class TestEntry:
         monkeypatch.setattr(entry.integration, 'start', lambda *_a: True)
         entry.start()
         assert walks == []
+
+
+# ---------------------------------------------------------------------------------------------
+# Save and Update Library: the preset saved to the document tool, then into the library tools
+# ---------------------------------------------------------------------------------------------
+SHOP = 'cloud://Shop/Datron.tools'
+ARCHIVE = 'cloud://Shop/Archive/Old.tools'
+
+
+class TestSaveAndUpdateLibrary:
+    @pytest.fixture
+    def rig(self, monkeypatch, from_json, libraries):
+        cam, shelf = _world([tool('a')], [('Face', 0)])
+        libraries.store = {SHOP: {'data': [tool('lib')]}, ARCHIVE: {'data': [tool('old')]}}
+        calls = []
+        real_doc, real_lib = library.write_operation_tool, library.save_library
+        monkeypatch.setattr(library, 'write_operation_tool',
+                            lambda *a, **k: calls.append('document') or real_doc(*a, **k))
+        monkeypatch.setattr(library, 'save_library',
+                            lambda *a: calls.append(('library', a[0])) or real_lib(*a))
+        monkeypatch.setattr(library, 'get_cam', lambda: cam)
+        monkeypatch.setattr(library, 'document_identity', lambda: 'doc')
+        monkeypatch.setattr(entry, '_operations_by_id',
+                            lambda: {str(op.operationId): op for op in shelf.ops})
+        monkeypatch.setattr(entry, '_library_pairs', [(SHOP, 'cloud/Shop/Datron'),
+                                                      (ARCHIVE, 'cloud/Shop/Archive/Old')])
+        monkeypatch.setattr(entry, '_settings',
+                            lambda: {'excluded_libraries': {'default': 'Archive'}})
+        monkeypatch.setitem(entry._session, 'state', None)
+        monkeypatch.setitem(entry._session, 'libraries', None)
+        reads, real_read = [], library.load_library
+        monkeypatch.setattr(library, 'load_library',
+                            lambda url, *a: reads.append(url) or real_read(url, *a))
+        return types.SimpleNamespace(shelf=shelf, store=libraries.store, calls=calls, reads=reads)
+
+    @staticmethod
+    def _plan(libs=(SHOP, ARCHIVE)):
+        return entry._on_plan({'mode': 'preset', 'operation_ids': ['100'], 'method': 'auto',
+                               'preset_action': 'update', 'libraries': list(libs)})
+
+    @staticmethod
+    def _apply(reply, update, libs=(SHOP, ARCHIVE)):
+        return entry._on_apply({'plan_id': reply['plan_id'], 'action': 'update',
+                                'update_library': update, 'libraries': list(libs)})
+
+    @staticmethod
+    def _slotting(tool_json):
+        (preset,) = toolrecord.presets(tool_json)
+        return preset['n'], preset['v_f']
+
+    def test_the_library_plan_is_the_tool_as_the_preset_save_leaves_it(self, rig):
+        reply = self._plan()
+        assert reply['preset']['library']['rows'] == [
+            {'library': 'cloud/Shop/Datron', 'title': '6mm 3FL', 'status': 'update',
+             'text': 'Presets: 10 changes.', 'notes': []},
+            {'library': 'cloud/Shop/Archive/Old', 'title': '', 'status': 'skip',
+             'text': 'Excluded from matching in Settings > Tool Sync.', 'notes': []}]
+        source = entry._session['state']['push']['rows']['s0']['source']['tool']
+        assert self._slotting(source) == (12000.0, 1500.0)
+        assert self._slotting(rig.shelf.tools[0].data) == (9000.0, 1200.0)
+        assert rig.calls == []
+
+    def test_the_document_is_written_first_then_only_the_matched_library(self, rig):
+        reply = self._apply(self._plan(), True)
+        assert [(r['row'], r['status'], r['target']) for r in reply['results']] == [
+            ('preset', 'done', 'Preset Slotting on 6mm 3FL'),
+            ('library', 'skipped', 'cloud/Shop/Archive/Old'),
+            ('s0', 'done', '6mm 3FL in cloud/Shop/Datron')]
+        assert rig.calls == ['document', ('library', SHOP)] and 'next' not in reply
+        assert self._slotting(rig.store[SHOP]['data'][0]) == (12000.0, 1500.0)
+        assert rig.store[ARCHIVE] == {'data': [tool('old')]}
+
+    def test_a_document_write_that_fails_writes_no_library(self, rig, monkeypatch):
+        monkeypatch.setattr(library, 'write_operation_tool',
+                            lambda *a, **k: (False, 'Fusion refused the tool.', {}))
+        reply = self._apply(self._plan(), True)
+        assert [(r['row'], r['status']) for r in reply['results']] == [
+            ('preset', 'failed'), ('library', 'skipped'), ('library', 'skipped')]
+        assert reply['results'][1]['message'] == ('Not updated: the preset was not saved to the '
+                                                  'document tool.')
+        assert rig.calls == [] and self._slotting(rig.store[SHOP]['data'][0]) == (9000.0, 1200.0)
+        assert 'next' not in reply
+
+    def test_a_library_that_fails_leaves_the_saved_document_tool_done(self, rig, monkeypatch):
+        monkeypatch.setattr(library, 'save_library',
+                            lambda *_a: (False, 'Fusion did not update the library.'))
+        reply = self._apply(self._plan(), True)
+        assert [(r['row'], r['status'], r['message']) for r in reply['results']][::2] == [
+            ('preset', 'done', 'Preset updated on the document tool. The replaced document '
+                                'tool was removed.'),
+            ('s0', 'failed', 'Fusion did not update the library.')]
+        assert self._slotting(rig.shelf.tools[0].data) == (12000.0, 1500.0)
+        assert reply['summary'] == '1 updated, 1 failed, 1 skipped'
+
+    def test_save_to_document_only_offers_the_next_step_and_writes_no_library(self, rig):
+        reply = self._apply(self._plan(), False, libs=())
+        assert [(r['row'], r['status']) for r in reply['results']] == [('preset', 'done')]
+        assert reply['next'] == {'mode': 'push', 'operation_ids': ['100']}
+        assert rig.calls == ['document']
+
+    def test_a_shared_preset_name_and_id_reach_only_the_matched_library_tool(self, rig):
+        shared = {'start-values': {'presets': [dict(PRESET, name='Aluminum Full Cut',
+                                                    guid='539a9488')]}}
+        eight = {'description': '8mm 3FL', 'product-id': 'AC-800',
+                 'geometry': geo(DC=8.0, SFDM=8.0)}
+        other = tool('b', **eight, **shared)
+        rig.shelf.tools[0].data = tool('a', **shared)
+        rig.shelf.tools.append(_Cutter(copy.deepcopy(other)))
+        rig.shelf.ops[0]._preset = types.SimpleNamespace(name='Aluminum Full Cut')
+        library_other, library_same = tool('lib-b', **eight, **shared), tool('lib-a', **shared)
+        rig.store[SHOP] = {'data': [library_other, library_same]}
+        reply = self._plan()
+        assert reply['preset']['library']['rows'][0]['title'] == '6mm 3FL'
+        self._apply(reply, True)
+        assert rig.store[SHOP]['data'][0] == library_other
+        (written,) = toolrecord.presets(rig.store[SHOP]['data'][1])
+        assert (written['n'], written['guid']) == (12000.0, '539a9488')
+        assert [t.data for t in rig.shelf.tools if t.data['guid'] == 'b'] == [other]
+
+    def test_a_re_preview_reuses_the_libraries_until_the_selection_changes(self, rig):
+        other = 'cloud://Shop/Haas.tools'
+        rig.store[other] = {'data': [tool('haas')]}
+        entry._library_pairs.append((other, 'cloud/Shop/Haas'))
+        self._plan()
+        self._plan()
+        assert rig.reads == [SHOP]
+        self._plan((SHOP, other))
+        assert rig.reads == [SHOP, SHOP, other]
+        self._apply(self._plan((SHOP, other)), True, libs=(SHOP, other))
+        written = len(rig.reads)
+        assert rig.reads[3:written].count(SHOP) == 2         # read before the write, verified
+        entry._on_plan({'mode': 'preset', 'operation_ids': ['100'], 'method': 'auto',
+                        'preset_action': 'new', 'new_name': 'Finish', 'libraries': [SHOP, other]})
+        assert rig.reads[written:] == [SHOP, other]
+
+    def test_an_apply_for_other_libraries_or_an_old_preview_is_refused(self, rig):
+        reply = self._plan()
+        with pytest.raises(app_data.PageError, match='libraries changed since the preview'):
+            self._apply(reply, True, libs=(SHOP,))
+        with pytest.raises(app_data.PageError, match='out of date'):
+            entry._on_apply({'plan_id': reply['plan_id'] - 1, 'action': 'update',
+                             'update_library': True, 'libraries': [SHOP, ARCHIVE]})
+        assert rig.calls == [] and entry._session['state'] is not None
+        assert self._apply(reply, True)['results'][0]['status'] == 'done'
