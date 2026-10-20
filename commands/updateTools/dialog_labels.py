@@ -7,7 +7,8 @@ WHY A BINARY PATCH
     The buttons an add-in switches on through adsk.cam.SandvikIntegration are drawn with text
     compiled into Fusion's CAM libraries ("Select Assembly...", "Get Cutting Data", "Powered by
     CoroPlus"). No API, resource or translation file changes the English text, so the literals
-    are overwritten in place, NUL-padded to their original length, and each dylib is re-signed
+    are overwritten in place, space-padded to their original length (Fusion keeps each label's
+    compiled length, so NUL padding would be drawn as boxes), and each dylib is re-signed
     ad hoc (Fusion runs with library validation disabled). Every Fusion update installs a new
     build folder, so the patch has to be applied again; `status` tells which state a build is in.
 
@@ -19,6 +20,7 @@ unit-tested; `apply` and `restore` touch the install and shell out to codesign.
 """
 
 import os
+import re
 import shutil
 import subprocess
 
@@ -46,7 +48,7 @@ ORIGINAL, PATCHED, MIXED, MISSING = 'original', 'patched', 'mixed', 'missing'
 def _padded(original, replacement):
     if len(replacement) > len(original):
         raise ValueError(f'{replacement!r} is longer than {original!r}')
-    return replacement + b'\x00' * (len(original) - len(replacement))
+    return replacement + b' ' * (len(original) - len(replacement))
 
 
 def _terminated(data, index, length):
@@ -77,7 +79,7 @@ def patch_bytes(data, replacements=REPLACEMENTS):
 def library_state(data, replacements=REPLACEMENTS, markers=MARKERS):
     """'original', 'patched', 'mixed' or 'missing' for one library's bytes."""
     originals = [o for o, _ in replacements if o in data]
-    replaced = [m for m in markers if (m + b'\x00') in data]
+    replaced = [m for m in markers if re.search(re.escape(m) + b' *\x00', data)]
     if originals and not replaced:
         return ORIGINAL
     if replaced and not originals:

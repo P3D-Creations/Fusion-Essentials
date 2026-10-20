@@ -34,10 +34,10 @@ def _read(path):
         return handle.read()
 
 
-def test_patch_rewrites_every_whole_string_nul_padded_to_the_same_length():
+def test_patch_rewrites_every_whole_string_space_padded_to_the_same_length():
     data = b'\x00Get Cutting Data\x00mid\x00Get Cutting Data\x00'
     patched, count = dl.patch_bytes(data)
-    filler = b'Save Preset' + b'\x00' * (len(b'Get Cutting Data') - len(b'Save Preset'))
+    filler = b'Save Preset' + b' ' * (len(b'Get Cutting Data') - len(b'Save Preset'))
     assert count == 2
     assert len(patched) == len(data)
     assert patched == b'\x00' + filler + b'\x00mid\x00' + filler + b'\x00'
