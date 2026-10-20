@@ -229,3 +229,5 @@ runs it by hand. Facts measured on 709ef58f:
   length, so the padding is part of the text. The caption "Tool Sync" was clean (c_str path).
   With space padding (6a005d2) the buttons read "Update Tool..." and "Save Preset", caption
   "Tool Sync" above each, in both the Tool and Feed & Speed groups.
+- Final labels seen live (0323b02): "Update Tool" and "Save Preset", the caption row blank (a
+  whole string of spaces; the row keeps its height, a few pixels above each button).
