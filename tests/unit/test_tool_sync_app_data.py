@@ -1221,3 +1221,16 @@ class TestSavePresetPage:
         (sent,) = pressed['applies']
         assert (sent['name'], sent['action'], sent['update_library']) == ('Fin', 'new', one_shot)
         assert pressed['shownWhenSent'][-2:] == [busy, busy]
+
+    def test_a_failed_save_leaves_the_view_editable_to_retry(self, tmp_path):
+        # A Save that wrote nothing must not grey the view out: the owner has to change a field
+        # and try again. Only a write that reports a 'done' row locks the inputs.
+        _view, scenario = self._scenario([['snap'], ['click', 'btn-save-doc'], ['snap']])
+        scenario['replies']['apply'] = [{'ok': True, 'summary': '1 failed', 'results': [
+            app_data.result_line('preset', 'failed',
+                                 'The new document tool does not read back as written.')]}]
+        before, after = _run_page(tmp_path, scenario)
+        assert before['saveDoc']['disabled'] is False
+        assert after['saveDoc']['disabled'] is False
+        assert '1 failed' in after['msg']
+        assert all(not field[3] for field in after['fields'])

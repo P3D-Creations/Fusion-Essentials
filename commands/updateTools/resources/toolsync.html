@@ -1465,7 +1465,7 @@ function renderPreset() {
   const sec = clear($('preset'));
   sec.classList.remove('hidden');
   if (!v) { sec.appendChild(h('div', {class: 'muted', text: S.busy ? '' : 'Select Preview to read the operation.'})); return; }
-  const done = !!S.results;
+  const done = presetDone();
   sec.appendChild(h('div', {class: 'group'},
     h('div', {class: 'group-head'}, h('span', {text: 'Operation'})),
     h('div', {class: 'group-body'},
@@ -1517,7 +1517,7 @@ function renderPreset() {
 // The cutting-value boxes. A Save box shows only while its Use box is checked, and is checked when
 // it shows again; for a new preset it follows the Use box.
 function renderPresetFields() {
-  const P = S.preset, v = P.view, done = !!S.results;
+  const P = S.preset, v = P.view, done = presetDone();
   const box = clear($('preset-fields'));
   for (const f of v.fields || []) {
     if (f.under && !P.fields[f.under]) continue;
@@ -1558,7 +1558,7 @@ function previewPresetName() {
 // previewed, that collides with no preset, and the rest of the preview still current.
 function presetNamePending(updateLibrary) {
   const P = S.preset, name = oneSpace(P.name);
-  if (!P.view || S.results || S.busy || P.action !== 'new' || P.view.mode !== 'new') return false;
+  if (!P.view || presetDone() || S.busy || P.action !== 'new' || P.view.mode !== 'new') return false;
   if (!name || name === oneSpace(P.planName) || presetCollision() || !sameFields(P.fields, P.planFields)) return false;
   return !updateLibrary || (S.pushLibraries.size > 0 && presetLibsCurrent());
 }
@@ -1645,9 +1645,15 @@ function renderPresetHint() {
 // A preset name as the engine keeps it: ends trimmed, inner spaces collapsed to one.
 function oneSpace(text) { return String(text || '').trim().split(/\s+/).join(' '); }
 
+// A finished Save Preset locks the view only when something was actually written (a 'done'
+// row). A fully failed apply leaves the inputs live so the user can change and retry.
+function presetDone() {
+  return !!(S.results && (S.results.results || []).some(x => x.status === 'done'));
+}
+
 function presetReady() {
   const P = S.preset, v = P.view;
-  if (!v || S.results || S.busy) return false;
+  if (!v || presetDone() || S.busy) return false;
   if (P.action !== v.mode || !sameFields(P.fields, P.planFields)) return false;
   if (P.action === 'new') return !!oneSpace(P.name) && oneSpace(P.name) === v.target && !presetCollision() && v.can_save;
   return v.can_save;
