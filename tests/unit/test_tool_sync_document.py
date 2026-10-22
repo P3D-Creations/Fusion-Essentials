@@ -629,6 +629,12 @@ class _ToolPreset:
         return _PresetParameter(self, name)
 
 
+#: A preset ToolPresets.add() makes (ASSUMED defaults; MEASURED: it has no tool_stepdown or
+#: tool_stepover parameter, and Fusion gives it a guid on update).
+_ADDED_PRESET = {'name': '', 'description': '', 'use-stepdown': False, 'use-stepover': False,
+                 'material': {'category': 'all', 'query': '', 'use-hardness': False}}
+
+
 class _ToolPresets:
     """Tool.presets of a document tool: edits stay on these objects until the library's
     update(tool, ...) copies them into the entry's JSON."""
@@ -645,6 +651,14 @@ class _ToolPresets:
 
     def itemsByName(self, name):
         return [p for p in self._items if p.name == name]
+
+    def add(self):
+        self._items.append(_ToolPreset(copy.deepcopy(_ADDED_PRESET), self._cutter))
+        return self._items[-1]
+
+    def remove(self, i):
+        del self._items[i]
+        return True
 
 
 class _Cutter(FakeTool):
@@ -672,11 +686,20 @@ class _Cutter(FakeTool):
         pass                                  # FakeTool's constructor; presets read from data
 
     def commit_presets(self, guid_seed):
-        """update(tool, ...): the staged presets become the entry's; an id-less one gets a guid."""
+        """update(tool, ...): the staged presets become the entry's. A new (id-less) preset gets a
+        guid, the ramp angle Fusion files unasked (FUSION_RAMP_ANGLE), and the first preset's
+        stepdown / stepover with its use-* flag when the first preset uses it (MEASURED: Fusion may
+        copy the first preset's stepdown onto a new preset, with use-stepdown on)."""
         staged = self.presets
+        first = staged._items[0].data if staged._items else {}
         for k, preset in enumerate(staged._items):
-            if not preset.data.get('guid'):
-                preset.data['guid'] = '7a1e0000-0000-4000-8000-%012d' % (guid_seed * 100 + k)
+            if preset.data.get('guid'):
+                continue
+            preset.data['guid'] = '7a1e0000-0000-4000-8000-%012d' % (guid_seed * 100 + k)
+            preset.data.setdefault('ramp-angle', FUSION_RAMP_ANGLE)
+            for key in ('stepdown', 'stepover'):
+                if key not in preset.data and first.get(f'use-{key}'):
+                    preset.data[key], preset.data[f'use-{key}'] = first[key], True
         self._data = dict(self._data, **{'start-values': dict(
             self._data.get('start-values') or {},
             presets=[copy.deepcopy(p.data) for p in staged._items])})
@@ -863,9 +886,12 @@ class _ToolShelf:
     in update_calls. Knobs: dialog_open - an operation given a TRANSIENT tool lands on document
     tool 0 (the owner's report; an existing entry links correctly); link_keeps_values - an
     operation given an existing entry keeps its cutting values (measured once, on a copy of its
-    own tool; off, it takes the new tool's preset literals as on a tool change); INJECTED faults:
-    add_drift (a preset key the added entry reads moved, in each preset holding it),
-    add_refuses, update_noop."""
+    own tool; off, it takes the new tool's preset literals as on a tool change); sort_on_add - a
+    key function add() keeps the library sorted by, so a new entry lands in sort order, NOT at the
+    end (MEASURED: DocumentToolLibrary.add files in the library's own sort order; update() does NOT
+    re-sort and moves no operation - measured); INJECTED faults: add_drift (a preset key the added
+    entry reads moved, in each preset holding it), add_refuses, update_noop, slide_on_update (an
+    operation update() slides onto a different tool, to drive the in-place honesty check)."""
     def __init__(self, tools, shape=_OpVector):
         self.tools = [_Cutter(t) for t in tools]
         self.ops = []
@@ -882,6 +908,8 @@ class _ToolShelf:
         self.add_drift = None
         self.add_refuses = False
         self.update_noop = False
+        self.sort_on_add = None
+        self.slide_on_update = None
 
     def add(self, tool_):
         self.added.append(tool_)
@@ -895,6 +923,8 @@ class _ToolShelf:
                 preset[self.add_drift] += 100.0
         tool_.data = data
         self.tools.append(tool_)
+        if self.sort_on_add is not None:
+            self.tools.sort(key=lambda t: self.sort_on_add(t.data))
         return True
 
     @property
@@ -932,6 +962,9 @@ class _ToolShelf:
             self._refuse_foreign(tool_)
         if not self.update_noop:
             tool_.commit_presets(len(self.update_calls))
+        if self.slide_on_update is not None:      # INJECTED: update slides an op onto another tool
+            cur = self.slide_on_update._tool
+            self.slide_on_update._tool = next((t for t in self.tools if t is not cur), cur)
         return True
 
     def updateTool(self, tool_):
@@ -1100,7 +1133,7 @@ class TestRelinkPreserving:
         ok, why, _ = library.relink_preserving(op, 1, 'Slotting', cam=cam)
         assert ok
         assert why == ('Cutting values kept. The operation shows preset Aluminum Full Cut, not '
-                       'Slotting. Selecting Slotting in the operation makes Fusion copy the tool.')
+                       'Slotting. Select Slotting in the operation to use it.')
         assert len(shelf.tools) == 2 and op._tool is shelf.tools[1]      # no clone
         assert op.toolPreset.name == 'Aluminum Full Cut'
         assert library.operation_cutting_values(op)[0] == {
@@ -1443,20 +1476,21 @@ class TestWriteDocumentTool:
         assert written['n'] == 12000.0 and written['v_f'] == 1500.0 and written['guid'] == 'p-1'
         assert shelf.tools[0].data == tool('x')
 
-    @pytest.mark.parametrize('job', JOBS)
-    def test_saving_a_new_preset_does_not_select_it_and_says_so(self, from_json, job):
-        cam, shelf = _world([tool('a')], [('Face', 0)], job)
+    def test_saving_a_new_preset_adds_it_in_place_and_keeps_the_operations_preset(self, from_json):
+        cam, shelf = _shop([stored_tool('a')], [('Face', 0)])   # flat knobs: no stepdown to block
         op = shelf.ops[0]
         values, expressions = library.operation_cutting_values(op)
         doc_json = json.loads(op.tool.toJson())
         plan_ = presets.plan_preset_save(doc_json, 'Slotting', values, expressions,
                                          new_name='Bore finish')
-        ok, why, _detail = library.write_operation_tool(
+        ok, why, detail = library.write_operation_tool(
             cam, op, presets.apply_preset_save(doc_json, plan_), preset_name=plan_['name'])
-        assert ok
+        # A new preset is added in place (no tool rebuilt); the select of it is reverted here
+        # because the fake clones, so the operation keeps showing its own preset.
+        assert ok and detail['path'] == 'preset' and from_json == []
+        assert shelf.update_calls == [('update', False)]
         assert why == ('Cutting values kept. The operation shows preset Slotting, not Bore '
-                       'finish. Selecting Bore finish in the operation makes Fusion copy the '
-                       'tool.')
+                       'finish. Select Bore finish in the operation to use it.')
         assert len(shelf.tools) == 1 and op.toolPreset.name == 'Slotting'
         assert [p['name'] for p in toolrecord.presets(shelf.tools[0].data)] == ['Slotting',
                                                                                 'Bore finish']
@@ -1528,18 +1562,19 @@ class TestSavePresetInPlace:
         assert library.operation_cutting_values(pocket)[0]['tool_feedCutting'] == 700.0
         assert [r['restored'] for r in detail['operations']] == [[], []]
 
-    def test_a_new_preset_without_stepdown_replaces_the_tool_and_says_why(self, from_json):
+    def test_a_new_preset_without_stepdown_is_added_in_place(self, from_json):
         cam, shelf = _shop([stored_tool('a')], [('Bore', 0)])
         plan_, (ok, why, detail) = _save_preset(cam, shelf.ops[0], new_name='Bore finish')
-        assert ok and detail['path'] == 'relink' and shelf.update_calls == [], why
+        assert ok and detail['path'] == 'preset' and from_json == []
+        assert shelf.update_calls == [('update', False)] and len(shelf.tools) == 1
         assert why.startswith('Cutting values kept. The operation shows preset Slotting')
-        assert detail['notes'][0] == (
-            'The document tool was replaced, as the preset could not be written in place (Fusion '
-            "may copy another preset's Maximum stepdown into a new preset).")
-        _old, new = toolrecord.presets(shelf.tools[0].data)
-        assert (new['name'], new['n'], new['v_f'], new['guid']) == (
-            'Bore finish', 12000.0, 1500.0, plan_['preset']['guid'])
-        assert (new['use-stepdown'], 'stepdown' in new) == (False, False)
+        assert detail['notes'] == ['Ramp angle 2 deg on preset Bore finish was set by Fusion.']
+        old, new = toolrecord.presets(shelf.tools[0].data)
+        assert old == _STORED and (new['name'], new['n'], new['v_f']) == ('Bore finish', 12000.0,
+                                                                          1500.0)
+        assert (new['use-stepdown'], 'stepdown' in new, new['ramp-angle']) == (False, False, 2.0)
+        assert new['guid'] and new['guid'] != plan_['preset']['guid']     # Fusion assigns it
+        assert shelf.ops[0]._tool is shelf.tools[0]
 
     def test_an_inch_tool_gets_inch_feeds(self, from_json):
         cam, shelf = _shop([stored_tool('a', base=inch_twin('a'), **{
@@ -1557,19 +1592,56 @@ class TestSavePresetInPlace:
         assert ok and detail['path'] == 'preset', (why, detail['notes'])
         assert toolrecord.presets(shelf.tools[0].data)[0]['stepdown'] == pytest.approx(2.0)
 
-    @pytest.mark.parametrize('new_name, reason', [
-        ('Bore finish', 'Maximum stepdown cannot be set on a new preset'),
-        (None, 'Maximum stepdown cannot be set while the preset does not use it')])
-    def test_a_stepdown_the_preset_cannot_hold_replaces_the_tool_and_says_why(
-            self, from_json, new_name, reason):
+    def test_a_stepdown_update_on_a_preset_that_does_not_use_it_replaces_the_tool(self, from_json):
         cam, shelf = _shop([stored_tool('a')], [('Pocket', 0)], knobs=_cutting_knobs)
-        _plan, (ok, why, detail) = _save_preset(cam, shelf.ops[0], new_name=new_name)
+        _plan, (ok, why, detail) = _save_preset(cam, shelf.ops[0])
         assert ok, why
         assert detail['path'] == 'relink' and shelf.update_calls == [] and len(from_json) == 1
-        assert detail['notes'][0] == ('The document tool was replaced, as the preset could not be '
-                                      f'written in place ({reason}).')
+        assert detail['notes'][0] == (
+            'The document tool was replaced, as the preset could not be written in place '
+            '(Maximum stepdown cannot be set while the preset does not use it).')
         assert len(shelf.tools) == 1 and shelf.ops[0]._tool is shelf.tools[0]
         assert toolrecord.presets(shelf.tools[0].data)[-1]['stepdown'] == pytest.approx(2.0)
+
+    def test_a_new_preset_with_a_stepdown_fusion_copies_tolerates_and_reports_it(self, from_json):
+        # The fresh preset has no stepdown parameter (use-stepdown off), so Fusion fills its own
+        # (the first preset's, with use-stepdown on); the write keeps it in place and reports it.
+        cam, shelf = _shop([stored_tool('a', stepdown=1.5, **{'use-stepdown': True})],
+                           [('Pocket', 0)], knobs=_cutting_knobs)
+        _plan, (ok, why, detail) = _save_preset(cam, shelf.ops[0], new_name='Bore finish')
+        assert ok and detail['path'] == 'preset' and from_json == []
+        assert shelf.update_calls == [('update', False)] and len(shelf.tools) == 1
+        new = toolrecord.presets(shelf.tools[0].data)[-1]
+        assert (new['name'], new['stepdown'], new['use-stepdown']) == ('Bore finish', 1.5, True)
+        assert 'Maximum stepdown 1.5 mm on preset Bore finish was set by Fusion.' in detail['notes']
+
+    def test_the_in_place_write_keeps_the_operation_on_its_tool_and_lists_it(self, from_json):
+        # update() keeps the library order and the operation on its tool (measured live): the save
+        # lands on item(index), the operation still uses it, and the census is not empty.
+        cam, shelf = _shop([stored_tool('x'), stored_tool('a')], [('Bore', 1), ('Pocket', 1)])
+        bore, pocket = shelf.ops
+        _plan, (ok, why, detail) = _save_preset(cam, bore, new_name='WP New')
+        assert ok and detail['path'] == 'preset', (why, detail['notes'])
+        assert shelf.removed == [] and len(shelf.tools) == 2
+        assert bore._tool is shelf.tools[1] and pocket._tool is shelf.tools[1]
+        assert 'WP New' in [p['name'] for p in toolrecord.presets(shelf.tools[1].data)]
+        assert {r['operation'] for r in detail['operations']} == {'Bore', 'Pocket'}  # census full
+        assert all(r['ok'] for r in detail['operations'])
+
+    def test_the_census_fails_the_write_when_an_operation_slides_off_the_tool(self, from_json):
+        # INJECTED (update does NOT move operations live - this is a guard, not a measurement): if
+        # Fusion ever slid the operation onto another tool, the census fails the write instead of
+        # reporting a silent success, and does not try to put it back.
+        cam, shelf = _shop([stored_tool('g-6'), stored_tool('g-3')], [('Bore', 0)])
+        bore = shelf.ops[0]
+        shelf.slide_on_update = bore          # the in-place update slides Bore onto the g-3 tool
+        _plan, (ok, why, detail) = _save_preset(cam, bore, new_name='WP New 6mm')
+        assert not ok and detail['path'] == 'preset'
+        assert 'Bore no longer use the saved tool' in why
+        assert detail['operations'][0] == {'operation': 'Bore', 'ok': False,
+                                           'why': 'The operation no longer uses the saved tool.',
+                                           'restored': []}
+        assert bore._tool.data['guid'] == 'g-3'      # left where it slid; no put-back attempted
 
     def test_a_parameter_that_does_not_land_is_undone_and_the_tool_replaced(self, from_json):
         cam, shelf = _shop([stored_tool('a')], [('Bore', 0)])
@@ -1603,8 +1675,7 @@ class TestSavePresetInPlace:
         assert shelf.update_calls == [] and from_json == []
 
     @pytest.mark.parametrize('old, new, reason', [
-        ([_STORED], [_STORED, dict(_STORED, name='B', guid='p-2', n=1.0)],
-         "Fusion may copy another preset's Maximum stepdown into a new preset"),
+        ([_STORED], [_STORED, dict(_STORED, name='B', guid='p-2', n=1.0)], ''),
         ([_STORED, dict(_STORED, name='B', guid='p-2')], [_STORED], 'a preset was removed'),
         ([_STORED, dict(_STORED, name='B', guid='p-2')],
          [dict(_STORED, n=1.0), dict(_STORED, name='B', guid='p-2', n=1.0)],
@@ -1637,27 +1708,33 @@ class TestSavePresetChoice:
         assert not {'ramp-angle', 'stepdown', 'stepover'} & set(planned)
         assert (planned['use-stepdown'], planned['use-stepover']) == (False, False)
         assert plan_['notes'] == ['Ramp angle is not saved. Fusion sets its own on the new preset.']
-        assert ok and detail['path'] == 'relink' and shelf.update_calls == [], why
+        assert ok and detail['path'] == 'preset' and shelf.update_calls == [('update', False)], why
         assert detail['notes'][-1] == 'Ramp angle 2 deg on preset Bore finish was set by Fusion.'
         filed = toolrecord.presets(shelf.tools[0].data)[-1]
         assert (filed['name'], filed['ramp-angle'], filed['use-stepdown']) == (
             'Bore finish', FUSION_RAMP_ANGLE, False)
         assert 'stepdown' not in filed and shelf.ops[0]._tool is shelf.tools[0]
 
-    def test_a_new_preset_without_stepdown_but_with_stepover_is_filed_without_stepdown(
+    def test_a_new_preset_with_a_stepover_the_fresh_preset_cannot_hold_relinks_to_keep_it(
             self, from_json):
+        # The first preset uses no stepover, so Fusion would copy none onto the fresh preset; the
+        # in-place verify fails and the caller relinks, which keeps the operation's own stepover.
         cam, shelf = _shop([stored_tool('a')], [('Pocket', 0)], knobs=_ramped_knobs)
         _plan, (ok, why, detail) = _save_preset(cam, shelf.ops[0], 'Finish',
                                                 include=_ALL - {'use_stepdown'})
-        assert ok and detail['path'] == 'relink', why
-        assert detail['notes'][0] == ('The document tool was replaced, as the preset could not '
-                                      'be written in place (Maximum stepover cannot be set on a '
-                                      'new preset).')
+        assert ok and detail['path'] == 'relink' and len(from_json) == 1
         filed = toolrecord.presets(shelf.tools[0].data)[-1]
-        assert (filed['use-stepdown'], 'stepdown' in filed) == (False, False)
-        assert (filed['use-stepover'], filed['stepover'], filed['ramp-angle']) == (
-            True, pytest.approx(1.8), 2.0)
-        assert not any('preset Finish was set by Fusion' in n for n in detail['notes'])
+        assert (filed['name'], filed['use-stepover']) == ('Finish', True)
+        assert filed['stepover'] == pytest.approx(1.8) and 'stepdown' not in filed
+
+    def test_a_new_preset_saving_only_the_ramp_angle_is_written_in_place(self, from_json):
+        cam, shelf = _shop([stored_tool('a')], [('Pocket', 0)], knobs=_ramped_knobs)
+        _plan, (ok, why, detail) = _save_preset(cam, shelf.ops[0], 'Finish', include={'ramp_angle'})
+        assert ok and detail['path'] == 'preset' and from_json == []
+        filed = toolrecord.presets(shelf.tools[0].data)[-1]
+        assert (filed['name'], filed['ramp-angle']) == ('Finish', 2.0)      # written, not filled
+        assert ('stepdown' in filed, 'stepover' in filed) == (False, False)
+        assert not any('Ramp angle' in n for n in detail['notes'])
 
     def test_an_update_without_the_ramp_angle_keeps_the_stored_one(self, from_json):
         cam, shelf = _shop([stored_tool('a', **{'ramp-angle': 5.0})], [('Pocket', 0)],
@@ -1668,14 +1745,6 @@ class TestSavePresetChoice:
         assert ok and detail['path'] == 'preset', (why, detail['notes'])
         (saved,) = toolrecord.presets(shelf.tools[0].data)
         assert (saved['ramp-angle'], saved['n']) == (5.0, 12000.0)
-
-    def test_a_planned_ramp_angle_fusion_files_differently_fails_the_write(self, from_json):
-        cam, shelf = _shop([stored_tool('a')], [('Pocket', 0)], knobs=_ramped_knobs)
-        shelf.add_drift = 'ramp-angle'
-        plan_, (ok, why, _detail) = _save_preset(cam, shelf.ops[0], 'Finish')
-        assert plan_['preset']['ramp-angle'] == 2.0
-        assert not ok and why == 'The new document tool does not read back as written.'
-        assert len(shelf.tools) == 1 and shelf.ops[0]._tool is shelf.tools[0]
 
     @pytest.mark.parametrize('angles, planned', [
         ([_Knob('plungeAngle', '3deg'), _Knob('tool_rampAngle', '2.', visible=False)], 3.0),
@@ -1692,7 +1761,9 @@ class TestSavePresetChoice:
         assert boxes[-1]['label'] + ' (' + boxes[-1]['value'] + ')' == \
             f'Save ramp angle ({planned:g} deg)'
 
-    def test_a_relink_puts_the_bores_plunge_angle_back(self, from_json):
+    def test_a_bores_plunge_angle_survives_the_new_preset_save(self, from_json):
+        # The in-place save keeps the operation on its tool; the guarded select of the new preset
+        # clones in the fake and is reverted, and the bore's visible plunge angle is put back.
         shelf = _ToolShelf([stored_tool('a')])
         bore = _Job('Bore', 100, _flat_knobs(plungeAngle='3deg') + [
             _Knob('tool_rampAngle', '2.', visible=False)], shelf, tool_=shelf.tools[0],
@@ -1700,11 +1771,10 @@ class TestSavePresetChoice:
         shelf.ops.append(bore)
         cam = types.SimpleNamespace(documentToolLibrary=shelf)
         _plan, (ok, why, detail) = _save_preset(cam, bore, 'Bore finish')
-        assert ok and detail['path'] == 'relink', why
+        assert ok and detail['path'] == 'preset', why
+        assert len(shelf.tools) == 1 and bore._tool is shelf.tools[0]
         assert bore.parameters.itemByName('plungeAngle').expression == '3deg'
-        (row,) = detail['operations']
-        assert {(r['param'], r['reset_to'], r['after']) for r in row['restored']
-                if r['param'] == 'plungeAngle'} == {('plungeAngle', 2.0, 3.0)}
+        assert [r['operation'] for r in detail['operations']] == ['Bore']
 
 
 class TestRelinkByAddingTheTool:
@@ -1727,6 +1797,38 @@ class TestRelinkByAddingTheTool:
         assert (ok, why) == (False, 'Fusion did not add the new document tool.')
         assert len(shelf.tools) == 1 and shelf.ops[0]._tool is shelf.tools[0]
         assert detail['operations'][0]['ok'] is False
+
+
+def _by_dc(data):
+    """The library's sort key the fake uses for sort_on_add: the cutter diameter."""
+    return (data.get('geometry') or {}).get('DC', 0.0)
+
+
+class TestAddInSortOrder:
+    """DocumentToolLibrary.add files the new entry in the library's own sort order, so count-1 is
+    a pre-existing tool (measured on the Vacuum Chuck document); the relink must find the added
+    entry by identity and re-read the replaced entry's index after the add shifted it."""
+    def test_relink_locates_the_added_entry_and_retires_the_shifted_old_one(self, from_json):
+        cam, shelf = _shop([tool('g-8', number=1, description='8mm', geometry=geo(DC=8.0)),
+                            tool('g-6', number=2, description='6mm', geometry=geo(DC=6.0))],
+                           [('Bore', 1)])
+        shelf.sort_on_add = _by_dc          # the new 6 mm sorts to the front, not to count-1
+        ok, why, detail = library.renumber_document_tool(cam, 1, 12)
+        assert ok, why
+        assert len(shelf.tools) == 2 and shelf.transient_links == 0
+        bore = shelf.ops[0]
+        assert bore._tool.data['description'] == '6mm'                 # found by identity
+        assert bore._tool.data['post-process']['number'] == 12
+        assert sorted(t.data['description'] for t in shelf.tools) == ['6mm', '8mm']
+        assert [t.data['post-process']['number'] for t in shelf.tools if t is bore._tool] == [12]
+        assert detail['removed_old'] is True   # the replaced 6 mm (shifted by the add) was retired
+        assert library.operation_cutting_values(bore)[0]['tool_spindleSpeed'] == 12000.0
+
+    def test_add_entry_refuses_when_two_entries_read_as_the_written_tool(self, from_json):
+        shelf = _ToolShelf([tool('dup')])               # one unattached entry
+        index, why = library._add_entry(shelf, tool('dup'))   # adds a second identical entry
+        assert index is None
+        assert why == '2 new document tools read back as the one that was written.'
 
 
 #: 8 mm at index 0, the 6 mm tool Bore1 uses at index 2 - the owner's document.
