@@ -144,6 +144,17 @@ def is_hub_url(url_text):
     return str(url_text or '').lower().startswith('hub://')
 
 
+def _needs_network(url_text):
+    """A hub or cloud library is written over the network; a local library is on disk."""
+    return str(url_text or '').lower().startswith(('hub://', 'cloud://'))
+
+
+def _is_offline():
+    """True when Fusion is in offline mode (Application.isOffLine); False when it cannot be read.
+    isOffLine is a bool, so only a real True blocks - an unreadable value never does."""
+    return _safe(lambda: adsk.core.Application.get().isOffLine, False) is True
+
+
 def hub_location(url_text):
     """(folder url, library name) of a hub library url: 'hub://H/zDev/FE%20Test.hub' ->
     ('hub://H/zDev', 'FE Test'). The name is %-decoded: importToolLibrary takes a plain name.
@@ -175,6 +186,10 @@ def save_library(url_text, library_json, written_indices):
     Cloud and local libraries: updateToolLibrary. Hub libraries: replaced (_save_hub_library),
     because updateToolLibrary answers True there and changes nothing (measured live).
     """
+    if _needs_network(url_text) and _is_offline():
+        kind = 'Hub' if is_hub_url(url_text) else 'Cloud'
+        return False, (f'Fusion is offline. {kind} libraries cannot be updated until you '
+                       'reconnect. Nothing was changed.')
     try:
         libs = tool_libraries()
     except Exception as e:

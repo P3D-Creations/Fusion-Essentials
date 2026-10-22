@@ -1127,7 +1127,7 @@ function renderReviewControls() {
   const p = S.plan;
   if (p.mode === 'pull' && S.lastRequest && S.lastRequest.scope !== 'document') {
     const opt = (v, text) => h('label', {class: 'opt'}, h('input', {type: 'radio', name: 'replace-in', value: v, checked: S.replaceIn === v,
-      disabled: !!S.results, onchange: () => { S.replaceIn = v; renderReview(); }}), h('span', {text: text}));
+      disabled: reviewLocked(), onchange: () => { S.replaceIn = v; renderReview(); }}), h('span', {text: text}));
     const only = S.lastRequest.scope === 'active' ? 'Selected operations only' : 'Checked operations only';
     box.appendChild(h('div', {class: 'row line'}, h('span', {text: 'Replace tool in'}),
       opt('selected', only), opt('all', 'Every operation that uses it')));
@@ -1170,7 +1170,7 @@ function groupBoxes(groups, refused, onChange) {
   allGroups().forEach(g => {
     const why = refused && refused[g];
     box.appendChild(h('label', {class: 'opt' + (why ? ' dis' : ''), title: why || groupTip(g) || null},
-      h('input', {type: 'checkbox', checked: !why && groups.has(g), disabled: !!why || !!S.results, onchange: e => {
+      h('input', {type: 'checkbox', checked: !why && groups.has(g), disabled: !!why || reviewLocked(), onchange: e => {
         if (e.target.checked) groups.add(g); else groups.delete(g); onChange(); }}),
       h('span', {text: groupLabel(g)})));
   });
@@ -1244,9 +1244,9 @@ function pullStrip(row) {
 function pickerTable(row) {
   const d = S.dec[row.id];
   const cols = S.init.settings.columns;
-  const choose = ref => () => { if (S.results || d.chosen === ref) return; d.chosen = ref; renderReview(); };
+  const choose = ref => () => { if (reviewLocked() || d.chosen === ref) return; d.chosen = ref; renderReview(); };
   const radio = (ref, label) => h('input', {type: 'radio', name: 'pick-' + row.id, checked: d.chosen === ref,
-    disabled: !!S.results, 'aria-label': label, onchange: choose(ref)});
+    disabled: reviewLocked(), 'aria-label': label, onchange: choose(ref)});
   const body = [];
   row.candidates.forEach(c => {
     const on = d.chosen === c.ref;
@@ -1273,7 +1273,7 @@ function pickedDetail(row, eff) {
     if (c.master.available) {
       const limit = c.master.cap ? ', limited to ' + Math.round(c.master.cap) + ' rpm' : '';
       const opt = (v, text, tip) => h('label', {class: 'opt', title: tip}, h('input', {type: 'radio', name: 'source-' + row.id, value: v,
-        checked: (d.presetsFrom || 'copy') === v, disabled: !!S.results, onchange: () => { d.presetsFrom = v; renderReview(); }}), h('span', {text: text}));
+        checked: (d.presetsFrom || 'copy') === v, disabled: reviewLocked(), onchange: () => { d.presetsFrom = v; renderReview(); }}), h('span', {text: text}));
       box.appendChild(h('fieldset', {}, h('legend', {text: 'Preset values from'}),
         opt('copy', 'Machine copy', "The library tool's presets as they are."),
         opt('master', 'Master copy' + limit, "The master copy's presets, with the spindle speed limited to the machine's maximum and the feed per tooth kept.")));
@@ -1299,7 +1299,7 @@ function pushStrip(row) {
   }
   if (row.left.can_update_document) {
     left.appendChild(h('label', {class: 'opt line'},
-      h('input', {type: 'checkbox', checked: d.update_document, disabled: !!S.results, onchange: e => { d.update_document = e.target.checked; updateApply(); }}),
+      h('input', {type: 'checkbox', checked: d.update_document, disabled: reviewLocked(), onchange: e => { d.update_document = e.target.checked; updateApply(); }}),
       h('span', {text: "Also save these values to the document tool's preset"})));
     const docOutcome = outcomeFor(row.id, 'document');
     if (docOutcome) left.appendChild(docOutcome);
@@ -1308,7 +1308,7 @@ function pushStrip(row) {
   row.candidates.forEach(c => {
     const cd = d.cands[c.ref];
     cands.appendChild(h('div', {class: 'cand capped' + (cd.enabled ? ' picked' : ' dim')},
-      h('label', {class: 'ctl'}, h('input', {type: 'checkbox', checked: cd.enabled, disabled: !!S.results,
+      h('label', {class: 'ctl'}, h('input', {type: 'checkbox', checked: cd.enabled, disabled: reviewLocked(),
         onchange: e => { cd.enabled = e.target.checked; renderReview(); }}), h('span', {text: 'Update this library tool'})),
       h('div', {class: 'title', text: c.title}),
       h('div', {class: 'cand-lib'}, h('span', {class: 'muted', text: 'Library: '}), c.library),
@@ -1336,7 +1336,7 @@ function auditRow(row) {
   const d = S.dec[row.id];
   return h('div', {class: 'strip'},
     h('div', {class: 'left'},
-      h('label', {class: 'ctl'}, h('input', {type: 'checkbox', checked: d.enabled, disabled: !!S.results, onchange: e => { d.enabled = e.target.checked; updateApply(); }}),
+      h('label', {class: 'ctl'}, h('input', {type: 'checkbox', checked: d.enabled, disabled: reviewLocked(), onchange: e => { d.enabled = e.target.checked; updateApply(); }}),
         h('span', {text: row.title})),
       thumb(row.svg)),
     h('div', {class: 'cands', style: 'display:block'},
@@ -1351,14 +1351,14 @@ function auditRow(row) {
 function cleanTable(rows) {
   const open = rows.filter(r => !r.disabled);   // a tool whose usage could not be read stays cleared
   const all = open.length > 0 && open.every(r => S.dec[r.id].enabled);
-  const head = h('input', {type: 'checkbox', checked: all, disabled: !!S.results || !open.length, title: 'Select or clear every tool.', onchange: e => {
+  const head = h('input', {type: 'checkbox', checked: all, disabled: reviewLocked() || !open.length, title: 'Select or clear every tool.', onchange: e => {
     open.forEach(r => { S.dec[r.id].enabled = e.target.checked; }); renderReview(); }});
   head.indeterminate = !all && open.some(r => S.dec[r.id].enabled);
   return h('table', {class: 'group', style: 'background:var(--panel)'},
     h('tr', {}, h('th', {}, head), h('th', {}), h('th', {text: 'Tool'}), h('th', {text: 'Number'}), h('th', {text: 'Diameter'}),
       S.results ? h('th', {text: 'Result'}) : null),
     rows.map(r => h('tr', {},
-      h('td', {}, h('input', {type: 'checkbox', checked: S.dec[r.id].enabled, disabled: !!S.results || !!r.disabled, onchange: e => {
+      h('td', {}, h('input', {type: 'checkbox', checked: S.dec[r.id].enabled, disabled: reviewLocked() || !!r.disabled, onchange: e => {
         S.dec[r.id].enabled = e.target.checked; renderReview(); }})),
       h('td', {}, thumb(r.svg, true)),
       h('td', {}, h('div', {text: r.title}), r.type ? h('div', {class: 'muted small', text: r.type}) : null,
@@ -1389,21 +1389,21 @@ function dedupeGroup(row) {
   if (identical) {
     const keep = byGuid[row.keep];
     choices.appendChild(h('label', {class: 'opt' + (row.enabled ? '' : ' dis')}, h('input', {type: 'checkbox', checked: d.action === 'merge',
-      disabled: !!S.results || !keep || !row.enabled,
+      disabled: reviewLocked() || !keep || !row.enabled,
       onchange: e => { d.action = e.target.checked ? 'merge' : 'skip'; renderReview(); }}),
       h('span', {text: keep ? 'Merge into ' + toolTitle(keep) : 'No tool to keep was identified.'})));
   } else {
     row.tools.forEach(t => choices.appendChild(h('label', {class: 'opt'},
-      h('input', {type: 'radio', name: 'dd-' + row.id, checked: d.action === 'merge' && d.keep === t.guid, disabled: !!S.results,
+      h('input', {type: 'radio', name: 'dd-' + row.id, checked: d.action === 'merge' && d.keep === t.guid, disabled: reviewLocked(),
         onchange: () => { d.action = 'merge'; d.keep = t.guid; renderReview(); }}),
       h('span', {text: 'Merge into ' + toolTitle(t)}))));
     (row.renumber_options || []).forEach(o => {
       const on = d.action === 'renumber' && d.renumberGuid === o.guid;
       const num = h('input', {type: 'number', min: '1', step: '1', value: on ? d.number : (o.number != null ? String(o.number) : ''),
-        disabled: !!S.results, title: 'Next unused tool number.',
+        disabled: reviewLocked(), title: 'Next unused tool number.',
         oninput: e => { d.action = 'renumber'; d.renumberGuid = o.guid; d.number = e.target.value; updateApply(); renderDedupeHint(row, hint); }});
       choices.appendChild(h('label', {class: 'opt'},
-        h('input', {type: 'radio', name: 'dd-' + row.id, checked: on, disabled: !!S.results,
+        h('input', {type: 'radio', name: 'dd-' + row.id, checked: on, disabled: reviewLocked(),
           onchange: () => { d.action = 'renumber'; d.renumberGuid = o.guid; d.number = num.value; renderReview(); }}),
         h('span', {text: 'Renumber ' + o.title + ' to '}), num));
     });
@@ -1672,6 +1672,12 @@ function presetDone() {
   return !!(S.results && (S.results.results || []).some(x => x.status === 'done'));
 }
 
+// The review views (Update Library, Audit, Clean, Dedupe) lock only when the apply actually
+// wrote something; a failed or refused apply leaves the rows editable to retry.
+function reviewLocked() {
+  return !!(S.results && (S.results.results || []).some(x => x.status === 'done'));
+}
+
 function presetReady() {
   const P = S.preset, v = P.view;
   if (!v || presetDone() || S.busy) return false;
@@ -1731,7 +1737,7 @@ function renderBar() {
   const preset = S.view === 'preset';
   const apply = $('btn-apply');
   $('btn-plan').classList.toggle('hidden', !preset && !!p && S.chooseCollapsed && !S.results);
-  apply.classList.toggle('hidden', preset ? !S.preset.view : (!p || !!S.results));
+  apply.classList.toggle('hidden', preset ? !S.preset.view : (!p || reviewLocked()));
   $('btn-push-next').classList.toggle('hidden', !(preset && S.preset.next));
   $('btn-save-doc').classList.toggle('hidden', !(preset && S.preset.view));
   // One default button: Apply while it is shown, otherwise Preview.
@@ -1747,7 +1753,7 @@ function renderBar() {
   } else {
     apply.title = '';
     apply.textContent = 'Apply';
-    apply.disabled = !p || !pendingWrites() || S.busy || !!S.results;
+    apply.disabled = !p || !pendingWrites() || S.busy || reviewLocked();
   }
 }
 

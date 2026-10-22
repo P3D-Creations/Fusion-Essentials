@@ -2156,6 +2156,12 @@ class TestSaveLibrary:
         assert app_data.library_label({}, HUB) in why and 'hub://' not in why
         assert HUB not in libraries.store
 
+    def test_an_offline_hub_write_is_refused_before_any_network_call(self, libraries, monkeypatch):
+        monkeypatch.setattr(library, '_is_offline', lambda: True)
+        ok, why = library.save_library(HUB, NEW, [1])
+        assert not ok and 'Fusion is offline' in why and 'Nothing was changed.' in why
+        assert libraries.calls == [] and libraries.store[HUB] == OLD
+
     def test_a_refused_delete_changes_nothing(self, libraries):
         libraries.delete_refuses = True
         ok, why = library.save_library(HUB, NEW, [1])
