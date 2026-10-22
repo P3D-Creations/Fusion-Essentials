@@ -397,6 +397,11 @@ def _open_palette(preselect):
         except Exception:
             pass
         try:
+            # Keep it floating: docking makes it snap to the browser and the window edges.
+            palette.dockingOption = adsk.core.PaletteDockingOptions.PaletteDockOptionsNone
+        except Exception:
+            pass
+        try:
             palette.setMinimumSize(420, 360)
         except Exception:
             pass
@@ -405,6 +410,10 @@ def _open_palette(preselect):
         # A palette left over by an earlier load of the add-in (its stop() did not delete it)
         # has no handler in this load: without one every page request goes unanswered.
         futil.add_handler(palette.incomingFromHTML, _from_palette, local_handlers=_palette_handlers)
+    try:
+        palette.dockingOption = adsk.core.PaletteDockingOptions.PaletteDockOptionsNone
+    except Exception:
+        pass
     palette.isVisible = True
     if preselect is not None:
         try:
