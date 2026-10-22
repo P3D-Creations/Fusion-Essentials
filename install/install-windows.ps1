@@ -70,7 +70,11 @@ try {
     Move-Item $Root $Dest
     Get-ChildItem -Path $Dest -Recurse -File | Unblock-File
 
-    $Version = (Get-Content (Join-Path $Dest "$Name.manifest") -Raw | ConvertFrom-Json).version
+    # The manifest's description object has an empty-string key, which Windows PowerShell 5.1's
+    # ConvertFrom-Json refuses, so the version is read with a pattern.
+    $Manifest = Get-Content (Join-Path $Dest "$Name.manifest") -Raw
+    $Version = [regex]::Match($Manifest, '"version"\s*:\s*"([^"]*)"').Groups[1].Value
+    if (-not $Version) { $Version = '(version not read)' }
     Finish @"
 Installed Fusion-Essentials $Version to:
   $Dest
