@@ -2161,6 +2161,8 @@ class TestSaveLibrary:
         ok, why = library.save_library(HUB, NEW, [1])
         assert not ok and 'Nothing was changed.' in why and 'Fusion did not delete the library.' in why
         assert libraries.calls == [('delete', HUB)] and libraries.store[HUB] == OLD
+        # A delete that did not take is not polled: offline, the 20 s wait only froze the UI.
+        assert libraries.waited[0] == 0.0
 
     def test_a_library_imported_under_another_name_is_removed_and_the_snapshot_restored(
             self, libraries):

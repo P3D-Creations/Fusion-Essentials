@@ -241,6 +241,10 @@ def _delete_hub(libs, url_text):
         answered, error = False, _logged('Fusion did not delete the library.', e)
     else:
         error = '' if answered else 'Fusion did not delete the library.'
+    if not answered:
+        # Nothing was deleted (offline, or the cloud refused), so there is nothing to wait for:
+        # polling the still-cached listing for DELETE_WAIT_S would only freeze the UI.
+        return 'there', error, answered
     deadline = _clock() + DELETE_WAIT_S
     while True:
         listed = _listed(libs, url_text)
