@@ -144,8 +144,10 @@ button.caret { border: none; background: none; padding: 0; min-height: 0; border
 .cands { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(260px, 100%), 1fr)); gap: 8px; padding: 8px;
   align-content: start; min-width: 0; }
 .cand { border: 1px solid var(--line2); padding: 6px 8px; min-width: 0; }
+.cand.capped { max-height: 360px; overflow-y: auto; }
 .cand.picked { border-color: var(--accent); background: var(--sel); }
 .cand.dim { opacity: .6; }
+.cand-lib { font-weight: 600; margin: 2px 0; }
 .ctl { display: flex; align-items: flex-start; font-weight: 600; margin-bottom: 4px; }
 .title { font-weight: 600; }
 .thumb { margin: 6px 0; height: 120px; display: flex; align-items: center; justify-content: center;
@@ -154,7 +156,9 @@ button.caret { border: none; background: none; padding: 0; min-height: 0; border
 .thumb.small { height: 40px; width: 64px; margin: 0; }
 .thumb.small svg { max-height: 36px; }
 .thumb .none { font-size: 11px; color: var(--muted); }
-.facts { color: var(--muted); font-size: 11px; margin: 2px 0 4px; }
+.facts { color: var(--fg); font-size: 11px; margin: 2px 0 6px; width: auto; }
+.facts td { padding: 1px 0; border-bottom: none; }
+.facts td.fprop { color: var(--muted); padding-right: 10px; white-space: nowrap; width: 1%; }
 .changes { margin-top: 6px; }
 .changes td:first-child { color: var(--muted); width: 38%; }
 .changes .before { color: var(--muted); }
@@ -437,7 +441,13 @@ function thumb(key, small) {
   else { box.appendChild(h('span', {class: 'none', text: 'No preview'})); }
   return box;
 }
-function factLine(facts) { return (facts && facts.length) ? h('div', {class: 'facts', text: facts.join(', ')}) : null; }
+// A tool's facts as a compact two-column table (property / value), [[label, value], ...].
+function factLine(facts) {
+  if (!facts || !facts.length) return null;
+  return h('table', {class: 'facts'}, facts.map(f => h('tr', {},
+    h('td', {class: 'fprop', text: f[0]}), h('td', {text: f[1]}))));
+}
+function factText(facts) { return (facts || []).map(f => f[0] ? f[0] + ' ' + f[1] : f[1]).join(', '); }
 const MACHINE_TIP = 'Machine folder. Set its maximum spindle speed in Settings > Tool Sync.';
 function capText(cap) { return 'Max ' + Math.round(cap) + ' rpm'; }
 function machineText(name, cap) {
@@ -1099,7 +1109,17 @@ function renderReview() {
   if (!p.rows.length) rows.appendChild(h('div', {class: 'muted', text: reviewHeadline()}));
   if (p.mode === 'clean') { if (p.rows.length) rows.appendChild(cleanTable(p.rows)); }
   else p.rows.forEach(row => rows.appendChild({pull: pullStrip, push: pushStrip, audit: auditRow, dedupe: dedupeGroup}[p.mode](row)));
+  replaceNotes(p).forEach(t => rows.appendChild(h('div', {class: 'muted small line', text: t})));
   updateApply();
+}
+
+// The hub-replace note, once for the whole page: a routine fact about how a hub library is saved,
+// not a per-card warning. Collected distinct across every card that carries it.
+function replaceNotes(p) {
+  const out = [];
+  const add = t => { if (t && out.indexOf(t) === -1) out.push(t); };
+  (p.rows || []).forEach(r => { add(r.replace_note); (r.candidates || []).forEach(c => add(c.replace_note)); });
+  return out;
 }
 
 function renderReviewControls() {
@@ -1287,12 +1307,13 @@ function pushStrip(row) {
   const cands = h('div', {class: 'cands'});
   row.candidates.forEach(c => {
     const cd = d.cands[c.ref];
-    cands.appendChild(h('div', {class: 'cand' + (cd.enabled ? ' picked' : ' dim')},
+    cands.appendChild(h('div', {class: 'cand capped' + (cd.enabled ? ' picked' : ' dim')},
       h('label', {class: 'ctl'}, h('input', {type: 'checkbox', checked: cd.enabled, disabled: !!S.results,
         onchange: e => { cd.enabled = e.target.checked; renderReview(); }}), h('span', {text: 'Update this library tool'})),
       h('div', {class: 'title', text: c.title}),
+      h('div', {class: 'cand-lib'}, h('span', {class: 'muted', text: 'Library: '}), c.library),
+      machineText(c.machine, c.cap),
       h('div', {}, rankText(c)), signalLine(c),
-      h('div', {class: 'muted', text: c.library}), machineText(c.machine, c.cap),
       (c.notes || []).map(n => h('div', {class: 'warn', text: n})),
       thumb(c.svg), factLine(c.facts),
       h('div', {class: 'line', style: 'font-weight:600', text: 'Copy'}),
@@ -1359,7 +1380,7 @@ function dedupeGroup(row) {
     h('tr', {}, h('th', {}), h('th', {text: 'Tool'}), h('th', {text: 'Number'}), h('th', {text: 'Operations'}), h('th', {})),
     row.tools.map(t => h('tr', {},
       h('td', {}, thumb(t.svg, true)),
-      h('td', {}, h('div', {text: t.title}), h('div', {class: 'muted small', text: t.facts.slice(0, 4).join(', ')}),
+      h('td', {}, h('div', {text: t.title}), h('div', {class: 'muted small', text: factText(t.facts.slice(0, 4))}),
         (t.differences || []).map(x => h('div', {class: 'muted small', text: x}))),
       h('td', {text: t.number}),
       h('td', {}, h('div', {text: String(t.uses)}), t.operations.length ? h('div', {class: 'muted small', text: t.operations.join(', ')}) : null),

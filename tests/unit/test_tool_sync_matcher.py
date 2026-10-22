@@ -310,7 +310,9 @@ class TestPipeToThePage:
         assert row['status'] == 'match' and row['chosen'] == '0'
         best, low = row['candidates']
         assert (best['rank']['label'], low['rank']['label']) == ('Best', 'Low')
-        assert 'Same Product ID X6564100.' in best['rank']['signals']
+        # Signals lead with a one-line match summary and drop every 'Same ...' statement.
+        assert best['rank']['signals'][0].startswith('Matched on Product ID')
+        assert not any('Same' in s for s in best['rank']['signals'])
         assert any(s.startswith('Vendor differs: Fraisa and Harvey Tool') for s in low['rank']['signals'])
         assert best['cols']['diameter'] == '6 mm' and best['cols']['library'] == 'Kern/Fraisa'
         assert best['cols']['number'] == 'T12'

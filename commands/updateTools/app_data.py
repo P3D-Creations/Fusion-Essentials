@@ -95,30 +95,31 @@ FACT_LENGTHS = (('Diameter', 'diameter_mm'), ('Flute length', 'flute_length_mm')
 
 
 def facts(summary):
-    """Short fact strings for a tool card ('Diameter 6 mm', '3 flutes'), in the tool's own unit."""
+    """[[label, value]] fact rows for a tool card (['Diameter', '6 mm']), in the tool's own unit.
+    The page renders them as a two-column table."""
     if not summary:
         return []
     inch = _inch(summary)
     out = []
     if summary.get('type'):
-        out.append(summary['type'][:1].upper() + summary['type'][1:])
+        out.append(['Type', summary['type'][:1].upper() + summary['type'][1:]])
     for label, key in FACT_LENGTHS:
         text = _length(summary, key, inch)
         if text is not None and not (key == 'corner_radius_mm' and summary.get(key) == 0):
-            out.append(f'{label} {text}')
+            out.append([label, text])
     flutes = summary.get('flutes')
     if _is_number(flutes) and flutes:
-        out.append(f"{flutes:g} {'flute' if flutes == 1 else 'flutes'}")
+        out.append(['Flutes', f'{flutes:g}'])
     if summary.get('number') is not None:
-        out.append(f"T{summary['number']}")
+        out.append(['Number', f"T{summary['number']}"])
     if summary.get('product_id'):
-        out.append(f"Product ID {summary['product_id']}")
+        out.append(['Product ID', summary['product_id']])
     if summary.get('vendor'):
-        out.append(summary['vendor'])
+        out.append(['Vendor', summary['vendor']])
     if summary.get('holder'):
-        out.append(f"Holder {summary['holder']}")
+        out.append(['Holder', summary['holder']])
     if summary.get('presets'):
-        out.append('Presets: ' + ', '.join(summary['presets']))
+        out.append(['Presets', ', '.join(summary['presets'])])
     return out
 
 
@@ -759,14 +760,65 @@ def reason_text(reason, inch=False):
 
 _SIGN_ORDER = {'+': 0, '-': 1, '~': 2, '.': 3}
 
+#: A reason's attribute name for the one-line summary, by code. '+' reasons name what the match
+#: rests on; '-' reasons name what differs. field_differs reads its own field label at use.
+_SUMMARY_ATTR = {
+    'product_id_equal': TOOL_FIELDS['product-id'], 'product_id_differs': TOOL_FIELDS['product-id'],
+    'same_library_copy': matching.METHOD_LABELS['guid'].lower(),
+    'vendor_equal': 'vendor', 'vendor_different': 'vendor',
+    'geometry_equal': 'geometry', 'diameter_differs': GEOMETRY_LABELS['DC'].lower(),
+    'type_differs': TOOL_FIELDS['type'].lower(),
+    'name_equal': TOOL_FIELDS['description'].lower(),
+    'name_differs': TOOL_FIELDS['description'].lower(),
+    'coating_differs': 'coating', 'name_size_differs': 'size',
+    'holder_equal': TOOL_FIELDS['holder'].lower(), 'holder_differs': TOOL_FIELDS['holder'].lower(),
+    'taper_equal': 'spindle taper', 'taper_differs': 'spindle taper',
+    'number_equal': TOOL_FIELDS['number'].lower(), 'preset_shared': 'preset names',
+}
+
+
+def _summary_attr(reason):
+    if reason['code'] == 'field_differs':
+        field = (reason.get('args') or {}).get('field', '')
+        return GEOMETRY_LABELS.get(field, field).lower()
+    return _SUMMARY_ATTR.get(reason['code'], '')
+
+
+def _distinct(items):
+    seen, out = set(), []
+    for x in items:
+        if x and x not in seen:
+            seen.add(x)
+            out.append(x)
+    return out
+
+
+def match_summary(reasons):
+    """One line naming what the match rests on and what differs ('Matched on geometry; product
+    ID, description differ'), or '' when nothing was matched on."""
+    matched = _distinct(_summary_attr(r) for r in reasons if r['sign'] == '+')
+    differ = _distinct(_summary_attr(r) for r in reasons if r['sign'] == '-')
+    if not matched:
+        return ''
+    line = 'Matched on ' + ', '.join(matched)
+    if differ:
+        line += '; ' + ', '.join(differ) + (' differ' if len(differ) > 1 else ' differs')
+    return line
+
 
 def rank_view(ranked, inch=False):
-    """{'tier', 'label', 'tip', 'score', 'signals': [sentence]} of one ranked candidate: the
-    reasons for, then against, then the differences and the missing fields."""
-    reasons = sorted(ranked.get('reasons') or (), key=lambda r: _SIGN_ORDER.get(r['sign'], 9))
+    """{'tier', 'label', 'tip', 'score', 'signals'} of one ranked candidate: a one-line match
+    summary, then only the specific differences. Agreeing fields are named in the summary, never
+    repeated as 'Same ...' lines."""
+    reasons = ranked.get('reasons') or ()
+    diffs = sorted((r for r in reasons if r['sign'] in ('-', '~')),
+                   key=lambda r: _SIGN_ORDER.get(r['sign'], 9))
+    summary = match_summary(reasons)
+    signals = ([sentence(summary)] if summary else []) \
+        + [sentence(reason_text(r, inch)) for r in diffs]
     return {'tier': ranked['tier'], 'label': TIER_LABELS.get(ranked['tier'], ''),
             'tip': TIER_TIPS.get(ranked['tier'], ''), 'score': ranked['score'],
-            'signals': [sentence(reason_text(r, inch)) for r in reasons]}
+            'signals': signals}
 
 
 def _master_view(master, library_url, rpm_cap, inch):
@@ -1030,7 +1082,8 @@ def push_plan(sources, libraries, method, settings, library_labels, svg_fn=None,
                 'clamps': {'with_presets': clamp_rows(cand['rpm_changes']['with_presets'], inch),
                            'without_presets': clamp_rows(cand['rpm_changes']['without_presets'],
                                                          inch)},
-                'enabled': cand['enabled'], 'notes': _write_notes(note_fn, cand['url']),
+                'enabled': cand['enabled'], 'notes': [],
+                'replace_note': _replace_note(note_fn, cand['url']),
                 'rank': rank_view(cand, inch),
                 'cols': columns(cand['summary'], short_path(cand['url']))})
             candidates.append(card)
@@ -1058,9 +1111,11 @@ def _revoke_shared(page, state):
                                      'Check it for one of them.')
 
 
-def _write_notes(note_fn, url):
+def _replace_note(note_fn, url):
+    """The one-off note a write to this library carries (the hub replace warning), as a sentence
+    or ''. The page states it once under the results, not on every card."""
     note = note_fn(url) if note_fn else ''
-    return [sentence(note)] if note else []
+    return sentence(note) if note else ''
 
 
 def _library_write(row_id, ref, url, index, before, after, name, target):
@@ -1152,8 +1207,8 @@ def audit_plan(libraries, settings, library_labels, svg_fn=None, note_fn=None):
         card.update({'id': row_id, 'library': library_label(library_labels, row['url']),
                      'machine': row['machine'], 'cap': row['rpm_cap'],
                      'clamps': clamp_rows(row['rpm_changes'], _inch(row['before'])),
-                     'enabled': True,
-                     'notes': _write_notes(note_fn, row['url'])})
+                     'enabled': True, 'notes': [],
+                     'replace_note': _replace_note(note_fn, row['url'])})
         page.append(card)
     return page, state
 

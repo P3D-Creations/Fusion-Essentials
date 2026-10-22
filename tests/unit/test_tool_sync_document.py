@@ -2337,7 +2337,9 @@ class TestEnginesThroughTheirAdapters:
                                           'tool': tool('a', description='New')}], False)
         rows, _ = app_data.push_plan(sources, [{'url': HUB, 'tools': [(0, tool('lib'))]}],
                                      'product_id', {}, {}, None, library.write_note)
-        assert rows[0]['candidates'][0]['notes'] == [library.HUB_REPLACE_NOTE]
+        # The hub replace note is a page-level fact in 'replace_note', not a per-card warning.
+        assert rows[0]['candidates'][0]['notes'] == []
+        assert rows[0]['candidates'][0]['replace_note'] == library.HUB_REPLACE_NOTE
 
 
 # ---------------------------------------------------------------------------------------------

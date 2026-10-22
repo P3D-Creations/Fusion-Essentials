@@ -18,6 +18,7 @@ from test_tool_sync_core import PRESET, TOOL, _lib_tool, _load, tool
 app_data = _load('app_data')
 machines, sync = _load('machines'), _load('sync')
 document_tools, presets = _load('document_tools'), _load('presets')
+matching = _load('matching')
 
 KERN_URL = 'hub://Shop Hub/Kern/Fraisa.hub'
 KERN = machines.rpm_key('hub://Shop Hub/Kern')
@@ -400,9 +401,12 @@ class TestPushWrites:
         note = lambda url: 'saved by replacing it' if url.startswith('hub://') else ''  # noqa: E731
         sources = app_data.push_sources([_entry('1', 'Face', tool(description='Renamed'))], False)
         rows, _ = app_data.push_plan(sources, libs, 'product_id', {}, {}, None, note)
-        assert [c['notes'] for c in rows[0]['candidates']] == [['Saved by replacing it.'], []]
+        # The hub replace note is a page-level fact in 'replace_note', never a per-card warning.
+        assert [c['notes'] for c in rows[0]['candidates']] == [[], []]
+        assert [c['replace_note'] for c in rows[0]['candidates']] == ['Saved by replacing it.', '']
         audit, _ = app_data.audit_plan(libs, {KERN: {'default': 6000}}, {}, None, note)
-        assert [r['notes'] for r in audit] == [['Saved by replacing it.']]
+        assert [r['notes'] for r in audit] == [[]]
+        assert [r['replace_note'] for r in audit] == ['Saved by replacing it.']
 
 
 class TestLibraryWrites:
@@ -432,6 +436,33 @@ class TestAudit:
         assert [r['status'] for r in results] == ['skipped']
 
 
+class TestMatchSignals:
+    def test_summary_names_matched_then_differing_attributes(self):
+        reasons = [matching._reason('geometry_equal', '+'),
+                   matching._reason('product_id_differs', '-', a='X1', b='X2'),
+                   matching._reason('vendor_different', '-', a='A', b='B')]
+        assert app_data.match_summary(reasons) == 'Matched on geometry; Product ID, vendor differ'
+
+    def test_one_differing_attribute_reads_differs(self):
+        reasons = [matching._reason('geometry_equal', '+'),
+                   matching._reason('product_id_differs', '-', a='X1', b='X2')]
+        assert app_data.match_summary(reasons) == 'Matched on geometry; Product ID differs'
+
+    def test_summary_is_blank_when_nothing_was_matched_on(self):
+        assert app_data.match_summary([matching._reason('vendor_different', '-', a='A', b='B')]) == ''
+
+    def test_signals_lead_with_the_summary_and_drop_every_same_line(self):
+        ranked = {'tier': 'likely', 'score': 80, 'reasons': [
+            matching._reason('product_id_equal', '+', value='X1'),
+            matching._reason('vendor_equal', '+', a='D', b='D'),
+            matching._reason('geometry_equal', '+'),
+            matching._reason('name_differs', '~', a='A', b='B')]}
+        sig = app_data.rank_view(ranked)['signals']
+        assert sig[0] == 'Matched on Product ID, vendor, geometry.'
+        assert not any('Same' in s for s in sig)
+        assert any(s.startswith('Description differs') for s in sig)
+
+
 class TestFormatting:
     def test_values_read_plainly(self):
         assert app_data.fmt(None) == 'None' and app_data.fmt(59.379999999999995) == '59.38'
@@ -439,13 +470,15 @@ class TestFormatting:
         assert '{' not in app_data.fmt({'b': 1, 'a': 2})
 
     def test_inch_tool_facts_stay_in_inches(self):
+        # facts() is a two-column [label, value] table, not a comma list; the page renders it so.
         facts = app_data.facts(_load('toolrecord').summarize(tool()))
-        assert facts == ['Bull nose end mill', 'Diameter 0.25 in', 'Flute length 0.375 in',
-                         'Length below holder 1.5 in', 'Overall length 4 in',
-                         'Corner radius 0.01 in', '3 flutes', 'T78', 'Product ID AC-3156', 'ACME',
-                         'Holder HSK40E-SF.25', 'Presets: Slotting']
+        assert facts == [['Type', 'Bull nose end mill'], ['Diameter', '0.25 in'],
+                         ['Flute length', '0.375 in'], ['Length below holder', '1.5 in'],
+                         ['Overall length', '4 in'], ['Corner radius', '0.01 in'], ['Flutes', '3'],
+                         ['Number', 'T78'], ['Product ID', 'AC-3156'], ['Vendor', 'ACME'],
+                         ['Holder', 'HSK40E-SF.25'], ['Presets', 'Slotting']]
         one = app_data.facts({'unit': 'millimeters', 'diameter_mm': 6.0, 'flutes': 1})
-        assert one == ['Diameter 6 mm', '1 flute']
+        assert one == [['Diameter', '6 mm'], ['Flutes', '1']]
 
     def test_summary_counts_each_outcome(self):
         lines = [app_data.result_line('r', s, '') for s in ('done', 'done', 'failed', 'skipped')]
@@ -1014,14 +1047,25 @@ vm.runInContext(script + `
   const settle = async () => { for (let i = 0; i < 30; i++) await new Promise(r => __immediate(r)); };
   const button = id => { const b = $(id); return {text: b.textContent, hidden: b.classList.contains('hidden'),
     default: b.classList.contains('default'), disabled: b.disabled}; };
-  const rows = () => $('preset').all(e => e.tagName === 'TR').slice(1).map(tr => [tr.children[0].textContent, tr.classList.contains('muted')]);
+  const within = (el, cls) => { for (let n = el.parentNode; n; n = n.parentNode) if (n.classList && n.classList.contains(cls)) return true; return false; };
+  // The preset's change table rows only (its table is '.changes.diff'); the facts table is also TRs.
+  const rows = () => $('preset').all(e => e.tagName === 'TR' && within(e, 'diff') && e.children[0] && e.children[0].tagName === 'TD')
+    .map(tr => [tr.children[0].textContent, tr.classList.contains('muted')]);
+  const hasClass = (el, cls) => !!el.classList && el.classList.contains(cls);
+  const review = () => { const r = $('review-rows'); return {
+    text: r.textContent,
+    factTables: r.all(e => e.tagName === 'TABLE' && hasClass(e, 'facts')).length,
+    capped: r.all(e => e.tagName === 'DIV' && hasClass(e, 'cand') && hasClass(e, 'capped')).length,
+    libs: r.all(e => hasClass(e, 'cand-lib')).map(e => e.textContent),
+    footnotes: r.children.filter(e => e.tagName === 'DIV' && hasClass(e, 'muted') && hasClass(e, 'small') && hasClass(e, 'line')).map(e => e.textContent),
+    warns: r.all(e => hasClass(e, 'warn')).map(e => e.textContent)}; };
   const snap = () => ({
     plans: __sent.filter(s => s[0] === 'plan').map(s => s[1]), applies: __sent.filter(s => s[0] === 'apply').map(s => s[1]),
     apply: button('btn-apply'), saveDoc: button('btn-save-doc'), next: button('btn-push-next'), rows: rows(),
     text: $('preset').textContent, toggle: $('btn-preset-fields') ? $('btn-preset-fields').textContent : '',
     fields: $('preset').all(e => (e.id || '').startsWith('preset-field-')).map(e => [e.id.slice(13), e.checked, e.parentNode.textContent, e.disabled]),
     nameFocused: !!document.activeElement && document.activeElement === $('preset-name'),
-    msg: $('msg').textContent, shownWhenSent: __sent.map(s => s[2])});
+    review: review(), msg: $('msg').textContent, shownWhenSent: __sent.map(s => s[2])});
   const out = [];
   await settle();
   for (const [what, id, arg] of __scenario.steps) {
@@ -1234,3 +1278,55 @@ class TestSavePresetPage:
         assert after['saveDoc']['disabled'] is False
         assert '1 failed' in after['msg']
         assert all(not field[3] for field in after['fields'])
+
+
+class TestPushReviewPage:
+    PAIRS = TestDialogRoute.PAIRS           # Datron and Kern hub libraries
+    OP = _op('1', 'Face', tool(description='Renamed'), machine=DATRON)
+    HUB_NOTE = 'This hub library is saved by replacing it.'
+
+    def _scenario(self, steps):
+        facts_out = app_data.document_facts([self.OP], ['1'],
+                                            [{'id': 's1', 'name': 'Setup1', 'machine': DATRON}])
+        suggestions = app_data.machine_suggestions([self.OP], self.PAIRS, {})
+        tree = app_data.library_tree(self.PAIRS, {})
+        labels = {url: disp for url, disp in self.PAIRS}
+        lib_url = self.PAIRS[0][0]
+        note = lambda url: self.HUB_NOTE if url.startswith('hub://') else ''  # noqa: E731
+        thumbs = app_data.Thumbs(_svg)
+        sources = app_data.push_sources([_entry('1', 'Face', tool(description='Renamed'))], False)
+        rows, _ = app_data.push_plan(sources, [{'url': lib_url, 'tools': [(0, _lib_tool())]}],
+                                     'product_id', {}, labels, thumbs, note)
+        plan_reply = {'ok': True, 'plan_id': 1, 'mode': 'push', 'rows': rows, 'notes': [],
+                      'svgs': thumbs.svgs}
+        preselect = {'mode': 'push', 'scope': 'selected', 'operation_ids': ['1'],
+                     'source': 'context_menu'}
+        init = {'ok': True, 'document': {'name': 'Doc', 'has_cam': True}, 'facts': facts_out,
+                'suggestions': suggestions,
+                'libraries': {'tree': tree, 'count': len(self.PAIRS), 'notes': []},
+                'settings': {'method': 'product_id',
+                             'methods': [{'key': 'product_id', 'label': 'Product ID'}],
+                             'groups': [], 'default_groups': sync.DEFAULT_GROUPS, 'columns': []},
+                'dialog_buttons': [], 'engine': [], 'preselect': preselect, 'route': None}
+        apply_reply = {'ok': True, 'summary': '1 updated', 'results': []}
+        return rows, {'steps': steps, 'replies': {'init': [init], 'plan': [plan_reply],
+                                                   'apply': [apply_reply]}}
+
+    def test_a_calm_dense_card_table_facts_a_named_library_one_page_level_note(self, tmp_path):
+        rows, scenario = self._scenario([['click', 'btn-plan'], ['snap']])
+        (shown,) = _run_page(tmp_path, scenario)
+        assert len(shown['plans']) == 1, 'the push preview never reached the page'
+        r = shown['review']
+        # Height-capped card that scrolls on its own.
+        assert r['capped'] == 1
+        # Facts are a two-column table (the left card and the candidate), never a comma list.
+        assert r['factTables'] == 2
+        # The library is named prominently, by its display name, not the raw hub:// url.
+        assert r['libs'] == ['Library: hub/P3D/Datron/Fraisa.hub']
+        assert 'hub://' not in r['text']
+        # The hub replace note is stated once for the page, muted, not per-card yellow.
+        assert r['footnotes'] == [self.HUB_NOTE]
+        assert self.HUB_NOTE not in r['warns']
+        assert rows[0]['candidates'][0]['replace_note'] == self.HUB_NOTE
+        # No 'Same ...' statement survives anywhere on the card.
+        assert 'Same ' not in r['text']
