@@ -471,14 +471,20 @@ class TestFormatting:
 
     def test_inch_tool_facts_stay_in_inches(self):
         # facts() is a two-column [label, value] table, not a comma list; the page renders it so.
+        # Presets carry the names as a list so the page can stack them one per line.
         facts = app_data.facts(_load('toolrecord').summarize(tool()))
         assert facts == [['Type', 'Bull nose end mill'], ['Diameter', '0.25 in'],
                          ['Flute length', '0.375 in'], ['Length below holder', '1.5 in'],
                          ['Overall length', '4 in'], ['Corner radius', '0.01 in'], ['Flutes', '3'],
                          ['Number', 'T78'], ['Product ID', 'AC-3156'], ['Vendor', 'ACME'],
-                         ['Holder', 'HSK40E-SF.25'], ['Presets', 'Slotting']]
+                         ['Holder', 'HSK40E-SF.25'], ['Presets', ['Slotting']]]
         one = app_data.facts({'unit': 'millimeters', 'diameter_mm': 6.0, 'flutes': 1})
         assert one == [['Diameter', '6 mm'], ['Flutes', '1']]
+
+    def test_presets_are_a_list_so_the_page_stacks_them(self):
+        two = tool(**{'start-values': {'presets': [PRESET, dict(PRESET, name='Finish', guid='p-9')]}})
+        facts = app_data.facts(_load('toolrecord').summarize(two))
+        assert ['Presets', ['Slotting', 'Finish']] in facts
 
     def test_summary_counts_each_outcome(self):
         lines = [app_data.result_line('r', s, '') for s in ('done', 'done', 'failed', 'skipped')]
@@ -1052,11 +1058,19 @@ vm.runInContext(script + `
   const rows = () => $('preset').all(e => e.tagName === 'TR' && within(e, 'diff') && e.children[0] && e.children[0].tagName === 'TD')
     .map(tr => [tr.children[0].textContent, tr.classList.contains('muted')]);
   const hasClass = (el, cls) => !!el.classList && el.classList.contains(cls);
+  // The number of stacked lines in each facts table's Presets cell (a comma string would be 0).
+  const presetRows = root => root.all(e => e.tagName === 'TR' && e.children[0] && e.children[0].textContent === 'Presets')
+    .map(tr => tr.children[1].all(x => x.tagName === 'DIV').length);
   const review = () => { const r = $('review-rows'); return {
     text: r.textContent,
     factTables: r.all(e => e.tagName === 'TABLE' && hasClass(e, 'facts')).length,
     capped: r.all(e => e.tagName === 'DIV' && hasClass(e, 'cand') && hasClass(e, 'capped')).length,
+    cards: r.all(e => e.tagName === 'DIV' && hasClass(e, 'cand')).length,
     libs: r.all(e => hasClass(e, 'cand-lib')).map(e => e.textContent),
+    libTitles: r.all(e => hasClass(e, 'cand-lib')).map(e => e.attrs.title),
+    tips: r.all(e => hasClass(e, 'tip')).map(e => e.attrs.title),
+    showMore: r.all(e => e.tagName === 'BUTTON' && /^Show (more|fewer)/.test(e.textContent)).map(e => e.textContent),
+    presetRows: presetRows(r),
     footnotes: r.children.filter(e => e.tagName === 'DIV' && hasClass(e, 'muted') && hasClass(e, 'small') && hasClass(e, 'line')).map(e => e.textContent),
     warns: r.all(e => hasClass(e, 'warn')).map(e => e.textContent)}; };
   const snap = () => ({
@@ -1065,6 +1079,7 @@ vm.runInContext(script + `
     text: $('preset').textContent, toggle: $('btn-preset-fields') ? $('btn-preset-fields').textContent : '',
     fields: $('preset').all(e => (e.id || '').startsWith('preset-field-')).map(e => [e.id.slice(13), e.checked, e.parentNode.textContent, e.disabled]),
     nameFocused: !!document.activeElement && document.activeElement === $('preset-name'),
+    presetFactLines: presetRows($('preset')),
     review: review(), msg: $('msg').textContent, shownWhenSent: __sent.map(s => s[2])});
   const out = [];
   await settle();
@@ -1266,6 +1281,11 @@ class TestSavePresetPage:
         assert (sent['name'], sent['action'], sent['update_library']) == ('Fin', 'new', one_shot)
         assert pressed['shownWhenSent'][-2:] == [busy, busy]
 
+    def test_the_tool_facts_stack_presets_one_per_line(self, tmp_path):
+        _view, scenario = self._scenario([['snap']])
+        (opened,) = _run_page(tmp_path, scenario)
+        assert opened['presetFactLines'] == [1]   # one preset, its own line, not a comma cell
+
     def test_a_failed_save_leaves_the_view_editable_to_retry(self, tmp_path):
         # A Save that wrote nothing must not grey the view out: the owner has to change a field
         # and try again. Only a write that reports a 'done' row locks the inputs.
@@ -1285,18 +1305,20 @@ class TestPushReviewPage:
     OP = _op('1', 'Face', tool(description='Renamed'), machine=DATRON)
     HUB_NOTE = 'This hub library is saved by replacing it.'
 
-    def _scenario(self, steps):
+    def _scenario(self, steps, libs=None, source=None, method='product_id', labels=None):
         facts_out = app_data.document_facts([self.OP], ['1'],
                                             [{'id': 's1', 'name': 'Setup1', 'machine': DATRON}])
         suggestions = app_data.machine_suggestions([self.OP], self.PAIRS, {})
         tree = app_data.library_tree(self.PAIRS, {})
-        labels = {url: disp for url, disp in self.PAIRS}
+        labels = labels if labels is not None else {url: disp for url, disp in self.PAIRS}
         lib_url = self.PAIRS[0][0]
         note = lambda url: self.HUB_NOTE if url.startswith('hub://') else ''  # noqa: E731
         thumbs = app_data.Thumbs(_svg)
-        sources = app_data.push_sources([_entry('1', 'Face', tool(description='Renamed'))], False)
-        rows, _ = app_data.push_plan(sources, [{'url': lib_url, 'tools': [(0, _lib_tool())]}],
-                                     'product_id', {}, labels, thumbs, note)
+        sources = app_data.push_sources([_entry('1', 'Face', source or tool(description='Renamed'))],
+                                        False)
+        rows, _ = app_data.push_plan(sources,
+                                     libs or [{'url': lib_url, 'tools': [(0, _lib_tool())]}],
+                                     method, {}, labels, thumbs, note)
         plan_reply = {'ok': True, 'plan_id': 1, 'mode': 'push', 'rows': rows, 'notes': [],
                       'svgs': thumbs.svgs}
         preselect = {'mode': 'push', 'scope': 'selected', 'operation_ids': ['1'],
@@ -1321,12 +1343,71 @@ class TestPushReviewPage:
         assert r['capped'] == 1
         # Facts are a two-column table (the left card and the candidate), never a comma list.
         assert r['factTables'] == 2
-        # The library is named prominently, by its display name, not the raw hub:// url.
-        assert r['libs'] == ['Library: hub/P3D/Datron/Fraisa.hub']
-        assert 'hub://' not in r['text']
+        # The library is named by its folders and name only: no 'hub/' word, no active-hub name.
+        assert r['libs'] == ['Library: Datron/Fraisa']
+        assert 'hub://' not in r['text'] and 'P3D' not in r['text']
+        # The full path stays on hover.
+        assert r['libTitles'] == ['hub/P3D/Datron/Fraisa.hub']
+        # The match summary is not shown openly; it waits behind the '?' (its title/aria-label).
+        assert 'Matched on' not in r['text']
+        assert any(t.startswith('Matched on Product ID') for t in r['tips'])
         # The hub replace note is stated once for the page, muted, not per-card yellow.
         assert r['footnotes'] == [self.HUB_NOTE]
         assert self.HUB_NOTE not in r['warns']
         assert rows[0]['candidates'][0]['replace_note'] == self.HUB_NOTE
         # No 'Same ...' statement survives anywhere on the card.
         assert 'Same ' not in r['text']
+
+    # Two libraries matched separately; the stronger match must sort ahead of the weaker one.
+    # A blank product id with a differing description scores a 'possible' - a real, weaker match.
+    STRONG = {'url': 'hub://P3D/Datron/Strong.hub', 'tools': [(0, _lib_tool(guid='strong'))]}
+    MID = {'url': 'hub://P3D/Datron/Mid.hub',
+           'tools': [(0, _lib_tool(guid='mid', description='Mid bull', **{'product-id': ''}))]}
+    WEAK = {'url': 'hub://P3D/Datron/Weak.hub',
+            'tools': [(0, _lib_tool(guid='weak', description='Weak bull', **{'product-id': ''}))]}
+
+    def test_candidates_are_ranked_best_first_across_libraries(self):
+        sources = app_data.push_sources([_entry('1', 'Face', tool())], False)
+        rows, _ = app_data.push_plan(sources, [self.WEAK, self.STRONG], 'auto', {}, {})
+        assert [c['rank']['tier'] for c in rows[0]['candidates']] == ['certain', 'possible']
+
+    def test_tied_candidates_keep_a_stable_order_and_ref_still_points_at_its_row(self):
+        a = {'url': 'hub://P3D/A/One.hub', 'tools': [(0, _lib_tool(guid='a'))]}
+        b = {'url': 'hub://P3D/B/Two.hub', 'tools': [(0, _lib_tool(guid='b'))]}
+        sources = app_data.push_sources([_entry('1', 'Face', tool())], False)
+        rows, state = app_data.push_plan(sources, [a, b], 'auto', {}, {})
+        urls = [state['rows']['s0']['candidates'][int(c['ref'])]['url']
+                for c in rows[0]['candidates']]
+        assert urls == ['hub://P3D/A/One.hub', 'hub://P3D/B/Two.hub']
+
+    def test_only_the_best_shows_until_show_more_and_apply_writes_the_enabled(self, tmp_path):
+        labels = {url: disp for url, disp in self.PAIRS}
+        for lib in (self.STRONG, self.MID, self.WEAK):
+            labels[lib['url']] = 'hub/P3D/Datron/' + lib['url'].rsplit('/', 1)[1]
+        _rows, scenario = self._scenario(
+            [['click', 'btn-plan'], ['snap'],
+             ['click', 'push-more-s0'], ['snap'],
+             ['check', 'cand-s0-1', True], ['snap'],
+             ['click', 'push-more-s0'], ['snap'],
+             ['click', 'btn-apply'], ['snap']],
+            libs=[self.STRONG, self.MID, self.WEAK], source=tool(), method='auto', labels=labels)
+        start, expanded, enabled, collapsed, applied = _run_page(tmp_path, scenario)
+        assert start['review']['cards'] == 1 and start['review']['showMore'] == ['Show more (2)']
+        assert expanded['review']['cards'] == 3 and expanded['review']['showMore'] == ['Show fewer']
+        assert enabled['review']['cards'] == 3
+        # Show fewer collapses the rest, but the candidate the viewer enabled stays visible.
+        assert collapsed['review']['cards'] == 2
+        assert collapsed['review']['showMore'] == ['Show more (1)']
+        # Apply writes every enabled candidate, collapsed or not; the hidden one is left out.
+        sent = {c['ref']: c['enabled'] for c in applied['applies'][0]['rows'][0]['candidates']}
+        assert sent == {'0': True, '1': True, '2': False}
+
+    def test_presets_render_one_per_line_on_the_card(self, tmp_path):
+        lib = _lib_tool(**{'start-values': {'presets': [PRESET,
+                                                        dict(PRESET, name='Finish', guid='p-9')]}})
+        _rows, scenario = self._scenario([['click', 'btn-plan'], ['snap']],
+                                         libs=[{'url': self.PAIRS[0][0], 'tools': [(0, lib)]}])
+        (shown,) = _run_page(tmp_path, scenario)
+        # The document tool has one preset, the candidate two: each name on its own line, never a
+        # comma-joined cell.
+        assert shown['review']['presetRows'] == [1, 2]

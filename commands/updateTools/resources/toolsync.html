@@ -181,6 +181,8 @@ table.picker .thumb.small { height: 28px; width: 44px; }
 table.picker .thumb.small svg { max-height: 26px; }
 .rank { font-weight: 600; }
 .rank.possible, .rank.low { font-weight: normal; color: var(--muted); }
+.rankline { display: flex; align-items: baseline; gap: 6px; margin: 2px 0; }
+button.link.tip { font-weight: 600; min-width: 14px; text-align: center; }
 .detail { margin-top: 8px; }
 .doc-group { background: var(--panel); border: 1px solid var(--line); margin-bottom: 10px; }
 .doc-group .group-body > div { margin: 3px 0; }
@@ -445,7 +447,8 @@ function thumb(key, small) {
 function factLine(facts) {
   if (!facts || !facts.length) return null;
   return h('table', {class: 'facts'}, facts.map(f => h('tr', {},
-    h('td', {class: 'fprop', text: f[0]}), h('td', {text: f[1]}))));
+    h('td', {class: 'fprop', text: f[0]}),
+    h('td', {}, Array.isArray(f[1]) ? f[1].map(v => h('div', {text: v})) : f[1]))));
 }
 function factText(facts) { return (facts || []).map(f => f[0] ? f[0] + ' ' + f[1] : f[1]).join(', '); }
 const MACHINE_TIP = 'Machine folder. Set its maximum spindle speed in Settings > Tool Sync.';
@@ -1001,7 +1004,7 @@ function initDecisions() {
       row.candidates.forEach(c => {
         cands[c.ref] = {enabled: c.enabled, groups: new Set([...S.groupDefaults.push].filter(g => !(g in c.refused)))};
       });
-      S.dec[row.id] = {update_document: false, cands: cands};
+      S.dec[row.id] = {update_document: false, cands: cands, showMore: false};
     } else if (p.mode === 'dedupe') {
       const opt = (row.renumber_options || [])[0];
       S.dec[row.id] = row.status === 'identical'
@@ -1160,6 +1163,13 @@ function rankText(c) {
 function signalLine(c) {
   return c.rank && c.rank.signals.length ? h('div', {class: 'muted small', text: c.rank.signals.join(' ')}) : null;
 }
+// The rank, shown openly; a "?" discloses the match summary and the differences on hover or focus.
+function rankLine(c) {
+  const sig = c.rank && c.rank.signals.length ? c.rank.signals.join(' ') : '';
+  return h('div', {class: 'rankline'}, rankText(c), sig
+    ? h('button', {type: 'button', class: 'link tip', title: sig, 'aria-label': 'Why this rank: ' + sig, text: '?'})
+    : null);
+}
 function noMatchText(where) {
   const m = S.lastRequest.method;
   return 'No tool in ' + where + ' matches' + (m === 'auto' ? '.' : ' by ' + methodLabel(m) + '.');
@@ -1305,21 +1315,31 @@ function pushStrip(row) {
     if (docOutcome) left.appendChild(docOutcome);
   }
   const cands = h('div', {class: 'cands'});
-  row.candidates.forEach(c => {
+  const card = c => {
     const cd = d.cands[c.ref];
-    cands.appendChild(h('div', {class: 'cand capped' + (cd.enabled ? ' picked' : ' dim')},
-      h('label', {class: 'ctl'}, h('input', {type: 'checkbox', checked: cd.enabled, disabled: reviewLocked(),
+    return h('div', {class: 'cand capped' + (cd.enabled ? ' picked' : ' dim')},
+      h('label', {class: 'ctl'}, h('input', {id: 'cand-' + row.id + '-' + c.ref, type: 'checkbox',
+        checked: cd.enabled, disabled: reviewLocked(),
         onchange: e => { cd.enabled = e.target.checked; renderReview(); }}), h('span', {text: 'Update this library tool'})),
       h('div', {class: 'title', text: c.title}),
-      h('div', {class: 'cand-lib'}, h('span', {class: 'muted', text: 'Library: '}), c.library),
+      h('div', {class: 'cand-lib', title: c.library_full || c.library}, h('span', {class: 'muted', text: 'Library: '}), c.library),
       machineText(c.machine, c.cap),
-      h('div', {}, rankText(c)), signalLine(c),
+      rankLine(c),
       (c.notes || []).map(n => h('div', {class: 'warn', text: n})),
       thumb(c.svg), factLine(c.facts),
       h('div', {class: 'line', style: 'font-weight:600', text: 'Copy'}),
       groupBoxes(cd.groups, c.refused, () => renderReview()),
-      refusedList(c.refused), changeTable(c.changes, cd.groups), clampList(clampsFor(c, cd), c.cap), outcomeFor(row.id, c.ref)));
-  });
+      refusedList(c.refused), changeTable(c.changes, cd.groups), clampList(clampsFor(c, cd), c.cap), outcomeFor(row.id, c.ref));
+  };
+  // Show the best match and any the viewer enabled; the rest wait behind Show more. Collapsing is
+  // display only - a collapsed candidate the viewer enabled stays enabled and is still written.
+  const base = new Set(row.candidates.filter(c => d.cands[c.ref].enabled).map(c => c.ref));
+  if (row.candidates.length) base.add(row.candidates[0].ref);
+  const hidden = row.candidates.length - base.size;
+  row.candidates.forEach(c => { if (d.showMore || base.has(c.ref)) cands.appendChild(card(c)); });
+  if (hidden > 0) cands.appendChild(h('div', {class: 'line'}, h('button', {class: 'link', id: 'push-more-' + row.id,
+    text: d.showMore ? 'Show fewer' : 'Show more (' + hidden + ')',
+    onclick: () => { d.showMore = !d.showMore; renderReview(); }})));
   if (!row.candidates.length) cands.appendChild(h('div', {class: 'muted', text: noMatchText('the selected libraries')}));
   return h('div', {class: 'strip'}, left, cands);
 }

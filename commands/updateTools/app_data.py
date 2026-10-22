@@ -96,7 +96,8 @@ FACT_LENGTHS = (('Diameter', 'diameter_mm'), ('Flute length', 'flute_length_mm')
 
 def facts(summary):
     """[[label, value]] fact rows for a tool card (['Diameter', '6 mm']), in the tool's own unit.
-    The page renders them as a two-column table."""
+    The page renders them as a two-column table; Presets carries the names as a list, one per
+    line."""
     if not summary:
         return []
     inch = _inch(summary)
@@ -119,7 +120,7 @@ def facts(summary):
     if summary.get('holder'):
         out.append(['Holder', summary['holder']])
     if summary.get('presets'):
-        out.append(['Presets', ', '.join(summary['presets'])])
+        out.append(['Presets', list(summary['presets'])])
     return out
 
 
@@ -366,6 +367,8 @@ TIER_TIPS = {
     'low': 'The vendors differ. Select it only when it is the same tool.',
 }
 _SCOPE_WORDS = ('hub', 'cloud', 'local', 'hub libraries')
+#: Matching tier -> its rank for sorting candidate cards, best first (matching.TIERS order).
+_TIER_ORDER = {tier: n for n, tier in enumerate(matching.TIERS)}
 
 
 def _setting(settings, key, default=None):
@@ -433,6 +436,19 @@ def short_path(url):
     if parts and parts[-1].lower().endswith('.hub'):
         parts[-1] = parts[-1][:-4]
     return '/'.join(parts)
+
+
+def short_label(labels, url):
+    """A library's display path for a card: the folders and library name, without the location
+    word, the hub name and the .hub extension ('Datron/Fraisa'). library_label still holds the
+    full path for the card's hover title."""
+    full = library_label(labels, url)
+    parts = [p for p in full.split('/') if p]
+    if parts and parts[0].casefold() in _SCOPE_WORDS:
+        parts = parts[2:] if parts[0].casefold() == 'hub' and len(parts) > 2 else parts[1:]
+    if parts and parts[-1].casefold().endswith('.hub'):
+        parts[-1] = parts[-1][:-4]
+    return '/'.join(parts) or full
 
 
 def pull_options(settings, url, suggestion, rpm_cap, masters):
@@ -1074,7 +1090,8 @@ def push_plan(sources, libraries, method, settings, library_labels, svg_fn=None,
             card = _card(cand['before'], cand['summary'], thumbs)
             inch = _inch(cand['before'])
             card.update({
-                'ref': str(k), 'library': library_label(library_labels, cand['url']),
+                'ref': str(k), 'library': short_label(library_labels, cand['url']),
+                'library_full': library_label(library_labels, cand['url']),
                 'machine': cand['machine'], 'cap': cand['rpm_cap'],
                 'changes': change_rows([c for g in sync.GROUPS
                                         for c in cand['changes'].get(g, [])], inch),
@@ -1087,6 +1104,10 @@ def push_plan(sources, libraries, method, settings, library_labels, svg_fn=None,
                 'rank': rank_view(cand, inch),
                 'cols': columns(cand['summary'], short_path(cand['url']))})
             candidates.append(card)
+        # Candidates matched library by library; show them best match first, ties stable. 'ref'
+        # still indexes the engine rows in state, so reordering the cards does not move the writes.
+        candidates.sort(key=lambda c: (_TIER_ORDER.get(c['rank']['tier'], len(matching.TIERS)),
+                                        -c['rank']['score']))
         page.append({'id': row_id, 'status': 'match' if engine else 'none', 'left': left,
                      'candidates': candidates})
     _revoke_shared(page, state)
