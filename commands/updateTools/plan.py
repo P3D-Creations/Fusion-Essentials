@@ -280,6 +280,14 @@ FULL_WIDTH_REL_TOL = 1e-3
 OPTIONAL_FIELDS = {'stepdown': ('tool_stepdown', 'stepdown', 'use-stepdown'),
                    'stepover': ('tool_stepover', 'stepover', 'use-stepover'),
                    'ramp_angle': ('tool_rampAngle', 'ramp-angle', None)}
+#: The Use box of a flagged field: off, the preset does not use it (flag False, no key written).
+USE_FIELDS = {'stepdown': 'use_stepdown', 'stepover': 'use_stepover'}
+#: Save Preset's check boxes, in page order: the Use boxes and the OPTIONAL_FIELDS.
+PRESET_CHOICES = ('use_stepdown', 'stepdown', 'use_stepover', 'stepover', 'ramp_angle')
+#: Where an operation shows its ramp angle, first present wins (measured): 2D strategies show
+#: rampAngle (= tool_rampAngle), Bore shows plungeAngle; tool_rampAngle itself is hidden.
+#: library.operation_cutting_values reads the first two only while they are visible.
+RAMP_ANGLE_SOURCES = ('rampAngle', 'plungeAngle', 'tool_rampAngle')
 
 #: Fusion's internal length unit is the centimetre: a 0.15 mm chip load reads 0.015.
 _CM_TO_MM = 10.0
@@ -296,6 +304,49 @@ def full_width_stepover(values, unit, diameter):
         FULL_WIDTH_REL_TOL * diameter)
 
 
+class PresetChoiceError(ValueError):
+    """A Use box is on with no value to use; the message names the box to change."""
+
+
+def from_operation(include, field, new):
+    """True when the preset takes OPTIONAL_FIELDS field from the operation: include is the checked
+    PRESET_CHOICES (None: everything). A new preset saves every field it uses."""
+    if include is None:
+        return True
+    use = USE_FIELDS.get(field)
+    if use is None:
+        return field in include
+    return use in include and (field in include or new)
+
+
+def _sources(include, values, base, kept):
+    """{field: the preset its key, flag and expression come from, or None (not written)} for each
+    OPTIONAL_FIELDS field not taken from the operation (from_operation). Raises PresetChoiceError."""
+    out = {}
+    if include is None:
+        return out
+    for field, (param, key, flag) in OPTIONAL_FIELDS.items():
+        taken = from_operation(include, field, kept is None)
+        if taken and values.get(param) is not None:
+            continue
+        if flag is None:
+            if not taken:
+                out[field] = kept      # a new preset leaves it to Fusion (sync.FILLED_PRESET_KEYS)
+            continue
+        if USE_FIELDS[field] not in include:
+            out[field] = None
+            continue
+        source = kept if kept is not None else base
+        if key not in (source or {}):
+            name = (source or {}).get('name', '')
+            if not taken:
+                raise PresetChoiceError(f'Preset {name} stores no {field}. Select Save {field}.')
+            stored = f' and preset {name} stores none' if source else ''
+            raise PresetChoiceError(f'The operation has no {field}{stored}. Clear Use {field}.')
+        out[field] = source
+    return out
+
+
 def preset_from_operation(base_preset, values, expressions, unit, diameter=None, include=None,
                           kept=None):
     """A preset JSON carrying an operation's current cutting values.
@@ -303,7 +354,7 @@ def preset_from_operation(base_preset, values, expressions, unit, diameter=None,
     base_preset: the document tool's preset the operation uses (its name/id/material are kept)
     values:      {parameter_name: value} in Fusion's INTERNAL units as .value.value reports them:
                  feeds mm/min, lengths (feed per tooth/rev, stepdown, stepover) cm, rpm, surface
-                 speed mm/min
+                 speed mm/min; the ramp angle (deg) is the first of RAMP_ANGLE_SOURCES present
     expressions: {parameter_name: expression} from the operation. A preset holds only what the user
                  typed, so an expression is kept when it is a plain literal ('34000.', '600 fpm',
                  '.003 in') or is the base preset's own expression for that field; Fusion's default
@@ -312,16 +363,19 @@ def preset_from_operation(base_preset, values, expressions, unit, diameter=None,
     diameter:    the tool's DC in its unit. A written stepdown / stepover sets its use-* flag True;
                  a full-width stepover (full_width_stepover) is not written and sets use-stepover
                  False; with no value on the operation the flag stays as the base has it.
-    include:     the OPTIONAL_FIELDS taken from the operation (None: all). A field left out takes
-                 its key, flag and expression from kept (the preset being updated); with no kept
-                 preset the key is not written and its flag is False.
+    include:     the checked PRESET_CHOICES (None: everything from the operation). Use off: the
+                 key is not written and its flag is False. Use on: the operation's value, or with
+                 Save off or no value on the operation the stored one (kept, the preset updated;
+                 base for a new preset) with the flag on - PresetChoiceError when there is none.
+                 Ramp angle off: kept's, or for a new preset none (Fusion files its own).
     """
     out = copy.deepcopy(base_preset) if base_preset else {'name': 'From operation'}
+    ramp = next((values[p] for p in RAMP_ANGLE_SOURCES if values.get(p) is not None), None)
+    values = dict(values, tool_rampAngle=ramp)
     base_expressions = (base_preset or {}).get('expressions') or {}
-    left_out = [OPTIONAL_FIELDS[f] for f in OPTIONAL_FIELDS
-                if include is not None and f not in include]
-    skipped = {param for param, _key, _flag in left_out}
-    if full_width_stepover(values, unit, diameter):
+    sources = _sources(include, values, base_preset, kept)
+    skipped = {OPTIONAL_FIELDS[f][0] for f in sources}
+    if 'tool_stepover' not in skipped and full_width_stepover(values, unit, diameter):
         skipped.add('tool_stepover')
         out.pop('stepover', None)
         out['use-stepover'] = False
@@ -348,20 +402,17 @@ def preset_from_operation(base_preset, values, expressions, unit, diameter=None,
     typed = {p: e for p, e in (expressions or {}).items()
              if p in _PRESET_VALUE_KEYS and p not in skipped and isinstance(e, str) and e.strip()
              and (rpm.literal(e) is not None or base_expressions.get(p) == e)}
-    kept_expressions = (kept or {}).get('expressions') or {}
-    for param, key, flag in left_out:
-        if kept is None:
+    for field, source in sources.items():
+        param, key, flag = OPTIONAL_FIELDS[field]
+        if key in (source or {}):
+            out[key] = copy.deepcopy(source[key])
+        else:
             out.pop(key, None)
-            if flag:
-                out[flag] = False
-            continue
-        for name in (key, flag) if flag else (key,):
-            if name in kept:
-                out[name] = copy.deepcopy(kept[name])
-            else:
-                out.pop(name, None)
-        if param in kept_expressions:
-            typed[param] = kept_expressions[param]
+        if flag:
+            out[flag] = source is not None
+        held = (source or {}).get('expressions') or {}
+        if param in held:
+            typed[param] = held[param]
     if typed:
         out['expressions'] = typed
     else:

@@ -873,29 +873,38 @@ class TestPreset:
         with pytest.raises(app_data.PageError):
             app_data.preset_view({'mode': None}, self.OP, tool())
 
+    def test_the_use_boxes_start_as_the_preset_has_them_and_a_new_preset_saves_what_it_uses(
+            self):
+        using = dict(PRESET, **{'use-stepdown': True, 'use-stepover': False})
+        assert app_data.preset_fields({}, using) == {
+            'use_stepdown': True, 'stepdown': True, 'use_stepover': False, 'stepover': True,
+            'ramp_angle': True}
+        assert app_data.preset_fields({})['use_stepdown'] is False
+        update = app_data.preset_fields({'fields': {'stepdown': False, 'stepover': False}}, using)
+        assert (update['stepdown'], update['stepover']) == (False, True)
+        new = app_data.preset_fields({'fields': {'stepdown': False}}, using, new=True)
+        assert new['stepdown'] is True
+        for bad in ({'coolant': False}, {'stepover': 'no'}, ['stepover']):
+            with pytest.raises(app_data.PageError, match='Unknown preset fields'):
+                app_data.preset_fields({'fields': bad})
+
     def test_the_saved_cutting_values_follow_the_choice_and_an_apply_must_match_it(self):
         stored = dict(PRESET, stepdown=0.05, stepover=0.02, **{'use-stepdown': True,
                                                                'use-stepover': True})
         tool_json = tool(**{'start-values': {'presets': [stored]}})
         values = {'tool_stepdown': 0.254, 'tool_stepover': 0.127, 'tool_feedCutting': 800.0}
+        choice = app_data.preset_fields({'fields': {'stepover': False}}, stored)
         update = presets.plan_preset_save(tool_json, 'Slotting', values, {},
-                                          include={'stepdown', 'ramp_angle'})
+                                          include={f for f, on in choice.items() if on})
         assert (update['preset']['stepdown'], update['preset']['stepover']) == \
             (pytest.approx(0.1), 0.02)
-        new = presets.plan_preset_save(tool_json, 'Slotting', values, {}, new_name='Fin',
-                                       include={'stepover', 'ramp_angle'})
-        assert 'stepdown' not in new['preset'] and new['preset']['use-stepdown'] is False
-        assert app_data.preset_fields({'fields': {'stepover': False}}) == {
-            'stepdown': True, 'stepover': False, 'ramp_angle': True}
-        held = {'mode': 'preset', 'plan': update, 'action': 'update',
-                'fields': {'stepdown': True, 'stepover': False, 'ramp_angle': True}}
-        assert app_data.preset_check({'action': 'update', 'fields': {'stepover': False}},
-                                     held) is update
+        held = {'mode': 'preset', 'plan': update, 'action': 'update', 'fields': choice}
+        for sent in (choice, {'stepover': False}, {}):
+            assert app_data.preset_check({'action': 'update', 'fields': sent}, held) is update
         with pytest.raises(app_data.PageError, match='cutting values to save changed'):
-            app_data.preset_check({'action': 'update'}, held)
-        for bad in ({'coolant': False}, {'stepover': 'no'}, ['stepover']):
-            with pytest.raises(app_data.PageError, match='Unknown preset fields'):
-                app_data.preset_fields({'fields': bad})
+            app_data.preset_check({'action': 'update', 'fields': {'stepover': True}}, held)
+        with pytest.raises(app_data.PageError, match='cutting values to save changed'):
+            app_data.preset_check({'action': 'update', 'fields': {'use_stepdown': False}}, held)
 
     def test_requests_default_to_update_and_refuse_an_update_without_a_preset(self):
         assert app_data.preset_request({}, self.OP) == ('Slotting', None)
@@ -1010,7 +1019,7 @@ vm.runInContext(script + `
     plans: __sent.filter(s => s[0] === 'plan').map(s => s[1]), applies: __sent.filter(s => s[0] === 'apply').map(s => s[1]),
     apply: button('btn-apply'), saveDoc: button('btn-save-doc'), next: button('btn-push-next'), rows: rows(),
     text: $('preset').textContent, toggle: $('btn-preset-fields') ? $('btn-preset-fields').textContent : '',
-    fields: $('preset').all(e => (e.id || '').startsWith('preset-field-')).map(e => [e.id.slice(13), e.checked, e.parentNode.textContent]),
+    fields: $('preset').all(e => (e.id || '').startsWith('preset-field-')).map(e => [e.id.slice(13), e.checked, e.parentNode.textContent, e.disabled]),
     nameFocused: !!document.activeElement && document.activeElement === $('preset-name'),
     msg: $('msg').textContent, shownWhenSent: __sent.map(s => s[2])});
   const out = [];
@@ -1068,17 +1077,17 @@ class TestSavePresetPage:
     VALUES = {'tool_spindleSpeed': 8000.0, 'tool_stepdown': 0.254, 'tool_stepover': 0.127,
               'tool_rampAngle': 2.0}
 
-    def _reply(self, result, op, requested):
+    def _reply(self, result, op, requested, choice=None):
         view = app_data.preset_view(result, op, tool(), None, requested)
-        view['fields'] = app_data.preset_fields_view(app_data.preset_fields({}), self.VALUES,
-                                                     tool())
+        view['fields'] = app_data.preset_fields_view(choice or app_data.preset_fields({}),
+                                                     self.VALUES, tool())
         view['library'] = {'rows': [{'library': 'hub/P3D/Datron/Fraisa.hub', 'title': '6mm 3FL',
                                      'status': 'update', 'text': 'Presets: 1 change.',
                                      'notes': []}]} if view['can_save'] else None
         return view, {'ok': True, 'plan_id': 1, 'mode': 'preset', 'rows': [], 'notes': [],
                       'preset': view, 'svgs': {}}
 
-    def _scenario(self, steps, op=None, apply_next=False, named=None):
+    def _scenario(self, steps, op=None, apply_next=False, named=None, choices=()):
         op = op or self.OP
         facts_out = app_data.document_facts([op], ['1'], [{'id': 's1', 'name': 'Setup1',
                                                             'machine': DATRON}])
@@ -1099,6 +1108,10 @@ class TestSavePresetPage:
         else:
             view, plan_reply = self._reply(app_data.blank_preset_plan(), op, 'new')
         plans = [plan_reply] + ([self._reply(named, op, 'new')[1]] if named else [])
+        if choices:
+            requested = 'update' if op.get('preset') else 'new'
+            plans = [self._reply(result if op.get('preset') else app_data.blank_preset_plan(),
+                                 op, requested, c)[1] for c in choices]
         apply_reply = {'ok': True, 'summary': '1 updated',
                        'results': [app_data.result_line('preset', 'done', 'Preset updated.')]}
         if apply_next:
@@ -1134,20 +1147,43 @@ class TestSavePresetPage:
         assert (changed_only['toggle'], every['toggle']) == ('All Fields', 'Differences Only')
         assert every['rows'] == [[d['label'], not d['changed']] for d in view['diff']]
 
-    def test_the_cutting_values_to_save_are_checked_and_previewed_with_the_choice(self, tmp_path):
+    USING = dict(PRESET, **{'use-stepdown': True, 'use-stepover': False})
+
+    def test_the_boxes_start_from_the_preset_and_a_save_box_shows_under_its_use_box(
+            self, tmp_path):
+        sent = [{}, {'use_stepdown': True, 'stepdown': True, 'use_stepover': True,
+                     'stepover': True, 'ramp_angle': True}]
+        sent.append(dict(sent[1], use_stepdown=False, stepdown=False))
+        choices = [app_data.preset_fields({'fields': s}, self.USING) for s in sent]
         _view, scenario = self._scenario([
-            ['snap'], ['check', 'preset-field-stepover', False], ['snap'], ['flush'], ['snap'],
-            ['click', 'btn-apply'], ['snap']])
-        opened, unchecked, previewed, applied = _run_page(tmp_path, scenario)
-        assert opened['fields'] == [['stepdown', True, 'Save stepdown (0.1 in)'],
-                                    ['stepover', True, 'Save stepover (0.05 in)'],
-                                    ['ramp_angle', True, 'Save ramp angle (2 deg)']]
-        everything = {'stepdown': True, 'stepover': True, 'ramp_angle': True}
-        assert opened['plans'][0]['fields'] == everything
-        assert len(unchecked['plans']) == 1 and unchecked['apply']['disabled']
-        choice = dict(everything, stepover=False)
-        assert len(previewed['plans']) == 2 and previewed['plans'][1]['fields'] == choice
-        assert [a['fields'] for a in applied['applies']] == [choice]
+            ['snap'], ['check', 'preset-field-use_stepover', True], ['snap'], ['flush'],
+            ['check', 'preset-field-stepdown', False], ['check', 'preset-field-use_stepdown', False],
+            ['snap'], ['flush'], ['click', 'btn-apply'], ['snap']], choices=choices)
+        opened, shown, hidden, applied = _run_page(tmp_path, scenario)
+        assert 'fields' not in opened['plans'][0]
+        assert opened['fields'] == [['use_stepdown', True, 'Use stepdown', False],
+                                    ['stepdown', True, 'Save stepdown (0.1 in)', False],
+                                    ['use_stepover', False, 'Use stepover', False],
+                                    ['ramp_angle', True, 'Save ramp angle (2 deg)', False]]
+        assert ['stepover', True, 'Save stepover (0.05 in)', False] in shown['fields']
+        assert len(shown['plans']) == 1 and shown['apply']['disabled']
+        assert [k for k, *_ in hidden['fields']] == ['use_stepdown', 'use_stepover', 'stepover',
+                                                     'ramp_angle']
+        assert [p['fields'] for p in applied['plans'][1:]] == sent[1:]
+        assert choices[2]['stepdown'] is True                # shown again, it is checked
+        assert [a['fields'] for a in applied['applies']] == [choices[2]]
+
+    def test_a_new_preset_saves_the_value_of_every_use_box_checked(self, tmp_path):
+        on = dict(app_data.preset_fields({}, None, True), use_stepdown=True)
+        _view, scenario = self._scenario([
+            ['check', 'preset-field-use_stepdown', True], ['snap'], ['flush'], ['snap']],
+            op=dict(self.OP, preset=''), choices=[app_data.preset_fields({}, None, True), on])
+        checked, previewed = _run_page(tmp_path, scenario)
+        assert checked['fields'][:2] == [
+            ['use_stepdown', True, 'Use stepdown', False],
+            ['stepdown', True, "Save stepdown (0.1 in) A new preset takes the operation's value.",
+             True]]
+        assert previewed['plans'][1]['fields'] == on
 
     def test_typing_a_name_previews_it_only_on_enter_or_when_the_field_is_left(self, tmp_path):
         _view, scenario = self._scenario([

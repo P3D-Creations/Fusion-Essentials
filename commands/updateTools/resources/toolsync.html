@@ -15,9 +15,16 @@
         pull / push / audit: {scope, operation_ids, setups, machines, method, library | libraries, push_values}
         clean / dedupe:      {}            (the document tool library)
         preset:              {operation_ids: [id], preset_action: 'update'|'new', new_name, method, libraries: [url],
-                              fields: {stepdown, stepover, ramp_angle}: bool each, default true}
-                             An unchecked field is not written to a new preset and keeps its stored
-                             value in an updated one; preset.fields is [{key, label, value, checked}].
+                              fields: {use_stepdown, stepdown, use_stepover, stepover, ramp_angle}:
+                              bool each; left out, a Use box is as the preset saved from (or updated)
+                              has it - off with none - and a Save box is on}
+                             Use off: the preset does not use a stepdown / stepover (any depth up to
+                             the flute length, any width up to the diameter). Save off: an updated
+                             preset keeps its stored value; a new preset saves every value it uses,
+                             and its ramp angle is Fusion's own. preset.fields is [{key, label, value,
+                             checked, under, title}], the choice previewed: a Save box shows only
+                             while the Use box named in under is checked. The page sends that choice
+                             again with its changes.
                              The reply's preset.diff lists every field ({key, label, before, after, changed}),
                              compared with preset.compared; preset.library is {rows: [{library, title,
                              status: 'update'|'skip', text, notes}]} for the libraries, or null when the
@@ -295,8 +302,7 @@ const MODE_INFO = {
     needs: ['library.document_tool_usage', 'document_tools.find_duplicates', 'document_tools.plan_dedupe',
       'library.apply_dedupe']},
 };
-// Save Preset's optional cutting values, all saved by default.
-function allPresetFields() { return {stepdown: true, stepover: true, ramp_angle: true}; }
+// Save Preset's cutting-value boxes: null until the first preview gives the defaults.
 function sameFields(a, b) { return !!a && !!b && Object.keys(a).every(k => a[k] === b[k]); }
 // The engine names this view needs that this build lacks (init.engine lists the missing ones).
 function missingEngine(mode) {
@@ -319,7 +325,7 @@ const S = {
   suggestSig: null,
   remembered: {},               // {machine_key: library url}: the default library per machine
   preset: {opId: null, action: null, name: '', view: null, next: null, planLibs: null, allFields: false,
-    fields: allPresetFields(), planFields: null},
+    fields: null, planFields: null},
 };
 
 // ------------------------------------------------------------------------------------------------
@@ -505,7 +511,7 @@ function applyRoute(route) {
   if (route.mode === 'preset') {
     S.view = 'preset';
     S.preset = {opId: route.operation_ids.length === 1 ? route.operation_ids[0] : null, action: null, name: '', view: null, next: null,
-      planLibs: null, allFields: false, fields: allPresetFields(), planFields: null};
+      planLibs: null, allFields: false, fields: null, planFields: null};
     presetDefaultLibraries();
     renderAll();
     if (route.note) setMsg(route.note, 'bad');
@@ -1423,8 +1429,8 @@ let presetTimer = null;
 async function runPresetPlan(busyText) {
   const P = S.preset;
   if (!P.opId) { setMsg('Select one operation to save a preset from.', 'bad'); return false; }
-  const req = {mode: 'preset', operation_ids: [P.opId], method: S.method, libraries: [...S.pushLibraries],
-    fields: Object.assign({}, P.fields)};
+  const req = {mode: 'preset', operation_ids: [P.opId], method: S.method, libraries: [...S.pushLibraries]};
+  if (P.fields) req.fields = Object.assign({}, P.fields);
   if (P.action) req.preset_action = P.action;
   if (P.action === 'new') req.new_name = P.name;
   setBusy(true, busyText || 'Reading the operation...');
@@ -1432,7 +1438,9 @@ async function runPresetPlan(busyText) {
   setBusy(false);
   if (!r.ok) { setMsg(r.error, 'bad'); return false; }
   S.plan = r; S.results = null; P.view = r.preset; P.next = null; S.svgs = r.svgs || {};
-  P.planLibs = req.libraries; P.planFields = req.fields; P.planName = req.new_name || '';
+  P.planLibs = req.libraries; P.planName = req.new_name || '';
+  P.fields = Object.fromEntries((r.preset.fields || []).map(f => [f.key, f.checked]));
+  P.planFields = Object.assign({}, P.fields);
   if (!P.action) P.action = r.preset.mode;
   renderPreset(); renderBar();
   setMsg(r.preset.note || '', (r.preset.error || r.preset.collision) ? 'bad' : '');
@@ -1485,14 +1493,7 @@ function renderPreset() {
   opts.appendChild(h('div', {class: 'row'}, h('label', {class: 'opt'},
     h('input', {type: 'radio', name: 'preset-action', checked: P.action === 'new', disabled: done, onchange: () => pick('new')}),
     h('span', {text: 'Save as new preset'})), nameBox));
-  opts.appendChild(h('div', {class: 'checks line'}, (v.fields || []).map(f => h('label', {class: 'opt'},
-    h('input', {type: 'checkbox', id: 'preset-field-' + f.key, checked: P.fields[f.key], disabled: done, onchange: e => {
-      P.fields[f.key] = e.target.checked;
-      renderBar();
-      clearTimeout(presetTimer);
-      presetTimer = setTimeout(runPresetPlan, 400);
-    }}),
-    h('span', {text: f.label + (f.value ? ' (' + f.value + ')' : '')})))));
+  opts.appendChild(h('div', {id: 'preset-fields', class: 'checks line'}));
   opts.appendChild(h('div', {id: 'preset-hint', class: 'lines'}));
   sec.appendChild(h('div', {class: 'group', style: 'margin-top:10px'}, h('div', {class: 'group-head'}, h('span', {text: 'Preset'})), opts));
   sec.appendChild(h('div', {id: 'preset-diff'}));
@@ -1508,8 +1509,31 @@ function renderPreset() {
     h('div', {class: 'group-head'}, h('span', {text: 'Library tools'}), h('span', {class: 'muted', text: 'Presets copied by Save and Update Library'})),
     h('div', {id: 'preset-library-tools'})));
   sec.appendChild(h('div', {id: 'preset-results'}));
+  renderPresetFields();
   renderPresetParts();
   renderPresetLibs();
+}
+
+// The cutting-value boxes. A Save box shows only while its Use box is checked, and is checked when
+// it shows again; for a new preset it follows the Use box.
+function renderPresetFields() {
+  const P = S.preset, v = P.view, done = !!S.results;
+  const box = clear($('preset-fields'));
+  for (const f of v.fields || []) {
+    if (f.under && !P.fields[f.under]) continue;
+    const follows = !!f.under && P.action === 'new';
+    box.appendChild(h('label', {class: 'opt' + (follows ? ' dis' : ''), title: f.title || null},
+      h('input', {type: 'checkbox', id: 'preset-field-' + f.key, checked: follows || P.fields[f.key], disabled: done || follows,
+        onchange: e => {
+          P.fields[f.key] = e.target.checked;
+          for (const g of v.fields) if (g.under === f.key && e.target.checked) P.fields[g.key] = true;
+          renderPresetFields(); renderBar();
+          clearTimeout(presetTimer);
+          presetTimer = setTimeout(runPresetPlan, 400);
+        }}),
+      h('span', {text: f.label + (f.value ? ' (' + f.value + ')' : '')}),
+      follows ? h('span', {class: 'muted', text: " A new preset takes the operation's value."}) : null));
+  }
 }
 
 // The parts of the view a preview changes: the differences, the library tools, the results, the hint.

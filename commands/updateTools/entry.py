@@ -697,7 +697,9 @@ def _plan_preset(data, settings, labels, method, thumbs):
     op, row, tool_json = _preset_operation(data)
     preset_name, new_name = app_data.preset_request(data, row)
     requested = 'update' if new_name is None else 'new'
-    fields = app_data.preset_fields(data)
+    source = next((p for p in toolrecord.presets(tool_json)
+                   if sync.preset_key(p.get('name')) == sync.preset_key(preset_name)), None)
+    fields = app_data.preset_fields(data, source if preset_name else None, requested == 'new')
     values, expressions = library.operation_cutting_values(op)
     if new_name == '':
         result = app_data.blank_preset_plan()

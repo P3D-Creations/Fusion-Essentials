@@ -629,32 +629,59 @@ class TestPresetFromOperation:
     OP = {'tool_stepdown': 0.6, 'tool_stepover': 0.18, 'tool_rampAngle': 2.0,
           'tool_feedCutting': 800.0}
 
-    @pytest.mark.parametrize('field, keys', [
-        ('stepdown', ('stepdown', 'use-stepdown')), ('stepover', ('stepover', 'use-stepover')),
-        ('ramp_angle', ('ramp-angle',))])
-    def test_a_field_left_out_of_a_new_preset_is_not_written(self, field, keys):
-        include = set(plan.OPTIONAL_FIELDS) - {field}
-        p = plan.preset_from_operation(self.STORED, self.OP, {'tool_stepdown': '6 mm'},
-                                       'millimeters', 8.0, include)
-        assert keys[0] not in p and p.get(keys[-1], False) is False
-        assert p['v_f'] == 800.0
-        everything = plan.preset_from_operation(self.STORED, self.OP, {}, 'millimeters', 8.0)
-        assert {k: v for k, v in everything.items() if k not in keys and k != 'expressions'} == \
-            {k: v for k, v in p.items() if k not in keys and k != 'expressions'}
-        assert ('tool_stepdown' in p.get('expressions', {})) is (field != 'stepdown')
+    ALL = set(plan.PRESET_CHOICES)
+    FLAGGED = [('stepdown', 'use-stepdown', 6.0), ('stepover', 'use-stepover', 1.8)]
 
-    @pytest.mark.parametrize('field, keys', [
-        ('stepdown', ('stepdown', 'use-stepdown')), ('stepover', ('stepover', 'use-stepover')),
-        ('ramp_angle', ('ramp-angle',))])
-    def test_a_field_left_out_of_an_update_keeps_the_stored_value(self, field, keys):
-        include = set(plan.OPTIONAL_FIELDS) - {field}
+    @pytest.mark.parametrize('kept', [None, STORED])
+    @pytest.mark.parametrize('key, flag, _op_value', FLAGGED)
+    def test_use_off_writes_no_value_and_turns_the_flag_off(self, kept, key, flag, _op_value):
         p = plan.preset_from_operation(self.STORED, self.OP, {'tool_stepdown': '6 mm'},
-                                       'millimeters', 8.0, include, kept=self.STORED)
-        assert {k: p[k] for k in keys} == {k: self.STORED[k] for k in keys}
-        assert p['expressions'].get('tool_stepdown') == ('2 mm' if field == 'stepdown'
+                                       'millimeters', 8.0, self.ALL - {f'use_{key}'}, kept)
+        assert key not in p and p[flag] is False and p['v_f'] == 800.0
+        assert ('tool_stepdown' in p.get('expressions', {})) is (key != 'stepdown')
+
+    @pytest.mark.parametrize('key, flag, _op_value', FLAGGED)
+    def test_save_off_keeps_the_value_an_update_stores(self, key, flag, _op_value):
+        p = plan.preset_from_operation(self.STORED, self.OP, {'tool_stepdown': '6 mm'},
+                                       'millimeters', 8.0, self.ALL - {key}, kept=self.STORED)
+        assert (p[key], p[flag]) == (self.STORED[key], True)
+        assert p['expressions'].get('tool_stepdown') == ('2 mm' if key == 'stepdown'
                                                          else '6 mm')
 
-    def test_every_field_included_is_what_no_choice_writes(self):
+    @pytest.mark.parametrize('key, flag, op_value', FLAGGED)
+    def test_a_new_preset_saves_every_value_it_uses(self, key, flag, op_value):
+        p = plan.preset_from_operation(self.STORED, self.OP, {}, 'millimeters', 8.0,
+                                       self.ALL - {key})
+        assert (p[key], p[flag]) == (pytest.approx(op_value), True)
+
+    def test_ramp_angle_off_is_kept_on_an_update_and_left_to_fusion_on_a_new_preset(self):
+        choice = self.ALL - {'ramp_angle'}
+        update = plan.preset_from_operation(self.STORED, self.OP, {}, 'millimeters', 8.0, choice,
+                                            kept=self.STORED)
+        new = plan.preset_from_operation(self.STORED, self.OP, {}, 'millimeters', 8.0, choice)
+        assert update['ramp-angle'] == 3.0 and 'ramp-angle' not in new
+
+    def test_a_used_value_with_nothing_to_take_is_refused(self):
+        bare = {'name': 'x', 'use-stepdown': False}
+        with pytest.raises(plan.PresetChoiceError, match='^Preset x stores no stepdown. Select '
+                                                         'Save stepdown.$'):
+            plan.preset_from_operation(bare, self.OP, {}, 'millimeters', 8.0,
+                                       self.ALL - {'stepdown'}, kept=bare)
+        no_value = {'tool_feedCutting': 800.0}
+        with pytest.raises(plan.PresetChoiceError, match='^The operation has no stepdown and '
+                                                         'preset x stores none. Clear Use '
+                                                         'stepdown.$'):
+            plan.preset_from_operation(bare, no_value, {}, 'millimeters', 8.0, self.ALL)
+        p = plan.preset_from_operation(self.STORED, no_value, {}, 'millimeters', 8.0, self.ALL)
+        assert (p['stepdown'], p['use-stepdown']) == (2.0, True)
+
+    def test_every_box_checked_is_what_no_choice_writes(self):
         assert plan.preset_from_operation(self.STORED, self.OP, {}, 'millimeters', 8.0,
-                                          set(plan.OPTIONAL_FIELDS), kept=self.STORED) == \
+                                          self.ALL, kept=self.STORED) == \
             plan.preset_from_operation(self.STORED, self.OP, {}, 'millimeters', 8.0)
+
+    @pytest.mark.parametrize('shown, planned', [
+        ({'rampAngle': 4.0, 'plungeAngle': 3.0}, 4.0), ({'plungeAngle': 3.0}, 3.0), ({}, 2.0)])
+    def test_the_ramp_angle_comes_from_the_parameter_the_dialog_shows(self, shown, planned):
+        p = plan.preset_from_operation(None, dict(shown, tool_rampAngle=2.0), {}, 'millimeters')
+        assert p['ramp-angle'] == planned

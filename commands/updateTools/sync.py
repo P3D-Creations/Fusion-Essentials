@@ -65,6 +65,10 @@ _GEOMETRY_TOP_FIELDS = ('type', 'shaft', 'BMC', 'GRADE')
 REDERIVED_PRESET_KEYS = {'v_c': 'tool_surfaceSpeed', 'f_n': 'tool_feedPerRevolution',
                          'f_z': 'tool_feedPerTooth', 'v_f_transition': 'tool_feedTransition'}
 
+#: Preset keys Fusion files with a value of its own when a written preset leaves them out
+#: (measured: DocumentToolLibrary.add gives such a preset ramp-angle 2).
+FILLED_PRESET_KEYS = ('ramp-angle',)
+
 #: A field's entry in the tool's top-level 'expressions' (its Tool.parameters name). Fusion files
 #: a stale entry as written (measured on tool_description), so a changed field carries the source's.
 FIELD_EXPRESSIONS = {

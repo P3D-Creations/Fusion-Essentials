@@ -151,8 +151,9 @@ def plan_preset_save(doc_tool_json, op_preset_name, op_values, op_expressions, n
     op_preset_name: the operation's current preset name ('' / None when it has none)
     op_values / op_expressions: library.operation_cutting_values(op)
     new_name:       None / '' to update the operation's preset; otherwise the preset to write
-    include:        the plan.OPTIONAL_FIELDS saved from the operation (None: all); a field left
-                    out keeps the updated preset's value, and a new preset does not get it
+    include:        the checked plan.PRESET_CHOICES (None: everything from the operation), as
+                    plan.preset_from_operation reads them; its PresetChoiceError is the plan's
+                    error. A note names a ramp angle left to Fusion on a new preset.
 
     Returns {'mode': 'update'|'new'|None, 'name', 'target': existing preset or None,
              'preset': the preset to write, 'base': the operation's preset or None,
@@ -196,17 +197,27 @@ def plan_preset_save(doc_tool_json, op_preset_name, op_values, op_expressions, n
                                     f"{base.get('name', '')}.")
         else:
             mode, name = 'new', wanted
-    candidate = plan.preset_from_operation(base, op_values or {}, op_expressions or {},
-                                           tool_json.get('unit', ''), _diameter(tool_json),
-                                           include, target if mode == 'update' else None)
+    try:
+        candidate = plan.preset_from_operation(base, op_values or {}, op_expressions or {},
+                                               tool_json.get('unit', ''), _diameter(tool_json),
+                                               include, target if mode == 'update' else None)
+    except plan.PresetChoiceError as refusal:
+        out.update({'mode': mode, 'name': name, 'target': target, 'error': str(refusal)})
+        return out
     candidate['name'] = name
     if mode == 'update' and target.get('guid'):
         candidate['guid'] = target['guid']
     elif mode == 'new':
         candidate['guid'] = str(uuid.uuid4())   # Fusion gives an id-less preset one of its own
-    if (include is None or 'stepover' in include) and \
+    if plan.from_operation(include, 'stepover', mode == 'new') and \
             plan.full_width_stepover(op_values, tool_json.get('unit', ''), _diameter(tool_json)):
         out['notes'].append('Stepover equals the tool diameter and is not saved.')
+    if mode == 'new':
+        out['notes'] += [f'{app_data.preset_field(key, False)[0]} is not saved. Fusion sets its '
+                         'own on the new preset.'
+                         for field, (_param, key, _flag) in plan.OPTIONAL_FIELDS.items()
+                         if key in sync.FILLED_PRESET_KEYS and key not in candidate
+                         and not plan.from_operation(include, field, True)]
     # A new preset is compared with the operation's preset (its base); with none, all differ.
     diff = preset_diff(target if mode == 'update' else base, candidate, tool_json)
     out.update({'mode': mode, 'name': name, 'target': target, 'preset': candidate, 'diff': diff,

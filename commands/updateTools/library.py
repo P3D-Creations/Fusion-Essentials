@@ -35,7 +35,7 @@ import adsk.cam
 import adsk.core
 
 from ...lib import fusion360utils as futil
-from . import app_data, document_tools, sync, toolrecord
+from . import app_data, document_tools, plan, sync, toolrecord
 
 LOCATIONS = (
     ('hub', 'HubLibraryLocation'),
@@ -386,6 +386,23 @@ def same_tool(a, b, ignore_guid=False):
     return sync.same_value(_without(a, paths), _without(b, paths))
 
 
+def _filled_in(back, written):
+    """[(preset, key)] of back where its written twin (same place) leaves out a
+    sync.FILLED_PRESET_KEYS key that Fusion filed with a value of its own."""
+    pairs = zip(toolrecord.presets(back or {}), toolrecord.presets(written or {}))
+    return [(mine, key) for mine, want in pairs for key in sync.FILLED_PRESET_KEYS
+            if key in mine and key not in want]
+
+
+def reads_as_written(back, written):
+    """same_tool(back, written, ignore_guid=True) for a tool Fusion filed from written: a key
+    _filled_in finds is set aside, as Fusion fills it in."""
+    trimmed = copy.deepcopy(back if isinstance(back, dict) else {})
+    for mine, key in _filled_in(trimmed, written):
+        mine.pop(key)
+    return same_tool(trimmed, written, ignore_guid=True)
+
+
 # ---------------------------------------------------------------------------------------------
 # The document
 # ---------------------------------------------------------------------------------------------
@@ -505,14 +522,20 @@ def is_cutting_parameter(name):
     return name.startswith('tool_') and any(w in name for w in _CUTTING_WORDS)
 
 
+#: The plan.RAMP_ANGLE_SOURCES the dialog shows; read while visible, restored by their own name.
+_SHOWN_RAMP_ANGLES = tuple(p for p in plan.RAMP_ANGLE_SOURCES if not is_cutting_parameter(p))
+
+
 def operation_cutting_values(op):
-    """({param: internal value}, {param: expression}) for the cutting parameters an operation holds."""
+    """({param: internal value}, {param: expression}) for the cutting parameters an operation
+    holds, and each visible _SHOWN_RAMP_ANGLES parameter under its own name."""
     values, expressions = {}, {}
     params = op.parameters
     for i in range(params.count):
         p = params.item(i)
         name = p.name
-        if not is_cutting_parameter(name):
+        if not (is_cutting_parameter(name) or (name in _SHOWN_RAMP_ANGLES
+                                               and _safe(lambda: p.isVisible, False))):
             continue
         try:
             value = p.value
@@ -649,7 +672,7 @@ def _filed_entry(lib, guids_before, tool_json, op=None):
     (guid aside), or (None, why) - found by guid diff and content, never by position. Several
     such entries resolve to the one op uses, when op is given."""
     hits = [i for i in _surplus(lib, guids_before)
-            if same_tool(json.loads(lib.item(i).toJson()), tool_json, ignore_guid=True)]
+            if reads_as_written(json.loads(lib.item(i).toJson()), tool_json)]
     if len(hits) > 1 and op is not None:
         mine = str(_safe(lambda: op.operationId, ''))
         hits = [i for i in hits if mine in {str(_safe(lambda: u.operationId, '')) for u in
@@ -976,7 +999,7 @@ def _add_entry(lib, tool_json):
                f'Fusion added {added} document tools; one was expected.')
     if not why:
         back = _safe(lambda: json.loads(lib.item(count).toJson()))
-        if back and same_tool(back, tool_json, ignore_guid=True):
+        if back and reads_as_written(back, tool_json):
             return count, ''
         why = 'The new document tool does not read back as written.'
     for i in reversed(range(count, _safe(lambda: lib.count, count))):
@@ -1032,7 +1055,7 @@ def _verify_link(op, lib, target, target_json, count_before, off_why=_OFF_KEPT):
                 'at most one was expected.')
     tool = _safe(lambda: op.tool)
     back = json.loads(tool.toJson()) if tool else {}
-    if not back or not same_tool(back, target_json, ignore_guid=True):
+    if not back or not reads_as_written(back, target_json):
         return 'The operation reads back a different tool than the one set.'
     return ''
 
@@ -1155,7 +1178,7 @@ def write_document_tool(cam, index, tool_json):
 
 def _reads_as(op, tool_json):
     back = _safe(lambda: json.loads(op.tool.toJson()), {})
-    return bool(back) and same_tool(back, tool_json, ignore_guid=True)
+    return bool(back) and reads_as_written(back, tool_json)
 
 
 def relink_group(cam, ops, tool_json, old_guid):
@@ -1318,8 +1341,8 @@ def _retire_old(lib, index, old_json, linked, tool_json, detail):
     if after == guids:
         return f"{_KEPT} {error or 'It is still in the document after the removal.'}"
     new_index = linked - 1 if linked > index else linked
-    if after != guids[:index] + guids[index + 1:] or not same_tool(
-            json.loads(lib.item(new_index).toJson()), tool_json, ignore_guid=True):
+    if after != guids[:index] + guids[index + 1:] or not reads_as_written(
+            json.loads(lib.item(new_index).toJson()), tool_json):
         return ('The document tools do not read as expected after the replaced document tool was '
                 'removed. Select Refresh and check the document tools.')
     detail['removed_old'], detail['new_index'] = True, new_index
@@ -1343,13 +1366,13 @@ def operation_name(op):
 
 def operations_on_tool(cam, ops, tool_json):
     """[bool] per op: operationsByTool lists it under a document tool that reads as tool_json
-    (guid aside). None when the document tools or their operations cannot be read."""
+    (reads_as_written). None when the document tools or their operations cannot be read."""
     lib = cam.documentToolLibrary
     on = set()
     try:
         for i in range(lib.count):
             tool = lib.item(i)
-            if same_tool(json.loads(tool.toJson()), tool_json, ignore_guid=True):
+            if reads_as_written(json.loads(tool.toJson()), tool_json):
                 on |= {str(_safe(lambda: u.operationId, '')) for u in _operations_using(lib, tool)}
     except Exception as e:
         futil.log(f'Tool sync: the operations of the new document tool could not be read '
@@ -1405,11 +1428,12 @@ def write_operation_tool(cam, op, tool_json, preset_name=None):
     """Write tool_json over the document tool an operation uses - the save-preset write
     (presets.apply_preset_save's result). Returns (ok, why, detail) as write_document_tool.
 
-    When tool_json differs from the document tool in ONE preset that its ToolPreset parameters
-    can carry (_in_place_plan), that preset is edited or added in place (_write_preset_in_place:
-    detail['path'] 'preset'; no operation is relinked). Otherwise - or when the in-place write
-    does not read back as planned and was undone - write_document_tool replaces the tool
-    (detail['path'] 'relink') and a note says why the preset was not written in place.
+    When tool_json changes ONE existing preset in what its ToolPreset parameters can carry
+    (_in_place_plan), that preset is edited in place (_write_preset_in_place: detail['path']
+    'preset'; no operation is relinked). Otherwise - a new preset among them, or an in-place
+    write that did not read back as planned and was undone - write_document_tool replaces the
+    tool (detail['path'] 'relink') and a note says why the preset was not written in place. A
+    note names each value Fusion filled in that tool_json left out (reads_as_written).
     The saved preset is NOT selected on the operation: measured live, selecting a preset other
     than the one Fusion shows clones the tool. The operation keeps its cutting values (they are
     the ones just saved). When preset_name is given and the operation shows another preset, why
@@ -1432,14 +1456,30 @@ def write_operation_tool(cam, op, tool_json, preset_name=None):
                                    f'The preset could not be written in place ({reason}).')
     else:
         ok = state == 'done'
+    if ok:
+        detail['notes'] += _filled_notes(cam, detail.get('new_index'), tool_json)
     shown = _safe(lambda: op.toolPreset.name, '') or ''
     if ok and preset_name and _preset_key(shown) != _preset_key(preset_name):
         why = _preset_shown_note(shown, preset_name)
     return ok, why, detail
 
 
+def _filled_notes(cam, index, tool_json):
+    """['Ramp angle 2 deg on preset X was set by Fusion.'] for each value document tool `index`
+    holds that tool_json left out (_filled_in)."""
+    lib = cam.documentToolLibrary
+    back = _safe(lambda: json.loads(lib.item(index).toJson()), {}) if index is not None else {}
+    inch = toolrecord.unit_factor(tool_json) != 1.0
+    out = []
+    for preset, key in _filled_in(back, tool_json):
+        label, unit = app_data.preset_field(key, inch)
+        value = ' '.join(p for p in (app_data.fmt(preset[key]), unit) if p)
+        out.append(f"{label} {value} on preset {preset.get('name', '')} was set by Fusion.")
+    return out
+
+
 # ---------------------------------------------------------------------------------------------
-# Saving a preset in place: ToolPresets.add / ToolPreset.parameters, DocumentToolLibrary.update
+# Saving a preset in place: ToolPreset.parameters, DocumentToolLibrary.update
 # ---------------------------------------------------------------------------------------------
 #: Preset key -> (ToolPreset parameter, expression kind) the in-place write sets. Kinds: 'rpm'
 #: and 'deg' bare numbers, 'feed' '<v> mm/min' or '<v> in/min' and 'length' '<v> mm' or '<v> in'
@@ -1535,18 +1575,19 @@ def _in_place_plan(old_json, tool_json):
         return None, 'more than one preset changed'
     (current, planned), = changed
     if current is None:
-        keys = [k for k in PRESET_PARAMETERS if k in planned]
-        blocked = [k for k in ('stepdown', 'stepover') if k in keys]
-        if blocked:
-            return None, f'{_field_names(blocked)} cannot be set on a new preset'
-    else:
-        keys = _preset_changes(current, planned)
-        blocked = [k for k in ('stepdown', 'stepover') if k in keys and not current.get(f'use-{k}')]
-        if blocked:
-            return None, f'{_field_names(blocked)} cannot be set while the preset does not use it'
-        unwritable = [k for k in keys if k not in PRESET_PARAMETERS and k != 'name']
-        if unwritable:
-            return None, f'{_field_names(unwritable)} changed'
+        # ToolPresets.add() may copy the first preset's stepdown with use-stepdown on, and no
+        # parameter turns it off (measured): a new preset is never added in place.
+        blocked = [k for k in ('stepdown', 'stepover') if k in planned]
+        return None, (f'{_field_names(blocked)} cannot be set on a new preset' if blocked else
+                      f"Fusion may copy another preset's {_field_names(['stepdown'])} into a "
+                      'new preset')
+    keys = _preset_changes(current, planned)
+    blocked = [k for k in ('stepdown', 'stepover') if k in keys and not current.get(f'use-{k}')]
+    if blocked:
+        return None, f'{_field_names(blocked)} cannot be set while the preset does not use it'
+    unwritable = [k for k in keys if k not in PRESET_PARAMETERS and k != 'name']
+    if unwritable:
+        return None, f'{_field_names(unwritable)} changed'
     writes = {}
     inch = toolrecord.unit_factor(tool_json) != 1.0
     for key in [k for k in keys if k in PRESET_PARAMETERS]:
@@ -1556,8 +1597,7 @@ def _in_place_plan(old_json, tool_json):
                                                  or not isinstance(value, (int, float)))):
             return None, f'{_field_names([key])} has no value to write'
         writes[param] = _preset_expression(kind, value, inch)
-    return {'guid': None if current is None else current.get('guid'),
-            'name': planned.get('name', ''), 'writes': writes}, ''
+    return {'guid': current.get('guid'), 'name': planned.get('name', ''), 'writes': writes}, ''
 
 
 class _Refused(Exception):
@@ -1565,8 +1605,8 @@ class _Refused(Exception):
 
 
 def _write_preset_in_place(cam, op, index, old_json, tool_json, edit):
-    """Apply edit (_in_place_plan) to document tool `index`: ToolPresets.add() for a new preset,
-    each parameter's expression, then DocumentToolLibrary.update(tool, False); re-read and verify
+    """Apply edit (_in_place_plan) to document tool `index`: the preset's name and each
+    parameter's expression, then DocumentToolLibrary.update(tool, False); re-read and verify
     the whole tool against tool_json (_tool_differences), and that every operation on the tool
     keeps its tool and its cutting values. A write that reads back differently is undone.
     Returns (state, why, detail): 'done'; 'skip' - nothing is changed and why says why the
@@ -1583,17 +1623,13 @@ def _write_preset_in_place(cam, op, index, old_json, tool_json, edit):
                                        for u in users) else [op])
     captured = [(u, operation_cutting_values(u)) for u in watched]
     count, guid = lib.count, old_json.get('guid', '')
-    presets, added, preset, undo = None, None, None, {}
+    preset, undo = None, {}
     try:
         presets = tool.presets
-        if edit['guid'] is None:
-            preset = presets.add()
-            added = presets.count - 1
-        else:
-            preset = next((presets.item(i) for i in range(presets.count)
-                           if presets.item(i).id == edit['guid']), None)
-            if preset is None:
-                raise _Refused('the preset is not on the document tool')
+        preset = next((presets.item(i) for i in range(presets.count)
+                       if presets.item(i).id == edit['guid']), None)
+        if preset is None:
+            raise _Refused('the preset is not on the document tool')
         params = {k: preset.parameters.itemByName(k) for k in edit['writes']}
         missing = [k for k, p in params.items() if p is None]
         if missing:
@@ -1608,7 +1644,7 @@ def _write_preset_in_place(cam, op, index, old_json, tool_json, edit):
     except Exception as e:
         reason = str(e) if isinstance(e, _Refused) else _logged(
             'The preset could not be edited.', e)
-        _undo_staged(presets, added, preset, undo)
+        _undo_staged(preset, undo)
         return 'skip', reason, detail
     after = _safe(lambda: json.loads(lib.item(index).toJson()), {})
     differs = [] if updated else ['Fusion did not update the document tool']
@@ -1617,7 +1653,7 @@ def _write_preset_in_place(cam, op, index, old_json, tool_json, edit):
     differs += _tool_differences(tool_json, after)
     if differs:
         reason = 'it read back differently: ' + '; '.join(differs)
-        if _undo_in_place(lib, index, tool, presets, added, preset, undo, old_json):
+        if _undo_in_place(lib, index, tool, preset, undo, old_json):
             return 'skip', reason, detail
         return 'failed', (f'The preset was written in place but {reason}, and it could not be '
                           'put back. Select Refresh and check the document tool.'), detail
@@ -1635,13 +1671,11 @@ def _write_preset_in_place(cam, op, index, old_json, tool_json, edit):
     return 'done', '', detail
 
 
-def _undo_staged(presets, added, preset, undo):
+def _undo_staged(preset, undo):
     """Take back the edits made on a ToolPreset, each step on its own (best effort; the caller
     re-reads the tool)."""
     steps = []
-    if added is not None:
-        steps.append(lambda: presets.remove(added))
-    elif preset is not None and undo:
+    if preset is not None and undo:
         steps.append(lambda: setattr(preset, 'name', undo['name']))
         steps += [lambda k=k, e=e: setattr(preset.parameters.itemByName(k), 'expression', e)
                   for k, e in undo['params'].items()]
@@ -1652,10 +1686,10 @@ def _undo_staged(presets, added, preset, undo):
             futil.log(f'Tool sync: undoing a preset edit raised ({type(e).__name__}: {e})')
 
 
-def _undo_in_place(lib, index, tool, presets, added, preset, undo, old_json):
-    """Undo an in-place preset write (remove the added preset, or write the old name and
-    expressions back), update again, and return True when the tool reads as old_json."""
-    _undo_staged(presets, added, preset, undo)
+def _undo_in_place(lib, index, tool, preset, undo, old_json):
+    """Undo an in-place preset write (write the old name and expressions back), update again,
+    and return True when the tool reads as old_json."""
+    _undo_staged(preset, undo)
     try:
         lib.update(tool, False)
     except Exception as e:
