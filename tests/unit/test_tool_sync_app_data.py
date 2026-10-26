@@ -1640,3 +1640,76 @@ class TestReplacePage:
         (sent,) = applied['applies']
         assert {k: sent[k] for k in ('mode', 'chosen', 'preset')} == \
             {'mode': 'replace', 'chosen': 'L0', 'preset': best}
+
+
+def _lib_input_id(url):
+    """The id the page gives a single-select library tree radio (toolsync.html libInputId)."""
+    import re
+    return 'lib-' + re.sub(r'[^a-zA-Z0-9]', '_', url)
+
+
+class TestHistoryPage:
+    """Library history: pick one library, Preview lists its saved versions (newest first), pick a
+    version, confirm, Restore. The plan reply is app_data.history_view under the plan envelope, and
+    the apply payload names the chosen backup file."""
+
+    # A single shallow hub library so its radio renders under the folder opened at init.
+    URL = 'hub://P3D/Fraisa.hub'
+    PAIRS = [(URL, 'hub/P3D/Fraisa.hub')]
+    ENTRIES = [{'file': 'b2.json', 'url': URL, 'timestamp': 1700003600, 'tool_count': 5},
+               {'file': 'b1.json', 'url': URL, 'timestamp': 1700000000, 'tool_count': 3}]
+
+    def _scenario(self, steps, entries=None):
+        entries = self.ENTRIES if entries is None else entries
+        labels = dict(self.PAIRS)
+        facts_out = app_data.document_facts([])
+        tree = app_data.library_tree(self.PAIRS, {})
+        preselect = {'mode': 'history', 'scope': 'selected', 'operation_ids': [],
+                     'source': 'context_menu'}
+        init = {'ok': True, 'document': {'name': 'Doc', 'has_cam': True}, 'facts': facts_out,
+                'suggestions': {},
+                'libraries': {'tree': tree, 'count': len(self.PAIRS), 'notes': []},
+                'settings': {'method': 'auto', 'methods': [{'key': 'auto', 'label': 'Automatic'}],
+                             'groups': [], 'default_groups': sync.DEFAULT_GROUPS, 'columns': []},
+                'dialog_buttons': [], 'engine': [], 'preselect': preselect, 'route': None}
+        view = app_data.history_view(entries, self.URL, labels)
+        plan_reply = dict({'ok': True, 'plan_id': 1, 'mode': 'history', 'suggestion': None,
+                           'svgs': {}}, **view)
+        apply_reply = {'ok': True, 'summary': '1 updated', 'results': [app_data.result_line(
+            'history', 'done', 'Library restored from the backup.', None, 'hub/P3D/Fraisa')]}
+        return view, {'steps': steps, 'replies': {'init': [init], 'plan': [plan_reply],
+                                                   'apply': [apply_reply]}}
+
+    def test_selecting_a_library_and_preview_sends_mode_and_library_and_lists_the_backups(
+            self, tmp_path):
+        view, scenario = self._scenario([['check', _lib_input_id(self.URL), True],
+                                         ['click', 'btn-plan'], ['snap']])
+        (shown,) = _run_page(tmp_path, scenario)
+        # The plan request carries only the mode and the chosen library url.
+        (plan,) = shown['plans']
+        assert (plan['mode'], plan['library']) == ('history', self.URL)
+        # Each backup is a row with its tool count; newest first, from the reply's 'backups'.
+        assert [b['tools'] for b in view['backups']] == ['5 tools', '3 tools']
+        assert '5 tools' in shown['review']['text'] and '3 tools' in shown['review']['text']
+        # Nothing chosen yet: the restore is labelled and disabled until a version is confirmed.
+        assert shown['apply']['text'] == 'Restore selected version'
+        assert shown['apply']['disabled'] is True
+
+    def test_choosing_a_version_and_confirming_restores_that_backup_file(self, tmp_path):
+        _view, scenario = self._scenario([
+            ['check', _lib_input_id(self.URL), True], ['click', 'btn-plan'],
+            ['check', 'history-ver-1', True], ['check', 'history-confirm', True], ['snap'],
+            ['click', 'btn-apply'], ['snap']])
+        confirmed, applied = _run_page(tmp_path, scenario)
+        # Confirming the chosen version enables the restore.
+        assert confirmed['apply']['disabled'] is False
+        # Apply names the chosen backup file (the second row, 'b1.json'), not the newest by default.
+        assert applied['applies'] == [{'plan_id': 1, 'mode': 'history', 'file': 'b1.json',
+                                       'rid': applied['applies'][0]['rid']}]
+
+    def test_a_library_with_no_backups_shows_the_empty_state(self, tmp_path):
+        _view, scenario = self._scenario([['check', _lib_input_id(self.URL), True],
+                                          ['click', 'btn-plan'], ['snap']], entries=[])
+        (shown,) = _run_page(tmp_path, scenario)
+        assert 'No saved versions for this library yet.' in shown['review']['text']
+        assert shown['apply']['disabled'] is True

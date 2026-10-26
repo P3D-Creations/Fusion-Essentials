@@ -224,6 +224,7 @@ button.link.tip { font-weight: 600; min-width: 14px; text-align: center; }
     <button data-mode="replace" title="Replace the operations' tool with a different tool and preset.">Replace Tool</button>
     <button data-mode="audit" title="Limit library presets to each machine folder's maximum spindle speed.">Limit Spindle Speed</button>
     <button data-mode="tidy" title="Remove unused document tools and merge or renumber duplicates.">Tidy Tools</button>
+    <button data-mode="history" title="Restore a Tool Library to one of its saved versions.">Library history</button>
   </nav>
 </header>
 
@@ -312,6 +313,7 @@ const MODE_INFO = {
     desc: 'Lists the document tools no operation uses and the duplicate document tools.',
     needs: ['library.document_tool_usage', 'document_tools.plan_clean', 'library.remove_document_tools',
       'document_tools.find_duplicates', 'document_tools.plan_dedupe', 'library.apply_dedupe']},
+  history: {ops: false, libs: 'one', match: false},
 };
 // Save Preset's cutting-value boxes: null until the first preview gives the defaults.
 function sameFields(a, b) { return !!a && !!b && Object.keys(a).every(k => a[k] === b[k]); }
@@ -331,6 +333,7 @@ const S = {
   open: new Set(), libFilter: '', opFilter: '',
   plan: null, lastRequest: null, dec: {}, results: null, replaceIn: 'selected',
   replaceChoice: null, replaceShowMore: false,   // Replace Tool: the chosen replacement + preset
+  historyChoice: null, historyConfirm: false,    // Library history: the chosen backup file + its confirm
   svgs: {},                     // {key: svg} of the last plan reply; a card's svg is a key
   busy: false, chooseCollapsed: false,
   libsTouched: {pull: false, push: false}, // the user changed the selection: stop following suggestions
@@ -610,9 +613,9 @@ function renderChooseState() {
 function chooseSummary() {
   const info = MODE_INFO[S.mode];
   if (info.doc) return 'Document tool library';
-  const libs = S.mode === 'pull' ? (S.pullLibrary ? 1 : 0) : pickedSet().size;
+  const libs = oneLib(S.mode) ? (S.pullLibrary ? 1 : 0) : pickedSet().size;
   const libText = plural(libs, 'library', 'libraries');
-  if (S.mode === 'audit') return libText;
+  if (S.mode === 'audit' || S.mode === 'history') return libText;
   const scope = {document: 'All operations in ' + plural(S.setups ? S.setups.size : 0, 'setup'),
     selected: plural(S.checkedOps.size, 'checked operation'), active: 'Browser selection'}[S.scope];
   return scope + ', ' + libText + ', matched by ' + methodLabel(S.method);
@@ -752,8 +755,10 @@ function matches(node, q) {
 }
 // The tree's mode: Save Preset picks libraries as Update Library does, into the same set.
 function libMode() { return S.view === 'preset' ? 'push' : S.mode; }
-// Update from Library and Replace Tool pick one library (radio); the rest pick many (checkboxes).
-function oneLib(mode) { return mode === 'pull' || mode === 'replace'; }
+// Update from Library, Replace Tool and Library history pick one library (radio); the rest many.
+function oneLib(mode) { return mode === 'pull' || mode === 'replace' || mode === 'history'; }
+// A library tree input's id, so a single-select view can be driven to its one library.
+function libInputId(url) { return 'lib-' + String(url).replace(/[^a-zA-Z0-9]/g, '_'); }
 function pickedSet() { return libMode() === 'push' ? S.pushLibraries : S.auditLibraries; }
 
 function openPathTo(url) {
@@ -885,7 +890,7 @@ function renderNode(node, q, root, suggested) {
     const input = !oneLib(mode)
       ? h('input', {type: 'checkbox', checked: pickedSet().has(node.url), disabled: off, onchange: e => {
           touchLibs(); if (e.target.checked) pickedSet().add(node.url); else pickedSet().delete(node.url); libsChanged(); }})
-      : h('input', {type: 'radio', name: 'pull-lib', checked: S.pullLibrary === node.url, disabled: off, onchange: () => { touchLibs(); S.pullLibrary = node.url; libsChanged(); }});
+      : h('input', {type: 'radio', name: 'pull-lib', id: libInputId(node.url), checked: S.pullLibrary === node.url, disabled: off, onchange: () => { touchLibs(); S.pullLibrary = node.url; libsChanged(); }});
     const on = oneLib(mode) ? S.pullLibrary === node.url : pickedSet().has(node.url);
     return h('div', {class: 'tnode'}, h('label', {class: 'trow' + (on ? ' on' : '') + (off ? ' dis' : ''), title: node.path},
       h('span', {class: 'caret'}), input, h('span', {text: node.name}),
@@ -957,6 +962,7 @@ $('lib-filter').addEventListener('input', e => { S.libFilter = e.target.value; r
 // ------------------------------------------------------------------------------------------------
 function planRequest() {
   if (MODE_INFO[S.mode].doc) return {mode: S.mode};
+  if (S.mode === 'history') return {mode: 'history', library: S.pullLibrary};
   const f = S.init.facts;
   const allSetups = f.setups.every(s => S.setups.has(s.id));
   const req = {mode: S.mode, scope: S.scope, method: S.method,
@@ -969,6 +975,7 @@ function planRequest() {
 
 function planProblem(req) {
   if (MODE_INFO[req.mode].doc) return S.init.document.has_cam ? '' : 'The active document has no Manufacture setups.';
+  if (req.mode === 'history') return req.library ? '' : 'Select the library to show its saved versions.';
   if (req.mode === 'pull' && !req.library) return 'Select the library to update from.';
   // Replace Tool offers the document tools too, so a library is optional there.
   if ((req.mode === 'push' || req.mode === 'audit') && !req.libraries.length) return 'Select at least one library.';
@@ -989,7 +996,8 @@ function scopeMachineKey(req) {
 async function runPlan(req) {
   const problem = planProblem(req);
   if (problem) { setMsg(problem, 'bad'); return; }
-  setBusy(true, MODE_INFO[req.mode].doc ? 'Reading the document tools...' : 'Matching tools...');
+  setBusy(true, MODE_INFO[req.mode].doc ? 'Reading the document tools...'
+    : req.mode === 'history' ? 'Reading the saved versions...' : 'Matching tools...');
   const r = await call('plan', JSON.parse(JSON.stringify(req)));
   setBusy(false);
   if (!r.ok) { setMsg(r.error, 'bad'); return; }
@@ -1012,6 +1020,7 @@ function initDecisions() {
     S.replaceChoice = {chosen: v.chosen || null, preset: cand ? cand.preset_best : null};
     return;
   }
+  if (p.mode === 'history') { S.historyChoice = null; S.historyConfirm = false; return; }
   p.rows.forEach(row => {
     const m = p.mode === 'tidy' ? row.kind : p.mode;   // tidy rows carry their own section's mode
     if (m === 'pull') {
@@ -1037,6 +1046,11 @@ function reviewHeadline() {
   const p = S.plan;
   if (!p) return '';
   if (p.mode === 'replace') return pendingWrites() ? '1 change selected.' : 'Select a replacement tool.';
+  if (p.mode === 'history') {
+    if (!p.backups.length) return 'No saved versions for this library yet.';
+    if (!S.historyChoice) return 'Select a version to restore.';
+    return S.historyConfirm ? 'Restore the selected version.' : 'Confirm before the version is restored.';
+  }
   if (!p.rows.length) {
     return {audit: "No preset exceeds its machine folder's maximum spindle speed.", clean: 'Every document tool is used by an operation.',
       dedupe: 'No duplicate document tools were found.',
@@ -1078,6 +1092,7 @@ function pendingWrites() {
   const p = S.plan;
   if (!p) return 0;
   if (p.mode === 'replace') return S.replaceChoice && S.replaceChoice.chosen ? 1 : 0;
+  if (p.mode === 'history') return (S.historyChoice && S.historyConfirm) ? 1 : 0;
   let n = 0;
   p.rows.forEach(row => {
     const d = S.dec[row.id];
@@ -1113,6 +1128,7 @@ function renderReview() {
   renderBar();
   if (!p) return;
   if (p.mode === 'replace') { renderReplaceReview(p); updateApply(); return; }
+  if (p.mode === 'history') { renderHistoryReview(p); updateApply(); return; }
   const notes = clear($('review-notes'));
   noteLines(notes, p.notes, 'warn');
   if (S.results) notes.appendChild(h('div', {class: 'muted', text: 'Results are shown for each row. Select Preview to compare again.'}));
@@ -1428,6 +1444,45 @@ function renderReplaceReview(p) {
   const rows = clear($('review-rows'));
   rows.appendChild(h('div', {class: 'strip'}, left, cands));
   const out = outcomeFor('r0');
+  if (out) rows.appendChild(out);
+}
+
+// Library history: one library's saved versions, newest first. The viewer picks one and confirms;
+// Restore writes it back over the current library, which is itself backed up first, so a restore
+// can be undone by restoring the version taken just before it.
+function renderHistoryReview(p) {
+  const notes = clear($('review-notes'));
+  noteLines(notes, p.notes, 'warn');
+  notes.appendChild(h('div', {class: 'muted', text: S.results
+    ? 'The result is shown below. Select Preview to read the saved versions again.'
+    : 'Restore writes the selected version over ' + p.library_label + '. The current version is '
+      + 'backed up first, so a restore can itself be undone.'}));
+  $('review-summary').textContent = p.library_label + ': ' + plural(p.backups.length, 'saved version');
+  clear($('review-controls'));
+  const rows = clear($('review-rows'));
+  if (!p.backups.length) {
+    rows.appendChild(h('div', {class: 'muted', text: 'No saved versions for this library yet.'}));
+    return;
+  }
+  const list = h('div', {class: 'list'});
+  p.backups.forEach((b, i) => {
+    const on = S.historyChoice === b.file;
+    const choose = () => { if (reviewLocked() || on) return;
+      S.historyChoice = b.file; S.historyConfirm = false; renderReview(); };
+    list.appendChild(h('label', {class: 'op' + (i % 2 ? ' alt' : '')},
+      h('input', {type: 'radio', name: 'history-ver', id: 'history-ver-' + i, checked: on,
+        disabled: reviewLocked(), onchange: choose}),
+      h('span', {}, h('div', {text: b.when || '(unknown time)'}),
+        h('div', {class: 'tool', text: b.tools}))));
+  });
+  rows.appendChild(list);
+  if (S.historyChoice && !reviewLocked()) {
+    rows.appendChild(h('label', {class: 'ctl line'},
+      h('input', {type: 'checkbox', id: 'history-confirm', checked: S.historyConfirm,
+        onchange: e => { S.historyConfirm = e.target.checked; updateApply(); }}),
+      h('span', {text: 'Restore this version over the current library.'})));
+  }
+  const out = outcomeFor('history');
   if (out) rows.appendChild(out);
 }
 
@@ -1886,7 +1941,7 @@ function renderBar() {
     $('btn-save-doc').disabled = !presetReady() && !presetNamePending(false);
   } else {
     apply.title = '';
-    apply.textContent = 'Apply';
+    apply.textContent = p && p.mode === 'history' ? 'Restore selected version' : 'Apply';
     apply.disabled = !p || !pendingWrites() || S.busy || reviewLocked();
   }
 }
@@ -1909,6 +1964,7 @@ function applyPayload() {
     return {plan_id: p.plan_id, mode: 'replace', chosen: (S.replaceChoice || {}).chosen || 'none',
       preset: (S.replaceChoice || {}).preset};
   }
+  if (p.mode === 'history') return {plan_id: p.plan_id, mode: 'history', file: S.historyChoice};
   if (p.mode === 'tidy') {
     const out = {plan_id: p.plan_id, clean: {rows: []}, dedupe: {rows: []}};
     p.rows.forEach(row => {
