@@ -144,6 +144,10 @@ def is_hub_url(url_text):
     return str(url_text or '').lower().startswith('hub://')
 
 
+def is_cloud_url(url_text):
+    return str(url_text or '').lower().startswith('cloud://')
+
+
 def _needs_network(url_text):
     """A hub or cloud library is written over the network; a local library is on disk."""
     return str(url_text or '').lower().startswith(('hub://', 'cloud://'))
@@ -257,6 +261,115 @@ def restore_library(url_text, lib_file):
         return False, 'The backup could not be read. Nothing was changed.'
     tools = library_json.get('data') or []
     return save_library(url_text, library_json, range(len(tools)))
+
+
+# ---------------------------------------------------------------------------------------------
+# Hub -> cloud library mirror (one way: the hub is the master, the cloud copy receives passively)
+#
+# A hub library has write and offline limits a cloud library does not, so the owner keeps a cloud
+# COPY of a hub library as a usable fallback. mirror_pairs parses the Settings > Tool Sync config
+# (one 'HUB_URL => CLOUD_URL' line per pair); sync_mirror reads the hub and writes it onto the
+# cloud copy through save_library, which backs up the cloud copy's pre-change content first and
+# re-reads it to verify. The hub is never written. Pushing cloud -> hub is a later follow-up.
+# AUTO-TRIGGER SEAM: nothing syncs automatically after a hub write yet (manual only, owner's
+# call). A future auto-mirror would hook save_library's hub branch, after a verified hub write, by
+# looking the written url up in mirror_pairs(_settings()) and calling sync_mirror for each match.
+# ---------------------------------------------------------------------------------------------
+MIRROR_ARROW = '=>'
+
+
+def parse_mirror_pairs(text):
+    """([(hub_url, cloud_url)], [why]): the valid 'HUB_URL => CLOUD_URL' lines as pairs, and a
+    sentence for each malformed line. A line is malformed when it has no '=>' separator, its left
+    is not a hub:// url, or its right is not a cloud:// url. Blank lines are skipped."""
+    pairs, problems = [], []
+    for raw in str(text or '').splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        left, sep, right = line.partition(MIRROR_ARROW)
+        hub, cloud = left.strip(), right.strip()
+        if not sep:
+            problems.append(f"'{line}' has no '{MIRROR_ARROW}' between the hub and the cloud "
+                            'library.')
+        elif not is_hub_url(hub):
+            problems.append(f"'{hub}' is not a hub:// library; the left of '{MIRROR_ARROW}' is "
+                            'the hub master.')
+        elif not is_cloud_url(cloud):
+            problems.append(f"'{cloud}' is not a cloud:// library; the right of '{MIRROR_ARROW}' "
+                            'is the cloud mirror.')
+        else:
+            pairs.append((hub, cloud))
+    return pairs, problems
+
+
+def mirror_pairs(settings):
+    """parse_mirror_pairs of the Settings > Tool Sync mirror config (app_data.MIRROR_KEY):
+    ([(hub_url, cloud_url)], [malformed line why])."""
+    row = (settings or {}).get(app_data.MIRROR_KEY)
+    text = row.get('default', '') if isinstance(row, dict) else ''
+    return parse_mirror_pairs(text)
+
+
+def mirror_status(hub_url, cloud_url, libs=None):
+    """Read a mirror pair's hub and cloud for the preview, writing nothing. Returns
+    {'hub_ok', 'hub_why', 'hub_tools', 'cloud_present'}: hub_ok True when the hub reads;
+    cloud_present True / False when the cloud copy is there / absent, None when it could not be
+    read."""
+    try:
+        libs = libs if libs is not None else tool_libraries()
+    except Exception as e:
+        return {'hub_ok': False, 'hub_why': _logged('The tool libraries could not be read.', e),
+                'hub_tools': None, 'cloud_present': None}
+    _l, hub_json, hub_why = read_library(hub_url, libs)
+    _c, cloud_json, cloud_why = read_library(cloud_url, libs)
+    cloud_present = True if cloud_json is not None else (False if cloud_why == ABSENT else None)
+    return {'hub_ok': hub_json is not None,
+            'hub_why': '' if hub_json is not None
+                       else ('No library is at this address.' if hub_why == ABSENT else hub_why),
+            'hub_tools': len(hub_json.get('data') or []) if hub_json is not None else None,
+            'cloud_present': cloud_present}
+
+
+def sync_mirror(hub_url, cloud_url):
+    """Copy a hub library's tools onto its cloud mirror, one way (the hub is the master). (ok, why).
+
+    Reads the hub (read_library); the cloud copy is NOT touched when the hub cannot be read or
+    Fusion is offline. Otherwise the hub JSON is written to the cloud url through save_library,
+    which backs up the cloud copy's pre-change content first and re-reads it to verify. The hub is
+    never written."""
+    if not is_hub_url(hub_url):
+        return False, (f'{_shown(hub_url)} is not a hub library. A mirror source must be a hub '
+                       'library. Nothing was changed.')
+    if not is_cloud_url(cloud_url):
+        return False, (f'{_shown(cloud_url)} is not a cloud library. A mirror target must be a '
+                       'cloud library. Nothing was changed.')
+    if _is_offline():
+        return False, ('Fusion is offline. A hub library cannot be mirrored until you reconnect. '
+                       'Nothing was changed.')
+    try:
+        libs = tool_libraries()
+    except Exception as e:
+        return False, _logged('The tool libraries could not be read.', e, 'Nothing was changed.')
+    _lib, hub_json, why = read_library(hub_url, libs)
+    if hub_json is None:
+        found = 'No library is at this address.' if why == ABSENT else why
+        return False, (f'The hub library {_shown(hub_url)} could not be read. {found} The cloud '
+                       'mirror was not changed.')
+    tools = hub_json.get('data') or []
+    return save_library(cloud_url, hub_json, range(len(tools)))
+
+
+def sync_all_mirrors(settings):
+    """Sync every configured mirror pair, hub -> cloud. [{'hub', 'cloud', 'ok', 'why'}], one per
+    valid pair (malformed config lines are mirror_pairs' second return, surfaced at preview). One
+    way: no hub is ever written."""
+    pairs, _problems = mirror_pairs(settings)
+    out = []
+    for hub_url, cloud_url in pairs:
+        ok, why = sync_mirror(hub_url, cloud_url)
+        out.append({'hub': hub_url, 'cloud': cloud_url, 'ok': ok, 'why': why})
+    return out
 
 
 def _logged(text, error, then=''):

@@ -2303,6 +2303,84 @@ class TestLibraryBackups:
         assert libraries.store[HUB] == NEW and library.list_library_backups(HUB) == []
 
 
+class TestMirror:
+    """Hub -> cloud library mirror: parse the config, sync one way (the hub is the master), back
+    up the cloud copy before it is overwritten, and never touch the cloud when the hub cannot be
+    read. The engine (library.mirror_* / sync_*) runs against the _Libraries fake."""
+
+    CLOUD = 'cloud://Scratch.tools'
+
+    def test_parse_mirror_pairs_keeps_good_lines_and_reports_each_malformed_one(self):
+        text = ('\n'
+                f'{HUB} => {self.CLOUD}\n'
+                '   \n'                                      # blank: skipped
+                'hub://H/A.hub => cloud://B.tools\n'
+                'hub://H/C.hub cloud://D.tools\n'            # no separator
+                'cloud://wrong.tools => cloud://E.tools\n'   # left is not a hub url
+                'hub://H/F.hub => local://G.tools\n')        # right is not a cloud url
+        pairs, problems = library.parse_mirror_pairs(text)
+        assert pairs == [(HUB, self.CLOUD), ('hub://H/A.hub', 'cloud://B.tools')]
+        assert len(problems) == 3
+        assert "has no '=>'" in problems[0]
+        assert "'cloud://wrong.tools' is not a hub://" in problems[1]
+        assert "'local://G.tools' is not a cloud://" in problems[2]
+
+    def test_mirror_pairs_reads_the_setting_text_and_an_empty_setting_is_no_pairs(self):
+        settings = {app_data.MIRROR_KEY: {'type': 'text', 'default': f'{HUB} => {self.CLOUD}'}}
+        assert library.mirror_pairs(settings) == ([(HUB, self.CLOUD)], [])
+        assert library.mirror_pairs({}) == ([], [])
+
+    def test_sync_mirror_copies_the_hub_onto_the_cloud_and_backs_the_cloud_up_first(self, libraries):
+        libraries.store[HUB] = NEW                        # the hub master differs from the cloud
+        assert library.sync_mirror(HUB, self.CLOUD) == (True, '')
+        assert libraries.store[self.CLOUD] == NEW         # the cloud ends with the hub's content
+        assert libraries.calls == [('update', self.CLOUD)]  # written in place; the hub is untouched
+        assert libraries.store[HUB] == NEW                # the hub is never written
+        (entry,) = library.list_library_backups(self.CLOUD)   # the cloud's pre-change was saved
+        assert library.backups.read_backup(libraries.backup_dir, self.CLOUD, entry['file']) == OLD
+
+    def test_sync_mirror_refuses_and_leaves_the_cloud_untouched_when_the_hub_is_missing(
+            self, libraries):
+        ok, why = library.sync_mirror('hub://P3D Creations/zDev/Missing.hub', self.CLOUD)
+        assert not ok and 'could not be read' in why and 'was not changed' in why
+        assert libraries.store[self.CLOUD] == OLD and libraries.calls == []
+        assert library.list_library_backups(self.CLOUD) == []
+
+    def test_sync_mirror_refuses_when_offline_and_touches_nothing(self, libraries, monkeypatch):
+        monkeypatch.setattr(library, '_is_offline', lambda: True)
+        ok, why = library.sync_mirror(HUB, self.CLOUD)
+        # The refusal is sync_mirror's own (before any read), named for the mirror - not
+        # save_library's later 'Cloud libraries cannot be updated' catch.
+        assert not ok and 'cannot be mirrored' in why and 'Nothing was changed.' in why
+        assert libraries.calls == [] and libraries.store[self.CLOUD] == OLD
+
+    def test_sync_mirror_refuses_a_non_hub_source_or_a_non_cloud_target(self, libraries):
+        ok, why = library.sync_mirror(self.CLOUD, self.CLOUD)
+        assert not ok and 'is not a hub library' in why
+        ok, why = library.sync_mirror(HUB, 'local://x.tools')
+        assert not ok and 'is not a cloud library' in why
+        assert libraries.calls == []
+
+    def test_sync_all_mirrors_returns_one_result_per_pair_with_a_mix_of_ok_and_failed(
+            self, libraries):
+        libraries.store[HUB] = NEW
+        missing = 'hub://P3D Creations/zDev/Missing.hub'
+        settings = {app_data.MIRROR_KEY: {'default':
+                    f'{HUB} => {self.CLOUD}\n{missing} => cloud://Other.tools'}}
+        results = library.sync_all_mirrors(settings)
+        assert [(r['hub'], r['cloud'], r['ok']) for r in results] == [
+            (HUB, self.CLOUD, True), (missing, 'cloud://Other.tools', False)]
+        assert libraries.store[self.CLOUD] == NEW          # the ok pair wrote the hub's content
+        assert 'cloud://Other.tools' not in libraries.store  # the failed pair touched no cloud
+
+    def test_mirror_status_reports_the_hub_read_and_whether_the_cloud_copy_exists(self, libraries):
+        status = library.mirror_status(HUB, self.CLOUD)
+        assert status['hub_ok'] and status['hub_tools'] == 2 and status['cloud_present'] is True
+        gone = library.mirror_status('hub://P3D Creations/zDev/Missing.hub', 'cloud://Gone.tools')
+        assert gone['hub_ok'] is False and 'No library is at this address.' in gone['hub_why']
+        assert gone['cloud_present'] is False
+
+
 # ---------------------------------------------------------------------------------------------
 # Each engine piped into its page adapter on the fakes, as entry.py wires them
 # ---------------------------------------------------------------------------------------------

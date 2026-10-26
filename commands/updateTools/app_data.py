@@ -37,7 +37,8 @@ from urllib.parse import unquote
 
 from . import machines, matching, plan, sync, toolrecord
 
-MODES = ('pull', 'push', 'audit', 'clean', 'dedupe', 'tidy', 'preset', 'replace', 'history')
+MODES = ('pull', 'push', 'audit', 'clean', 'dedupe', 'tidy', 'preset', 'replace', 'history',
+         'mirror')
 SCOPES = ('document', 'selected', 'active')
 SCOPE_ROOT_LABELS = {'hub': 'Hub Libraries', 'cloud': 'Cloud', 'local': 'Local'}
 NO_MACHINE_KEY = ''
@@ -247,6 +248,49 @@ def history_view(backup_entries, url, labels):
     backup_entries: library.list_library_backups output."""
     return {'mode': 'history', 'library': url, 'library_label': library_label(labels, url),
             'backups': [history_row(e) for e in backup_entries]}
+
+
+# ---------------------------------------------------------------------------------------------
+# Hub -> cloud library mirror: the Sync mirrors view (the engine is library.sync_* )
+# ---------------------------------------------------------------------------------------------
+#: The Settings > Tool Sync row (a text list, one 'HUB_URL => CLOUD_URL' line per pair) that maps
+#: each hub master library to the cloud copy it is mirrored onto.
+MIRROR_KEY = 'mirror_libraries'
+
+
+def mirror_status_line(status):
+    """One sentence for a mirror pair's hub and cloud read (library.mirror_status output)."""
+    if not status.get('hub_ok'):
+        return 'The hub library could not be read: ' + sentence(status.get('hub_why')
+                                                                or 'unknown reason.')
+    line = f"Hub reads {plural(int(status.get('hub_tools') or 0), 'tool')}."
+    present = status.get('cloud_present')
+    if present is True:
+        line += (' The cloud mirror is overwritten from the hub; its current version is backed up '
+                 'first.')
+    elif present is False:
+        line += ' No cloud library is at the mirror address.'
+    return line
+
+
+def mirror_row(row_id, hub_url, cloud_url, status, labels):
+    """One configured mirror pair as a page row: {'id', 'hub', 'cloud' (display names, no .hub),
+    'hub_ok', 'status'}."""
+    return {'id': row_id, 'hub': library_label(labels, hub_url),
+            'cloud': library_label(labels, cloud_url), 'hub_ok': bool(status.get('hub_ok')),
+            'status': mirror_status_line(status)}
+
+
+def mirror_view(pairs, statuses, problems, labels):
+    """The Sync mirrors view (mode 'mirror'): one row per configured hub -> cloud pair with its
+    display names and the hub / cloud read, plus a note for each malformed config line. pairs and
+    statuses are aligned ([(hub, cloud)] and [library.mirror_status])."""
+    rows = [mirror_row(f'm{i}', hub, cloud, statuses[i], labels)
+            for i, (hub, cloud) in enumerate(pairs)]
+    notes = [sentence(p) for p in problems]
+    if not pairs and not problems:
+        notes.append('No hub to cloud mirrors are set in Settings > Tool Sync.')
+    return {'mode': 'mirror', 'rows': rows, 'notes': notes}
 
 
 class Thumbs:

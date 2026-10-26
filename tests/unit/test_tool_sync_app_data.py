@@ -1713,3 +1713,90 @@ class TestHistoryPage:
         (shown,) = _run_page(tmp_path, scenario)
         assert 'No saved versions for this library yet.' in shown['review']['text']
         assert shown['apply']['disabled'] is True
+
+
+class TestMirrorView:
+    """app_data.mirror_view: one row per hub -> cloud pair, display names with the .hub dropped,
+    a sentence from the hub/cloud read, and a note for each malformed config line."""
+
+    def test_a_row_per_pair_with_display_names_and_the_hub_and_cloud_read(self):
+        pairs = [('hub://P3D/Fraisa.hub', 'cloud://Fraisa Mirror.tools')]
+        statuses = [{'hub_ok': True, 'hub_why': '', 'hub_tools': 4, 'cloud_present': True}]
+        view = app_data.mirror_view(pairs, statuses, [], {})
+        assert view['mode'] == 'mirror' and view['notes'] == []
+        (row,) = view['rows']
+        # The hub's '.hub' extension is dropped; the cloud copy keeps its own name.
+        assert (row['id'], row['hub'], row['cloud']) == ('m0', 'P3D/Fraisa', 'Fraisa Mirror.tools')
+        assert row['hub_ok'] is True
+        assert '4 tools' in row['status'] and 'overwritten' in row['status']
+
+    def test_an_unreadable_hub_is_flagged_and_a_malformed_line_becomes_a_note(self):
+        statuses = [{'hub_ok': False, 'hub_why': 'The library could not be read.',
+                     'hub_tools': None, 'cloud_present': None}]
+        view = app_data.mirror_view([('hub://P3D/Gone.hub', 'cloud://X.tools')], statuses,
+                                    ['left is not a hub url'], {})
+        assert view['rows'][0]['hub_ok'] is False
+        assert 'could not be read' in view['rows'][0]['status']
+        assert view['notes'] == ['Left is not a hub url.']       # sentence(): capital + period
+
+    def test_no_pairs_and_no_problems_says_none_are_configured(self):
+        view = app_data.mirror_view([], [], [], {})
+        assert view['rows'] == []
+        assert 'No hub to cloud mirrors are set in Settings > Tool Sync.' in view['notes'][0]
+
+
+class TestMirrorPage:
+    """Sync mirrors: land on the mirror tab, Preview lists the configured hub -> cloud pairs (each
+    with its hub read), Sync runs them and shows one result line per pair. The plan reply is
+    app_data.mirror_view under the plan envelope; the apply payload names only the mode."""
+
+    HUB = 'hub://P3D/Fraisa.hub'
+    CLOUD = 'cloud://Fraisa Mirror.tools'
+    PAIRS = [(HUB, CLOUD)]
+    STATUSES = [{'hub_ok': True, 'hub_why': '', 'hub_tools': 4, 'cloud_present': True}]
+
+    def _scenario(self, steps, pairs=None, statuses=None, problems=()):
+        pairs = self.PAIRS if pairs is None else pairs
+        statuses = self.STATUSES if statuses is None else statuses
+        labels = {}
+        facts_out = app_data.document_facts([])
+        tree = app_data.library_tree([], {})
+        preselect = {'mode': 'mirror', 'scope': 'selected', 'operation_ids': [],
+                     'source': 'context_menu'}
+        init = {'ok': True, 'document': {'name': 'Doc', 'has_cam': False}, 'facts': facts_out,
+                'suggestions': {},
+                'libraries': {'tree': tree, 'count': 0, 'notes': []},
+                'settings': {'method': 'auto', 'methods': [{'key': 'auto', 'label': 'Automatic'}],
+                             'groups': [], 'default_groups': sync.DEFAULT_GROUPS, 'columns': []},
+                'dialog_buttons': [], 'engine': [], 'preselect': preselect, 'route': None}
+        view = app_data.mirror_view(pairs, statuses, list(problems), labels)
+        plan_reply = dict({'ok': True, 'plan_id': 1, 'mode': 'mirror', 'suggestion': None,
+                           'svgs': {}}, **view)
+        results = [app_data.result_line(f'm{i}', 'done', 'Cloud mirror updated from the hub.', None,
+                                        f'{app_data.library_label(labels, h)} -> '
+                                        f'{app_data.library_label(labels, c)}')
+                   for i, (h, c) in enumerate(pairs)]
+        apply_reply = {'ok': True, 'summary': f'{len(pairs)} updated', 'results': results}
+        return view, {'steps': steps, 'replies': {'init': [init], 'plan': [plan_reply],
+                                                   'apply': [apply_reply]}}
+
+    def test_preview_lists_the_pairs_and_sync_runs_them_with_one_result_line_each(self, tmp_path):
+        _view, scenario = self._scenario([['click', 'btn-plan'], ['snap'],
+                                          ['click', 'btn-apply'], ['snap']])
+        shown, applied = _run_page(tmp_path, scenario)
+        # Preview sends only the mode; the review lists the hub -> cloud pair and the hub read.
+        (plan,) = shown['plans']
+        assert plan['mode'] == 'mirror' and 'library' not in plan
+        assert 'P3D/Fraisa' in shown['review']['text']
+        assert 'Fraisa Mirror.tools' in shown['review']['text'] and '4 tools' in shown['review']['text']
+        assert shown['apply']['text'] == 'Sync mirrors' and shown['apply']['disabled'] is False
+        # Apply sends the mode alone; the per-pair result line shows in the review.
+        assert applied['applies'] == [{'plan_id': 1, 'mode': 'mirror',
+                                       'rid': applied['applies'][0]['rid']}]
+        assert 'Cloud mirror updated from the hub.' in applied['review']['text']
+
+    def test_no_configured_mirrors_shows_the_empty_state_and_sync_is_disabled(self, tmp_path):
+        _view, scenario = self._scenario([['click', 'btn-plan'], ['snap']], pairs=[], statuses=[])
+        (shown,) = _run_page(tmp_path, scenario)
+        assert 'No hub to cloud mirrors are configured.' in shown['review']['text']
+        assert shown['apply']['disabled'] is True

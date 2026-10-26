@@ -136,6 +136,13 @@ DEFAULT_SETTINGS = {
                  "take a machine copy's presets from its master copy, limited to the machine's "
                  'maximum spindle speed.',
     },
+    app_data.MIRROR_KEY: {
+        'type': 'text', 'default': '',
+        'label': 'Hub libraries mirrored to a cloud copy, one per line as HUB_URL => CLOUD_URL. '
+                 'The hub is the master; Sync mirrors in Tool Sync copies each hub onto its cloud '
+                 'mirror, one way. A cloud copy has none of a hub library\'s write and offline '
+                 'limits, so it is a usable fallback.',
+    },
     'dialog_buttons': {
         'type': 'checkbox', 'label': 'Add buttons to the operation dialog', 'default': True,
     },
@@ -171,6 +178,10 @@ SETTINGS_SECTIONS = [
                            'Asks at start, once per Fusion build, to relabel the buttons Update '
                            'Tool and Save Preset and blank the Powered by CoroPlus caption. Restart '
                            'Fusion after relabeling; a Fusion update restores the original labels.')]),
+    ('Library mirror (hub -> cloud)',
+     [(app_data.MIRROR_KEY, 'Hub to cloud mirrors',
+       'One per line as HUB_URL => CLOUD_URL. The hub is the master; Sync mirrors in Tool Sync '
+       'copies each hub onto its cloud mirror, one way.')]),
 ]
 
 local_handlers = []
@@ -825,9 +836,21 @@ def _plan_history(data, settings, labels, method, thumbs):
     return view, {'mode': 'history', 'url': url, 'backups': {e['file']: e for e in entries}}
 
 
+def _plan_mirror(_data, settings, labels, _method, _thumbs):
+    """Sync mirrors: list the configured hub -> cloud pairs with each hub's and cloud's read, so
+    the user can run a one-way sync. The config and the reads are server-side; the page sends only
+    {'mode': 'mirror'} and shows the rows."""
+    pairs, problems = library.mirror_pairs(settings)
+    statuses = [library.mirror_status(hub, cloud) for hub, cloud in pairs]
+    view = app_data.mirror_view(pairs, statuses, problems, labels)
+    state = {'mode': 'mirror', 'pairs': [{'id': f'm{i}', 'hub': hub, 'cloud': cloud}
+                                         for i, (hub, cloud) in enumerate(pairs)]}
+    return view, state
+
+
 _PLANNERS = {'pull': _plan_pull, 'push': _plan_push, 'audit': _plan_audit, 'clean': _plan_clean,
              'dedupe': _plan_dedupe, 'tidy': _plan_tidy, 'preset': _plan_preset,
-             'replace': _plan_replace, 'history': _plan_history}
+             'replace': _plan_replace, 'history': _plan_history, 'mirror': _plan_mirror}
 
 
 def _on_plan(data):
@@ -1062,10 +1085,44 @@ def _apply_history(data, state, results):
                                         else app_data.sentence(why), None, target))
 
 
+def _apply_mirror(_data, state, results):
+    """Sync mirrors: copy every configured hub library onto its cloud mirror
+    (library.sync_all_mirrors). One result line per previewed pair, matched by its hub and cloud
+    url; a pair added to Settings since the preview is reported with no row. A sync that failed
+    leaves no 'done' row, so reviewLocked stays false and the preview is retryable."""
+    labels = dict(_library_pairs or [])
+
+    def target(hub, cloud):
+        return f'{app_data.library_label(labels, hub)} -> {app_data.library_label(labels, cloud)}'
+
+    _begin_write()
+    synced = {(r['hub'], r['cloud']): r for r in library.sync_all_mirrors(_settings())}
+    seen = set()
+    for pair in state['pairs']:
+        key = (pair['hub'], pair['cloud'])
+        r = synced.get(key)
+        if r is None:
+            results.append(app_data.result_line(pair['id'], 'skipped', 'This mirror is no longer '
+                                                'in Settings > Tool Sync. Select Preview again.',
+                                                None, target(*key)))
+            continue
+        seen.add(key)
+        results.append(app_data.result_line(pair['id'], 'done' if r['ok'] else 'failed',
+                                            'Cloud mirror updated from the hub.' if r['ok']
+                                            else app_data.sentence(r['why']), None, target(*key)))
+    for key, r in synced.items():
+        if key in seen:
+            continue
+        done = 'Cloud mirror updated from the hub. ' if r['ok'] else app_data.sentence(r['why']) + ' '
+        results.append(app_data.result_line('', 'done' if r['ok'] else 'failed',
+                                            done + 'Added to Settings since the preview.', None,
+                                            target(*key)))
+
+
 _APPLIERS = {'pull': _apply_library_modes, 'push': _apply_library_modes,
              'audit': _apply_library_modes, 'clean': _apply_clean, 'dedupe': _apply_dedupe,
              'tidy': _apply_tidy, 'preset': _apply_preset, 'replace': _apply_replace,
-             'history': _apply_history}
+             'history': _apply_history, 'mirror': _apply_mirror}
 
 
 def _on_apply(data):
