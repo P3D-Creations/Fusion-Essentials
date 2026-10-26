@@ -36,7 +36,7 @@ from urllib.parse import unquote
 
 from . import machines, matching, plan, sync, toolrecord
 
-MODES = ('pull', 'push', 'audit', 'clean', 'dedupe', 'preset')
+MODES = ('pull', 'push', 'audit', 'clean', 'dedupe', 'preset', 'replace')
 SCOPES = ('document', 'selected', 'active')
 SCOPE_ROOT_LABELS = {'hub': 'Hub Libraries', 'cloud': 'Cloud', 'local': 'Local'}
 NO_MACHINE_KEY = ''
@@ -980,6 +980,157 @@ def pull_writes(payload, state):
         writes.append({'row': row_id, 'ref': str(chosen), 'tool': after, 'before': row['tool'],
                        'operations': ops})
     return writes, results
+
+
+# ---------------------------------------------------------------------------------------------
+# Replace Tool: swap one source document tool for a different tool across the operations that use
+# it, choosing the replacement and the preset it uses (matching.closest_preset).
+# ---------------------------------------------------------------------------------------------
+def replace_scope(op_rows, source_guid):
+    """(targets, skipped): the operations in scope that use the source document tool, and the rest.
+
+    targets: op rows whose tool guid is source_guid. skipped: [{'op', 'reason'}] for an operation
+    in scope with no tool ('no tool') or a different tool ('uses a different tool') - it is
+    reported, never silently swapped onto the wrong tool."""
+    targets, skipped = [], []
+    for row in op_rows:
+        tool_json = row.get('tool')
+        if tool_json and tool_json.get('guid') == source_guid:
+            targets.append(row)
+        else:
+            skipped.append({'op': row, 'reason': 'no tool' if not tool_json
+                            else 'uses a different tool'})
+    return targets, skipped
+
+
+def _reference_preset(targets, source_json):
+    """(name, preset JSON or None): the preset the target operations most use (the common case),
+    found on the source tool, so closest_preset has one source preset to rank against."""
+    counts = {}
+    for row in targets:
+        name = _one_space(row.get('preset'))
+        if name:
+            counts[name] = counts.get(name, 0) + 1
+    name = max(counts, key=lambda n: (counts[n], n)) if counts else ''
+    found = next((p for p in toolrecord.presets(source_json)
+                  if sync.preset_key(p.get('name')) == sync.preset_key(name)), None)
+    return name, found
+
+
+def _closeness_lines(detail, inch):
+    """Short ASCII lines saying why a preset ranks where it does, from closest_preset detail."""
+    lines = []
+    for row in detail or ():
+        label = preset_field(row['key'], inch)[0] if labelled(row['key']) else row['key']
+        if row['near'] >= 0.999:
+            lines.append(f'{label} matches')
+        elif isinstance(row.get('a'), (int, float)) and isinstance(row.get('b'), (int, float)) \
+                and not isinstance(row.get('a'), bool):
+            lines.append(f"{label} {fmt(row['a'])} vs {fmt(row['b'])}")
+        else:
+            lines.append(f'{label} differs')
+    return lines
+
+
+def _preset_options(source_preset, candidate_presets, inch):
+    """(options, best index): one option per candidate preset, best first by closest_preset, each
+    {'index', 'name', 'score', 'why': [line]}. index is the preset's position on the tool."""
+    ranked = matching.closest_preset(source_preset, candidate_presets)
+    options = [{'index': r['index'], 'name': r['name'] or '(unnamed preset)',
+                'score': r['score'], 'why': _closeness_lines(r['detail'], inch)}
+               for r in ranked['ranking']]
+    return options, ranked['best']
+
+
+def _replace_candidate(ref, tool_json, ranked, source_preset, library_text, thumbs):
+    """One replacement tool as a Replace Tool candidate card."""
+    summary = toolrecord.summarize(tool_json)
+    inch = _inch(summary)
+    card = _card(tool_json, summary, thumbs)
+    options, best = _preset_options(source_preset, toolrecord.presets(tool_json), inch)
+    card.update({'ref': ref, 'cols': columns(summary, library_text),
+                 'rank': rank_view(ranked, inch) if ranked else None,
+                 'presets': options, 'preset_best': best})
+    return card
+
+
+def replace_plan(source_json, targets, skipped, library_tools, other_tools, method,
+                 svg_fn=None, options=None):
+    """(page view, state) for replacing one source document tool across the target operations.
+
+    source_json:   the document tool the target operations use (the tool being replaced)
+    targets:       op rows in scope that use the source tool (replace_scope)
+    skipped:       [{'op', 'reason'}] op rows in scope on another tool - reported, not changed
+    library_tools: [(ref, tool_json)] of the chosen library, ranked as replacement candidates
+    other_tools:   [(ref, tool_json)] other document tools offered as replacements
+    options:       {'prefs', 'ctx', 'library_url'} as pull_plan
+    The replacement's closest preset to the reference preset is preselected (candidate 'preset_best');
+    library candidates are reffed 'L<ref>', document tools 'D<ref>', so their indices never clash.
+    """
+    if method not in matching.METHODS:
+        raise PageError(f'unknown match method {method!r}; expected one of {matching.METHODS}')
+    opts = options or {}
+    thumbs = _thumbs(svg_fn)
+    library_text = short_path(opts.get('library_url')) if opts.get('library_url') else ''
+    ref_name, source_preset = _reference_preset(targets, source_json)
+    pools = (('L', library_tools or [], library_text), ('D', other_tools or [], 'Document'))
+    cards, state_cands, chosen = [], {}, None
+    for prefix, tools, text in pools:
+        by_ref = dict(tools)
+        ranked = matching.rank(source_json, tools, method, opts.get('ctx')) if tools else []
+        pick = matching.choose(ranked, opts.get('prefs')) if prefix == 'L' else None
+        for c in ranked:
+            ref = f"{prefix}{c['ref']}"
+            tool_json = by_ref[c['ref']]
+            cards.append(_replace_candidate(ref, tool_json, c, source_preset, text, thumbs))
+            state_cands[ref] = {'json': tool_json, 'presets': toolrecord.presets(tool_json)}
+            if pick is not None and c['ref'] == pick:
+                chosen = ref
+    summary = toolrecord.summarize(source_json)
+    view = {'mode': 'replace', 'source': dict(_card(source_json, summary, thumbs),
+                                              facts=facts(summary)),
+            'reference_preset': ref_name, 'chosen': chosen,
+            'targets': [_op_line(op) for op in targets],
+            'skipped': [{'name': s['op'].get('name', ''), 'reason': s['reason']} for s in skipped],
+            'candidates': cards}
+    state = {'mode': 'replace', 'source': {'guid': (source_json or {}).get('guid', ''),
+             'json': source_json, 'preset': ref_name},
+             'targets': [_op_line(op) for op in targets], 'candidates': state_cands}
+    return view, state
+
+
+def replace_writes(payload, state):
+    """(writes, results) from Replace Tool's Apply.
+
+    payload: {'chosen': candidate ref | 'none' | None, 'preset': the preset index on the chosen
+              tool, or None to leave the replacement's own values}
+    writes:  [{'row', 'ref', 'tool': the replacement tool JSON, 'before': the source tool JSON,
+              'preset': the chosen preset JSON or None, 'operations': [op line]}] (one write)
+    """
+    if state.get('mode') != 'replace':
+        raise PageError('The preview is not Replace Tool. Select Preview again.')
+    chosen = payload.get('chosen')
+    if chosen in (None, '', 'none'):
+        return [], [result_line('r0', 'skipped', 'Not changed (no replacement selected).')]
+    cand = state['candidates'].get(str(chosen))
+    if cand is None:
+        return [], [result_line('r0', 'failed', NOT_IN_PLAN, chosen)]
+    targets = state['targets']
+    if not targets:
+        return [], [result_line('r0', 'skipped', 'No operation uses the tool to replace.', chosen)]
+    preset_json, idx, presets = None, payload.get('preset'), cand['presets']
+    if idx not in (None, ''):
+        try:
+            i = int(idx)
+        except (TypeError, ValueError):
+            return [], [result_line('r0', 'failed', f'Unknown preset {idx!r}.', chosen)]
+        if not 0 <= i < len(presets):
+            return [], [result_line('r0', 'failed', 'The selected preset is not on the '
+                                    'replacement tool. Select Preview again.', chosen)]
+        preset_json = presets[i]
+    write = {'row': 'r0', 'ref': str(chosen), 'tool': cand['json'],
+             'before': state['source']['json'], 'preset': preset_json, 'operations': targets}
+    return [write], []
 
 
 # ---------------------------------------------------------------------------------------------

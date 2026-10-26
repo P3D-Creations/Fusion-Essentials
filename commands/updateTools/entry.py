@@ -80,12 +80,15 @@ IS_PROMOTED = True
 PULL_CMD_ID = f'{CMD_ID}_pull'
 PUSH_CMD_ID = f'{CMD_ID}_push'
 PRESET_CMD_ID = f'{CMD_ID}_preset'
+REPLACE_CMD_ID = f'{CMD_ID}_replace'
 #: Right-click entries on an operation: (command id, name, page mode, tooltip).
 CONTEXT_ENTRIES = (
     (PULL_CMD_ID, 'Update Tool from Library', 'pull',
      "Opens Tool Sync to update the selected operations' tool from a Tool Library."),
     (PUSH_CMD_ID, 'Update Tool in Library', 'push',
      "Opens Tool Sync to update the matching library tools from the selected operations' tool."),
+    (REPLACE_CMD_ID, 'Replace Tool', 'replace',
+     "Opens Tool Sync to replace the selected operations' tool with a different tool."),
     (PRESET_CMD_ID, 'Save Preset', 'preset',
      "Opens Tool Sync to save the selected operation's cutting values as a preset of its tool."))
 
@@ -604,6 +607,45 @@ def _plan_pull(data, settings, labels, method, thumbs):
     return {'rows': rows, 'notes': notes, 'suggestion': suggestion}, state
 
 
+def _plan_replace(data, settings, labels, method, thumbs):
+    """Replace Tool: the operations in scope that use the source tool are swapped for a different
+    tool. The source is data['source_guid'] (a right-click entry sends the clicked operation's
+    tool), else the tool most of the scoped operations use. Candidates come from the chosen
+    library (optional) and the other document tools, ranked against the source."""
+    ops, _every, notes = _scoped_ops(data)
+    source_guid = str(data.get('source_guid') or '')
+    if not source_guid:
+        counts = {}
+        for row in ops:
+            guid = (row.get('tool') or {}).get('guid')
+            if guid:
+                counts[guid] = counts.get(guid, 0) + 1
+        source_guid = max(counts, key=lambda g: (counts[g], g)) if counts else ''
+    if not source_guid:
+        raise app_data.PageError('No operation in the scope has a tool to replace. Select '
+                                 'operations that use a tool.')
+    targets, skipped = app_data.replace_scope(ops, source_guid)
+    if not targets:
+        raise app_data.PageError('No operation in the scope uses the selected tool. Select '
+                                 'Refresh, then choose the tool to replace.')
+    source_json = targets[0]['tool']
+    url = data.get('library') or ''
+    library_tools = []
+    if url:
+        _known_urls([url])
+        loaded, load_notes = _load_libraries([url], labels)
+        notes += load_notes
+        if loaded:
+            library_tools = loaded[0]['tools']
+    cam = _cam_or_refuse()
+    other = [(i, t) for i, t in library.read_document_tools(cam)
+             if t.get('guid') != source_guid]
+    options = {'prefs': app_data.match_prefs(settings), 'ctx': {}, 'library_url': url or None}
+    view, state = app_data.replace_plan(source_json, targets, skipped, library_tools, other,
+                                        method, thumbs, options)
+    return {'rows': [], 'notes': notes, 'replace': view}, state
+
+
 def _plan_push(data, settings, labels, method, thumbs):
     urls = _known_urls(list(data.get('libraries') or []))
     if not urls:
@@ -765,7 +807,7 @@ def _preset_libraries(urls, labels, op_id):
 
 
 _PLANNERS = {'pull': _plan_pull, 'push': _plan_push, 'audit': _plan_audit, 'clean': _plan_clean,
-             'dedupe': _plan_dedupe, 'preset': _plan_preset}
+             'dedupe': _plan_dedupe, 'preset': _plan_preset, 'replace': _plan_replace}
 
 
 def _on_plan(data):
@@ -929,9 +971,51 @@ def _apply_library_modes(data, state, results):
     _update_document_tools(documents, results)
 
 
+def _apply_replace(data, state, results):
+    """Replace Tool: relink the target operations onto the chosen tool and set the chosen preset's
+    values (library.replace_operation_tool), refused when an operation's tool changed after the
+    preview. One line per operation; a tool that relinked but whose preset would not set is
+    reported failed with 'Tool replaced.' so the swap is not claimed as a clean success."""
+    writes, refused = app_data.replace_writes(data, state)
+    results += refused
+    ops_by_id = _operations_by_id() if writes else {}
+    for write in writes:
+        found = _present(ops_by_id, write, write['ref'], results)
+        if not found:
+            continue
+        ops = [op for _l, op in found]
+        cam = _cam_or_refuse()
+        _begin_write()
+        try:
+            ok, why, detail = library.replace_operation_tool(
+                cam, ops, write['tool'], write['before'], write['preset'])
+        except Exception as e:
+            futil.log(f'{CMD_NAME}: replace_operation_tool raised\n' + traceback.format_exc())
+            ok, why = False, ''
+            detail = {'operations': _moved_after_raise(cam, ops, write['tool'], e)}
+        per_op = list((detail or {}).get('operations') or ())
+        group_notes = {'notes': (detail or {}).get('notes') or ()}
+        for n, (line, _op) in enumerate(found):
+            row = per_op[n] if n < len(per_op) else None
+            if row is None:
+                good, text = False, (app_data.sentence(why)
+                                     or 'Fusion reported no result for this operation.')
+            elif row['ok']:
+                good, text = True, _message('Tool replaced.', row['why'],
+                                            group_notes if n == 0 else None)
+            else:
+                good, text = False, _message('', row['why'], group_notes if n == 0 else None)
+            results.append(app_data.result_line(write['row'], 'done' if good else 'failed', text,
+                                                write['ref'], line['name']))
+        if not ok and why and per_op and all(r['ok'] for r in per_op):
+            results.append(app_data.result_line(write['row'], 'failed', app_data.sentence(why),
+                                                write['ref'],
+                                                toolrecord.summarize(write['before'])['name']))
+
+
 _APPLIERS = {'pull': _apply_library_modes, 'push': _apply_library_modes,
              'audit': _apply_library_modes, 'clean': _apply_clean, 'dedupe': _apply_dedupe,
-             'preset': _apply_preset}
+             'preset': _apply_preset, 'replace': _apply_replace}
 
 
 def _on_apply(data):

@@ -214,6 +214,7 @@ button.link.tip { font-weight: 600; min-width: 14px; text-align: center; }
   <nav class="tabs" role="tablist">
     <button data-mode="pull" title="Update the document's tools from a Tool Library.">Update from Library</button>
     <button data-mode="push" title="Update library tools from the document's tools and their presets.">Update Library</button>
+    <button data-mode="replace" title="Replace the operations' tool with a different tool and preset.">Replace Tool</button>
     <button data-mode="audit" title="Limit library presets to each machine folder's maximum spindle speed.">Limit Spindle Speed</button>
     <button data-mode="clean" title="Remove document tools that no operation uses.">Clean Unused Tools</button>
     <button data-mode="dedupe" title="Merge or renumber duplicate document tools.">Deduplicate Tools</button>
@@ -258,7 +259,7 @@ button.link.tip { font-weight: 600; min-width: 14px; text-align: center; }
         <div class="group-body">
           <div class="row"><label for="method">Match tools by</label><select id="method"></select></div>
           <div id="method-note" class="muted line"></div>
-          <fieldset><legend title="Default for every tool. Change it per tool in the preview.">Copy</legend>
+          <fieldset id="group-defaults-box"><legend title="Default for every tool. Change it per tool in the preview.">Copy</legend>
             <div id="group-defaults" class="checks"></div></fieldset>
           <fieldset id="push-values"><legend>Preset values from</legend><div id="push-values-opts"></div></fieldset>
         </div>
@@ -299,6 +300,7 @@ button.link.tip { font-weight: 600; min-width: 14px; text-align: center; }
 const MODE_INFO = {
   pull: {ops: true, libs: 'one', match: true},
   push: {ops: true, libs: 'many', match: true},
+  replace: {ops: true, libs: 'one', match: true},
   audit: {ops: false, libs: 'many', match: false},
   clean: {ops: false, libs: false, match: false, doc: true, title: 'Clean Unused Tools',
     desc: 'Lists the document tools that no operation uses.',
@@ -325,6 +327,7 @@ const S = {
   pullLibrary: null, pushLibraries: new Set(), auditLibraries: new Set(),
   open: new Set(), libFilter: '', opFilter: '',
   plan: null, lastRequest: null, dec: {}, results: null, replaceIn: 'selected',
+  replaceChoice: null, replaceShowMore: false,   // Replace Tool: the chosen replacement + preset
   svgs: {},                     // {key: svg} of the last plan reply; a card's svg is a key
   busy: false, chooseCollapsed: false,
   libsTouched: {pull: false, push: false}, // the user changed the selection: stop following suggestions
@@ -745,6 +748,8 @@ function matches(node, q) {
 }
 // The tree's mode: Save Preset picks libraries as Update Library does, into the same set.
 function libMode() { return S.view === 'preset' ? 'push' : S.mode; }
+// Update from Library and Replace Tool pick one library (radio); the rest pick many (checkboxes).
+function oneLib(mode) { return mode === 'pull' || mode === 'replace'; }
 function pickedSet() { return libMode() === 'push' ? S.pushLibraries : S.auditLibraries; }
 
 function openPathTo(url) {
@@ -792,7 +797,7 @@ const MASTER_TIP = 'A master library in Settings > Tool Sync: its presets hold t
 function picksMatch(s) {
   const libs = suggestedLibs(s);
   if (!libs.length) return true;
-  if (S.mode === 'pull') return libs.some(l => l.url === S.pullLibrary);
+  if (oneLib(S.mode)) return libs.some(l => l.url === S.pullLibrary);
   return libs.length === S.pushLibraries.size && libs.every(l => S.pushLibraries.has(l.url));
 }
 
@@ -801,7 +806,7 @@ function applySuggestion(s) {
   const libs = found.flatMap(f => usableLibs(f.node));
   if (!libs.length) return;
   if (S.mode === 'push') S.pushLibraries = new Set(libs.map(l => l.url));
-  else if (S.mode === 'pull') S.pullLibrary = libs[0].url;
+  else if (oneLib(S.mode)) S.pullLibrary = libs[0].url;
   found.forEach(f => f.path.forEach(id => S.open.add(id)));
 }
 
@@ -834,7 +839,7 @@ function renderSuggestion() {
 function renderLibs() {
   if (S.view === 'preset') { renderPresetLibs(); return; }
   if (!S.init || !MODE_INFO[S.mode].libs) return;
-  const one = S.mode === 'pull';
+  const one = oneLib(S.mode);
   $('libs-title').textContent = one ? 'Library' : 'Libraries';
   $('libs-hint').textContent = one ? 'Select one' : 'Select one or more';
   const tree = clear($('lib-tree'));
@@ -873,11 +878,11 @@ function renderNode(node, q, root, suggested) {
   if (node.kind === 'library') {
     // Limit Spindle Speed does not match tools, so an excluded library stays selectable there.
     const off = !!node.excluded && mode !== 'audit';
-    const input = mode !== 'pull'
+    const input = !oneLib(mode)
       ? h('input', {type: 'checkbox', checked: pickedSet().has(node.url), disabled: off, onchange: e => {
           touchLibs(); if (e.target.checked) pickedSet().add(node.url); else pickedSet().delete(node.url); libsChanged(); }})
       : h('input', {type: 'radio', name: 'pull-lib', checked: S.pullLibrary === node.url, disabled: off, onchange: () => { touchLibs(); S.pullLibrary = node.url; libsChanged(); }});
-    const on = mode === 'pull' ? S.pullLibrary === node.url : pickedSet().has(node.url);
+    const on = oneLib(mode) ? S.pullLibrary === node.url : pickedSet().has(node.url);
     return h('div', {class: 'tnode'}, h('label', {class: 'trow' + (on ? ' on' : '') + (off ? ' dis' : ''), title: node.path},
       h('span', {class: 'caret'}), input, h('span', {text: node.name}),
       node.excluded ? h('span', {class: 'marker', title: EXCLUDED_TIP, text: 'Excluded'}) : null,
@@ -890,7 +895,7 @@ function renderNode(node, q, root, suggested) {
     h('button', {type: 'button', class: 'caret', text: open ? '\u25BE' : '\u25B8', 'aria-label': open ? 'Collapse' : 'Expand',
       'aria-expanded': open ? 'true' : 'false', onclick: () => toggleOpen(node.id)}));
   const usable = mode === 'audit' ? libs : usableLibs(node);
-  if (mode !== 'pull' && usable.length) {
+  if (!oneLib(mode) && usable.length) {
     const set = pickedSet();
     const n = usable.filter(l => set.has(l.url)).length;
     const box = h('input', {type: 'checkbox', checked: n === usable.length, title: 'Select every library in this folder.', onchange: e => {
@@ -932,6 +937,7 @@ function renderMatch() {
     h('input', {type: 'checkbox', checked: S.groupDefaults[mode].has(gr.key), onchange: e => {
       if (e.target.checked) S.groupDefaults[mode].add(gr.key); else S.groupDefaults[mode].delete(gr.key); }}),
     h('span', {text: gr.label}))));
+  $('group-defaults-box').classList.toggle('hidden', S.mode === 'replace');
   $('push-values').classList.toggle('hidden', S.mode !== 'push');
   const pv = clear($('push-values-opts'));
   [['operation', 'Operation cutting values', 'Each operation\'s current cutting values, written into the preset it uses.'],
@@ -952,7 +958,7 @@ function planRequest() {
   const req = {mode: S.mode, scope: S.scope, method: S.method,
     operation_ids: [...S.checkedOps], setups: allSetups ? [] : [...S.setups], machines: [],
     push_values: S.pushValues};
-  if (S.mode === 'pull') req.library = S.pullLibrary;
+  if (oneLib(S.mode)) req.library = S.pullLibrary;
   else req.libraries = [...pickedSet()];
   return req;
 }
@@ -960,7 +966,8 @@ function planRequest() {
 function planProblem(req) {
   if (MODE_INFO[req.mode].doc) return S.init.document.has_cam ? '' : 'The active document has no Manufacture setups.';
   if (req.mode === 'pull' && !req.library) return 'Select the library to update from.';
-  if (req.mode !== 'pull' && !req.libraries.length) return 'Select at least one library.';
+  // Replace Tool offers the document tools too, so a library is optional there.
+  if ((req.mode === 'push' || req.mode === 'audit') && !req.libraries.length) return 'Select at least one library.';
   if (req.mode === 'audit') return '';
   if (!S.init.document.has_cam) return 'The active document has no Manufacture setups.';
   if (req.scope === 'selected' && !req.operation_ids.length) return 'Select at least one operation.';
@@ -996,6 +1003,11 @@ async function runPlan(req) {
 
 function initDecisions() {
   const p = S.plan;
+  if (p.mode === 'replace') {
+    const v = p.replace, cand = v.candidates.find(c => c.ref === v.chosen);
+    S.replaceChoice = {chosen: v.chosen || null, preset: cand ? cand.preset_best : null};
+    return;
+  }
   p.rows.forEach(row => {
     if (p.mode === 'pull') {
       S.dec[row.id] = {chosen: row.chosen, groups: new Set(S.groupDefaults.pull), presetsFrom: 'copy'};
@@ -1019,6 +1031,7 @@ function initDecisions() {
 function reviewHeadline() {
   const p = S.plan;
   if (!p) return '';
+  if (p.mode === 'replace') return pendingWrites() ? '1 change selected.' : 'Select a replacement tool.';
   if (!p.rows.length) {
     return {audit: "No preset exceeds its machine folder's maximum spindle speed.", clean: 'Every document tool is used by an operation.',
       dedupe: 'No duplicate document tools were found.'}[p.mode] || 'No differences were found.';
@@ -1058,6 +1071,7 @@ function dedupeActive(row) {
 function pendingWrites() {
   const p = S.plan;
   if (!p) return 0;
+  if (p.mode === 'replace') return S.replaceChoice && S.replaceChoice.chosen ? 1 : 0;
   let n = 0;
   p.rows.forEach(row => {
     const d = S.dec[row.id];
@@ -1091,6 +1105,7 @@ function renderReview() {
   sec.classList.toggle('hidden', !p);
   renderBar();
   if (!p) return;
+  if (p.mode === 'replace') { renderReplaceReview(p); updateApply(); return; }
   const notes = clear($('review-notes'));
   noteLines(notes, p.notes, 'warn');
   if (S.results) notes.appendChild(h('div', {class: 'muted', text: 'Results are shown for each row. Select Preview to compare again.'}));
@@ -1342,6 +1357,72 @@ function pushStrip(row) {
     onclick: () => { d.showMore = !d.showMore; renderReview(); }})));
   if (!row.candidates.length) cands.appendChild(h('div', {class: 'muted', text: noMatchText('the selected libraries')}));
   return h('div', {class: 'strip'}, left, cands);
+}
+
+// ------------------------------------------------------------------------------------------------
+// Replace Tool: one source tool, its scope, and the replacement candidates (one chosen, its preset)
+// ------------------------------------------------------------------------------------------------
+function renderReplaceReview(p) {
+  const v = p.replace;
+  const notes = clear($('review-notes'));
+  noteLines(notes, p.notes, 'warn');
+  notes.appendChild(h('div', {class: 'muted', text: S.results
+    ? 'Results are shown below. Select Preview to compare again.'
+    : 'The replacement is applied when you select Apply.'}));
+  $('review-summary').textContent = 'Replace ' + v.source.title + ': ' + plural(v.targets.length, 'operation');
+  clear($('review-controls'));
+  const left = h('div', {class: 'left'},
+    h('div', {class: 'title', text: 'Replacing: ' + v.source.title}),
+    thumb(v.source.svg), factLine(v.source.facts));
+  if (v.targets.length) left.appendChild(h('div', {class: 'line'},
+    h('span', {class: 'muted', text: 'Used by: '}), v.targets.map(o => o.name).join(', ')));
+  if (v.reference_preset) left.appendChild(h('div', {class: 'muted line',
+    text: 'Presets ranked by closeness to ' + v.reference_preset + '.'}));
+  v.skipped.forEach(s => left.appendChild(h('div', {class: 'warn line',
+    text: s.name + (s.reason === 'no tool' ? ': has no tool - not changed.'
+      : ': uses a different tool - not changed.')})));
+  const cands = h('div', {class: 'cands'});
+  if (!v.candidates.length) cands.appendChild(h('div', {class: 'muted',
+    text: noMatchText('this library and the document')}));
+  const base = new Set();
+  if (S.replaceChoice && S.replaceChoice.chosen) base.add(S.replaceChoice.chosen);
+  if (v.candidates.length) base.add(v.candidates[0].ref);
+  const hidden = v.candidates.length - base.size;
+  v.candidates.forEach(c => { if (S.replaceShowMore || base.has(c.ref)) cands.appendChild(replaceCard(c)); });
+  if (hidden > 0) cands.appendChild(h('div', {class: 'line'}, h('button', {class: 'link', id: 'replace-more',
+    text: S.replaceShowMore ? 'Show fewer' : 'Show more (' + hidden + ')',
+    onclick: () => { S.replaceShowMore = !S.replaceShowMore; renderReview(); }})));
+  const rows = clear($('review-rows'));
+  rows.appendChild(h('div', {class: 'strip'}, left, cands));
+  const out = outcomeFor('r0');
+  if (out) rows.appendChild(out);
+}
+
+function replacePresetPicker(c) {
+  if (!c.presets.length) return h('div', {class: 'muted line', text: 'This tool has no preset.'});
+  const sel = h('select', {id: 'replace-preset', disabled: reviewLocked(), onchange: e => {
+    S.replaceChoice.preset = e.target.value === '' ? null : Number(e.target.value); updateApply(); }},
+    c.presets.map(pp => h('option', {value: String(pp.index), selected: S.replaceChoice.preset === pp.index,
+      title: (pp.why || []).join('; '),
+      text: (pp.name || '(unnamed preset)') + (pp.index === c.preset_best ? ' (closest)' : '')})));
+  return h('div', {class: 'line'}, h('span', {class: 'muted', text: 'Preset: '}), sel);
+}
+
+function replaceCard(c) {
+  const on = !!(S.replaceChoice && S.replaceChoice.chosen === c.ref);
+  const choose = () => { if (reviewLocked() || on) return;
+    S.replaceChoice = {chosen: c.ref, preset: c.preset_best}; renderReview(); };
+  const lib = (c.cols && c.cols.library) || 'Document';
+  const box = h('div', {class: 'cand capped' + (on ? ' picked' : ' dim')},
+    h('label', {class: 'ctl'}, h('input', {id: 'replace-cand-' + c.ref, type: 'radio', name: 'replace-pick',
+      checked: on, disabled: reviewLocked(), onchange: choose}), h('span', {text: 'Replace with this tool'})),
+    h('div', {class: 'title', text: c.title}),
+    h('div', {class: 'cand-lib', title: lib}, h('span', {class: 'muted', text: 'From: '}), lib),
+    c.rank ? rankLine(c) : null, thumb(c.svg), factLine(c.facts));
+  if (on) box.appendChild(replacePresetPicker(c));
+  const out = outcomeFor('r0', c.ref);
+  if (out) box.appendChild(out);
+  return box;
 }
 
 function clampList(clamps, cap) {
@@ -1784,6 +1865,10 @@ function updateApply() {
 
 function applyPayload() {
   const p = S.plan;
+  if (p.mode === 'replace') {
+    return {plan_id: p.plan_id, mode: 'replace', chosen: (S.replaceChoice || {}).chosen || 'none',
+      preset: (S.replaceChoice || {}).preset};
+  }
   const out = {plan_id: p.plan_id, rows: []};
   p.rows.forEach(row => {
     const d = S.dec[row.id];

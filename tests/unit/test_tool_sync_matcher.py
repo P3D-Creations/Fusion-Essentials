@@ -342,3 +342,56 @@ class TestPipeToThePage:
         assert [r['candidates'][0]['enabled'] for r in page] == [False, False]
         assert not state['rows']['s0']['candidates'][0]['enabled']
         assert 'also matches this library tool' in page[0]['candidates'][0]['notes'][-1]
+
+
+def _preset(name='Alu', **kw):
+    out = {'name': name}
+    out.update(kw)
+    return out
+
+
+class TestClosestPreset:
+    def test_the_nearest_preset_wins_and_the_ranking_is_ordered_by_closeness(self):
+        source = _preset('Alu Rough', n=30000.0, v_f=3000.0, f_z=0.05)
+        far = _preset('Steel', n=12000.0, v_f=800.0, f_z=0.02)
+        near = _preset('Alu', n=29000.0, v_f=3100.0, f_z=0.052)
+        exact = _preset('Alu Rough', n=30000.0, v_f=3000.0, f_z=0.05)
+        result = matching.closest_preset(source, [far, near, exact])
+        assert result['best'] == 2                                   # the exact twin
+        assert [r['index'] for r in result['ranking']] == [2, 1, 0]  # exact, near, far
+        assert result['ranking'][0]['score'] > result['ranking'][1]['score'] > \
+            result['ranking'][2]['score']
+
+    def test_a_zero_against_a_nonzero_value_scores_nothing_for_that_field(self):
+        # f_z 0 vs 0.05 contributes nothing; n equal still carries the pair.
+        assert matching._nearness(0.0, 0.05) == 0.0
+        assert matching._nearness(30000.0, 30000.0) == 1.0
+        hi = matching.preset_closeness(_preset(n=30000.0, f_z=0.05),
+                                       _preset(n=30000.0, f_z=0.05))[0]
+        lo = matching.preset_closeness(_preset(n=30000.0, f_z=0.05),
+                                       _preset(n=30000.0, f_z=0.0))[0]
+        assert hi > lo
+
+    def test_a_field_only_one_preset_holds_is_no_evidence(self):
+        # The candidate adds a coolant the source lacks: no coolant term either way.
+        score, detail = matching.preset_closeness(_preset(n=30000.0),
+                                                  _preset(n=30000.0, **{'tool-coolant': 'flood'}))
+        assert not any(d['key'] == 'tool-coolant' for d in detail)
+        assert score == matching.preset_closeness(_preset(n=30000.0), _preset(n=30000.0))[0]
+
+    def test_a_shared_use_flag_and_coolant_raise_the_score_only_when_set(self):
+        base = _preset(n=30000.0)
+        both_slot = matching.preset_closeness(dict(base, **{'use-stepover': True, 'stepover': 3.0}),
+                                              dict(base, **{'use-stepover': True, 'stepover': 3.0}))
+        flag_differs = matching.preset_closeness(
+            dict(base, **{'use-stepover': True, 'stepover': 3.0}),
+            dict(base, **{'use-stepover': False}))
+        assert both_slot[0] > flag_differs[0]
+        # Two presets that both leave use-stepover off are not credited for the absent flag.
+        neither = matching.preset_closeness(base, base)
+        assert not any(d['key'] == 'use-stepover' for d in neither[1])
+
+    def test_no_candidates_has_no_best_and_no_source_keeps_input_order(self):
+        assert matching.closest_preset(_preset(), []) == {'best': None, 'ranking': []}
+        result = matching.closest_preset(None, [_preset('A'), _preset('B')])
+        assert result['best'] == 0 and [r['index'] for r in result['ranking']] == [0, 1]

@@ -2431,6 +2431,25 @@ class TestEntry:
             ('done', 'Pocket', 'Tool replaced.')]
         assert entry._session['state'] is None and len(shelf.tools) == 1
 
+    def test_a_replace_relinks_each_operation_sets_the_preset_and_reports_it(
+            self, monkeypatch, from_json):
+        cam, shelf = _world([tool('a')], [('Face', 0), ('Pocket', 0)])
+        self._wire(monkeypatch, cam, shelf)
+        source = json.loads(shelf.ops[0].tool.toJson())
+        state = {'mode': 'replace', 'source': {'guid': 'a', 'json': source},
+                 'targets': [{'id': str(op.operationId), 'name': op.name} for op in shelf.ops],
+                 'candidates': {'L0': {'json': tool('b', description='Replacement'),
+                                       'presets': [{'name': 'Fast', 'n': 8000.0, 'v_f': 900.0}]}}}
+        monkeypatch.setitem(entry._session, 'state', state)
+        results = []
+        entry._apply_replace({'chosen': 'L0', 'preset': 0}, state, results)
+        assert self._lines(results) == [
+            ('done', 'Face', 'Tool replaced. The replaced document tool was removed.'),
+            ('done', 'Pocket', 'Tool replaced.')]
+        assert [t.data['guid'] for t in shelf.tools] == ['b']
+        for op in shelf.ops:
+            assert op.parameters.itemByName('tool_spindleSpeed').value.value == 8000.0
+
     @pytest.mark.parametrize('job', JOBS)
     def test_a_pull_whose_old_tool_stays_adds_a_failed_line_for_the_tool(
             self, monkeypatch, from_json, job):
@@ -2745,3 +2764,113 @@ class TestSaveAndUpdateLibrary:
                              'update_library': True, 'libraries': [SHOP, ARCHIVE]})
         assert rig.calls == [] and entry._session['state'] is not None
         assert self._apply(reply, True)['results'][0]['status'] == 'done'
+
+
+# ---------------------------------------------------------------------------------------------
+# Replace Tool: relink the operations to a different tool and set a chosen preset's values
+# ---------------------------------------------------------------------------------------------
+class TestPresetOperationWrites:
+    def test_only_the_independent_values_are_written_and_an_unused_stepover_is_skipped(self):
+        preset = {'n': 8000.0, 'v_f': 900.0, 'v_f_plunge': 300.0, 'stepdown': 1.0,
+                  'use-stepdown': True, 'stepover': 3.0, 'use-stepover': False,
+                  'tool-coolant': 'flood', 'ramp-angle': 2.0, 'v_c': 170.0, 'f_z': 0.05}
+        writes = library.preset_operation_writes(preset, inch=False)
+        # v_c and f_z are coupled values Fusion re-derives: never written onto the operation.
+        assert writes == {'tool_spindleSpeed': '8000', 'tool_feedCutting': '900 mm/min',
+                          'tool_feedPlunge': '300 mm/min', 'tool_stepdown': '1 mm',
+                          'tool_coolant': "'flood'", 'tool_rampAngle': '2'}
+
+    def test_feeds_and_lengths_carry_the_tools_unit(self):
+        writes = library.preset_operation_writes({'n': 8000.0, 'v_f': 50.0, 'stepdown': 0.1,
+                                                  'use-stepdown': True}, inch=True)
+        assert writes['tool_feedCutting'] == '50 in/min' and writes['tool_stepdown'] == '0.1 in'
+
+
+class TestApplyPresetValues:
+    def test_each_written_parameter_takes_the_preset_value(self, from_json):
+        cam, shelf = _world([tool('a')], [('Face', 0)])
+        op = shelf.ops[0]
+        ok, why, applied = library.apply_preset_values(
+            op, {'n': 8000.0, 'v_f': 900.0, 'tool-coolant': 'mist'}, 'millimeters')
+        assert ok, why
+        assert op.parameters.itemByName('tool_spindleSpeed').value.value == 8000.0
+        assert op.parameters.itemByName('tool_feedCutting').value.value == 900.0
+        assert op.parameters.itemByName('tool_coolant').value.value == 'mist'
+        assert {a['param']: a['status'] for a in applied} == {
+            'tool_spindleSpeed': 'set', 'tool_feedCutting': 'set', 'tool_coolant': 'set'}
+
+    def test_a_silent_no_op_write_is_reported_failed_not_ok(self):
+        shelf = _ToolShelf([tool('a')])
+        op = _Job('Face', 100, _cutting_knobs(tool_spindleSpeed={'stuck': True}), shelf,
+                  tool_=shelf.tools[0], resets=_RESETS)
+        shelf.ops.append(op)
+        ok, why, applied = library.apply_preset_values(op, {'n': 8000.0, 'v_f': 900.0},
+                                                       'millimeters')
+        assert not ok and 'Spindle speed did not take' in why
+        # The feed, which is not stuck, still took: a per-parameter record, not all-or-nothing.
+        assert {a['param']: a['status'] for a in applied} == {
+            'tool_spindleSpeed': 'failed', 'tool_feedCutting': 'set'}
+
+    def test_a_parameter_the_operation_lacks_is_skipped_not_failed(self):
+        shelf = _ToolShelf([tool('a')])
+        # An operation without a ramp-angle parameter: the preset's ramp angle is not an error.
+        op = _Job('Face', 100, [_Knob('tool_spindleSpeed', '12000')], shelf, tool_=shelf.tools[0],
+                  resets={})
+        shelf.ops.append(op)
+        ok, _why, applied = library.apply_preset_values(op, {'n': 8000.0, 'ramp-angle': 3.0},
+                                                        'millimeters')
+        assert ok
+        assert {a['param']: a['status'] for a in applied} == {
+            'tool_spindleSpeed': 'set', 'tool_rampAngle': 'missing'}
+
+
+class TestReplaceOperationTool:
+    PRESET_FAST = {'name': 'Fast', 'n': 8000.0, 'v_f': 900.0, 'tool-coolant': 'mist'}
+
+    def test_every_operation_moves_to_the_new_tool_and_the_unused_source_is_retired(self,
+                                                                                   from_json):
+        cam, shelf = _world([tool('a')], [('Face', 0), ('Pocket', 0)])
+        before = json.loads(shelf.ops[0].tool.toJson())
+        ok, why, detail = library.replace_operation_tool(
+            cam, shelf.ops, tool('b', description='Replacement'), before, self.PRESET_FAST)
+        assert ok, why
+        # The source 'a' is retired once no operation uses it; the replacement 'b' is the one entry.
+        assert [t.data['guid'] for t in shelf.tools] == ['b'] and shelf.removed == [0]
+        assert all(op._tool is shelf.tools[0] for op in shelf.ops)
+        assert [r['ok'] for r in detail['operations']] == [True, True]
+        for op in shelf.ops:
+            assert op.parameters.itemByName('tool_spindleSpeed').value.value == 8000.0
+            assert op.parameters.itemByName('tool_coolant').value.value == 'mist'
+        assert all(a['status'] == 'set' for r in detail['operations'] for a in r['preset'])
+
+    def test_an_operation_that_fails_leaves_the_others_done_with_their_preset_set(self, from_json):
+        # A stuck cutting parameter makes one operation's relink fail; the earlier one is still
+        # moved and gets its preset, and the failure is reported for its own operation only.
+        shelf = _ToolShelf([tool('a')])
+        good = _Job('Face', 100, _cutting_knobs(), shelf, tool_=shelf.tools[0], resets=_RESETS)
+        stuck = _Job('Pocket', 101, _cutting_knobs(tool_spindleSpeed={'stuck': True}), shelf,
+                     tool_=shelf.tools[0], resets=_RESETS)
+        shelf.ops.extend([good, stuck])
+        cam = types.SimpleNamespace(documentToolLibrary=shelf)
+        before = json.loads(good.tool.toJson())
+        ok, _why, detail = library.replace_operation_tool(
+            cam, shelf.ops, tool('b', description='Replacement'), before, self.PRESET_FAST)
+        assert not ok
+        rows = detail['operations']
+        assert rows[0]['ok'] and not rows[1]['ok']
+        # Face moved to the new tool and took the chosen preset; Pocket did not.
+        assert good._tool.data['guid'] == 'b'
+        assert good.parameters.itemByName('tool_spindleSpeed').value.value == 8000.0
+        assert all(a['status'] == 'set' for a in rows[0]['preset'])
+        assert 'preset' not in rows[1]           # a failed relink is never given preset values
+        # The source tool is kept because the write did not complete for every operation.
+        assert 'a' in [t.data['guid'] for t in shelf.tools]
+
+    def test_a_tool_changed_since_the_preview_is_refused_and_nothing_moves(self, from_json):
+        cam, shelf = _world([tool('a')], [('Face', 0)])
+        stale = json.loads(shelf.ops[0].tool.toJson())
+        stale['description'] = 'Changed since the preview'
+        ok, why, _detail = library.replace_operation_tool(
+            cam, shelf.ops, tool('b'), stale, self.PRESET_FAST)
+        assert not ok and why == library.TOOL_CHANGED
+        assert [t.data['guid'] for t in shelf.tools] == ['a'] and from_json == []

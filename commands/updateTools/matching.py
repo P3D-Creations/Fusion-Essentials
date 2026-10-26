@@ -573,3 +573,100 @@ def master_copy(lib_json, masters):
     if len(found) != 1:
         return None, 'several' if found else 'none'
     return dict(found[0], found=1), ''
+
+
+# ---------------------------------------------------------------------------------------------
+# The closest preset: which preset of a replacement tool is nearest the one the operation uses
+# (Replace Tool). Pure - no adsk. Two presets of comparable tools share the toolrecord JSON
+# layout and the tool's own units, so no conversion is needed between them.
+# ---------------------------------------------------------------------------------------------
+#: Numeric preset keys the closeness score weighs, with their weight. A pair scores by how near the
+#: two values are (full weight when equal, tapering to zero at a two-fold difference).
+_PRESET_NUMERIC = {'n': 10, 'v_f': 10, 'f_z': 8, 'stepdown': 6, 'stepover': 6, 'v_c': 4, 'f_n': 3,
+                   'ramp-angle': 2}
+#: Use-flags: scored only when at least one preset turns one on, so two presets that both leave it
+#: off are not credited for agreeing about an absent field.
+_PRESET_FLAGS = {'use-stepdown': 2, 'use-stepover': 2}
+_PRESET_COOLANT_WEIGHT = 3
+_PRESET_MATERIAL_WEIGHT = 4
+_PRESET_NAME_WEIGHT = 8
+
+
+def _is_num(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _nearness(a, b):
+    """1.0 when two numbers are equal, 0.0 when they differ by the larger one's magnitude or more
+    (one zero against a non-zero included); linear between."""
+    hi = max(abs(a), abs(b))
+    if hi < 1e-12:
+        return 1.0
+    return max(0.0, 1.0 - abs(a - b) / hi)
+
+
+def _material_text(preset):
+    """The preset's material as comparable text ('' when none): a dict carries category and query,
+    a string is taken as is."""
+    material = (preset or {}).get('material')
+    if isinstance(material, dict):
+        return _text(' '.join(str(material.get(k, '')) for k in ('category', 'query')))
+    return _text(material)
+
+
+def preset_closeness(source, candidate):
+    """(score, [detail]) for how near preset `candidate` is to preset `source`.
+
+    Each shared field adds to the score: a numeric field by _nearness, a use-flag / coolant /
+    material / name by agreement (1.0) or not (0.0). A field only one preset holds is no evidence
+    and is left out. detail rows are {'key', 'a', 'b', 'near'} for the page to show why.
+    """
+    source, candidate = source or {}, candidate or {}
+    score, detail = 0.0, []
+    for key, weight in _PRESET_NUMERIC.items():
+        a, b = source.get(key), candidate.get(key)
+        if _is_num(a) and _is_num(b):
+            near = _nearness(float(a), float(b))
+            score += weight * near
+            detail.append({'key': key, 'a': a, 'b': b, 'near': near})
+    for key, weight in _PRESET_FLAGS.items():
+        a, b = bool(source.get(key)), bool(candidate.get(key))
+        if a or b:
+            near = 1.0 if a == b else 0.0
+            score += weight * near
+            detail.append({'key': key, 'a': a, 'b': b, 'near': near})
+    for key, weight, a_text, b_text in (
+            ('tool-coolant', _PRESET_COOLANT_WEIGHT, _text(source.get('tool-coolant')),
+             _text(candidate.get('tool-coolant'))),
+            ('material', _PRESET_MATERIAL_WEIGHT, _material_text(source),
+             _material_text(candidate))):
+        if a_text and b_text:
+            near = 1.0 if a_text == b_text else 0.0
+            score += weight * near
+            detail.append({'key': key, 'a': source.get(key), 'b': candidate.get(key), 'near': near})
+    a_name, b_name = _text(source.get('name')), _text(candidate.get('name'))
+    if a_name and b_name:
+        near = 1.0 if a_name == b_name else difflib.SequenceMatcher(None, a_name, b_name).ratio()
+        score += _PRESET_NAME_WEIGHT * near
+        detail.append({'key': 'name', 'a': source.get('name'), 'b': candidate.get('name'),
+                       'near': near})
+    return round(score, 6), detail
+
+
+def closest_preset(source_preset, candidate_presets):
+    """Which preset of a replacement tool is nearest the one in use.
+
+    source_preset: the preset the operation uses now (a JSON dict), or None.
+    candidate_presets: [preset JSON] of the replacement tool, in its stored order.
+    Returns {'best': the index of the nearest candidate or None (no candidates),
+             'ranking': [{'index', 'name', 'score', 'detail'}] best first, ties in stored order}.
+    With no source the scores are zero and the first candidate wins, so the page always has one
+    preselected when the tool has any preset.
+    """
+    ranking = []
+    for index, cand in enumerate(candidate_presets or ()):
+        score, detail = preset_closeness(source_preset, cand)
+        ranking.append({'index': index, 'name': (cand or {}).get('name', ''), 'score': score,
+                        'detail': detail})
+    ranking.sort(key=lambda r: (-r['score'], r['index']))
+    return {'best': ranking[0]['index'] if ranking else None, 'ranking': ranking}

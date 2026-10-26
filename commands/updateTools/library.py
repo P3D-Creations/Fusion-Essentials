@@ -1430,6 +1430,102 @@ def replace_tool(cam, ops, tool_json, plan_json):
     return relink_group(cam, ops, tool_json, (plan_json or {}).get('guid', ''))
 
 
+# ---------------------------------------------------------------------------------------------
+# Replace Tool: relink the operations to a DIFFERENT tool (replace_tool), then set a chosen preset's
+# values on each operation. NO PRESET IS EVER SELECTED (op.toolPreset = <other> clones the tool,
+# measured); the preset's INDEPENDENT values are written onto the operation's cutting parameters
+# (the same set the in-place preset writer sets, PRESET_PARAMETERS - Fusion re-derives surface
+# speed, feed per tooth and feed per revolution from spindle speed, cutting feed and the geometry).
+# ---------------------------------------------------------------------------------------------
+def preset_operation_writes(preset_json, inch):
+    """{operation parameter: expression} that sets a preset's independent cutting values, in the
+    tool's unit (PRESET_PARAMETERS / _preset_expression - the verified ToolPreset write set). A
+    stepdown / stepover is written only when the preset's use-* flag is on; a key with no numeric
+    value (or no value at all) is left out."""
+    preset_json = preset_json or {}
+    writes = {}
+    for key, (param, kind) in PRESET_PARAMETERS.items():
+        value = preset_json.get(key)
+        if value is None:
+            continue
+        if key in ('stepdown', 'stepover') and not preset_json.get(f'use-{key}'):
+            continue
+        if kind != 'text' and (isinstance(value, bool) or not isinstance(value, (int, float))):
+            continue
+        writes[param] = _preset_expression(kind, value, inch)
+    return writes
+
+
+def _expr_key(text):
+    return ' '.join(str(text or '').split()).casefold()
+
+
+def apply_preset_values(op, preset_json, unit):
+    """Set preset_json's independent cutting values on the operation and verify each write took.
+
+    Each value is written as an expression onto the operation's matching cutting parameter
+    (preset_operation_writes). A parameter the operation does not have is skipped. The write took
+    when the parameter reads back the expression written, or its expression or value changed; a
+    parameter whose expression and value are unchanged and were not already the target is reported
+    as not taken (never the reverse - a silent no-op is a failure, not a success).
+    Returns (ok, why, applied): applied = [{'param', 'expression', 'status'}] ('set' / 'unchanged'
+    / 'missing' / 'failed')."""
+    inch = str(unit).lower().startswith('inch')
+    writes = preset_operation_writes(preset_json, inch)
+    params = op.parameters
+    before_values, before_expr = operation_cutting_values(op)
+    errors, applied, failed = {}, [], []
+    for param, expr in writes.items():
+        knob = _safe(lambda: params.itemByName(param))
+        if knob is None:
+            applied.append({'param': param, 'expression': expr, 'status': 'missing'})
+            continue
+        try:
+            knob.expression = expr
+        except Exception as e:
+            errors[param] = f'{type(e).__name__}: {e}'
+    after_values, after_expr = operation_cutting_values(op)
+    for param, expr in writes.items():
+        if any(a['param'] == param and a['status'] == 'missing' for a in applied):
+            continue
+        took = (_expr_key(after_expr.get(param)) == _expr_key(expr)
+                or after_values.get(param) != before_values.get(param)
+                or _expr_key(after_expr.get(param)) != _expr_key(before_expr.get(param)))
+        status = 'set' if took else 'failed'
+        applied.append({'param': param, 'expression': expr, 'status': status})
+        if not took:
+            label = app_data.preset_field(param, inch)[0]
+            note = f' (setting {expr} raised {errors[param]})' if param in errors else ''
+            failed.append(f'{label} did not take{note}')
+    if failed:
+        return False, 'The preset values could not be set: ' + '; '.join(failed) + '.', applied
+    return True, '', applied
+
+
+def replace_operation_tool(cam, ops, tool_json, plan_json, preset_json):
+    """Replace Tool: give ops the replacement tool_json (replace_tool - the find-by-content relink
+    path: add, link by content, retire the old source when unused), then set preset_json's values
+    on each operation that relinked. Refuses, changing nothing, when any operation's tool no longer
+    reads as plan_json. A tool that relinked but whose preset values would not set is reported as a
+    partial: the tool was replaced, the preset was not. Returns (ok, why, detail); detail is
+    relink_group's, each operation row gaining 'preset' = apply_preset_values' applied list."""
+    ok, why, detail = replace_tool(cam, ops, tool_json, plan_json)
+    rows = detail.get('operations') or []
+    unit = tool_json.get('unit', '')
+    for n, op in enumerate(ops):
+        row = rows[n] if n < len(rows) else None
+        if row is None or not row.get('ok'):
+            continue
+        p_ok, p_why, applied = apply_preset_values(op, preset_json, unit)
+        row['preset'] = applied
+        if not p_ok:
+            row['ok'] = False
+            row['why'] = ' '.join(p for p in ('Tool replaced.', p_why) if p)
+    if ok and any(not r.get('ok') for r in rows):
+        ok = False
+    return ok, why, detail
+
+
 def write_planned_tool(cam, ops, tool_json, plan_json):
     """Push 'also save to the document tool': write tool_json ONCE over the document tool ops use
     (write_document_tool). Refuses, changing nothing, when any operation's tool no longer reads as

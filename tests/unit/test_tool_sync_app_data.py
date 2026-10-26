@@ -1411,3 +1411,109 @@ class TestPushReviewPage:
         # The document tool has one preset, the candidate two: each name on its own line, never a
         # comma-joined cell.
         assert shown['review']['presetRows'] == [1, 2]
+
+
+class TestReplaceScopePlanWrites:
+    def _ops(self):
+        return [_op('1', 'Face', tool()), _op('2', 'Pocket', tool()),
+                _op('3', 'Bore', tool(guid='other', **{'product-id': 'ZZ'}), preset=''),
+                _op('4', 'Chamfer', None, preset='')]
+
+    def test_scope_targets_the_source_tool_and_skips_the_rest_with_a_reason(self):
+        targets, skipped = app_data.replace_scope(self._ops(), 'g-1')
+        assert [r['ref'] for r in targets] == ['1', '2']
+        assert [(s['op']['ref'], s['reason']) for s in skipped] == \
+            [('3', 'uses a different tool'), ('4', 'no tool')]
+
+    def test_the_plan_ranks_candidates_and_preselects_the_closest_preset(self):
+        targets, skipped = app_data.replace_scope(self._ops(), 'g-1')
+        lib = [(0, _lib_tool(description='Replacement'))]
+        view, state = app_data.replace_plan(targets[0]['tool'], targets, skipped, lib, [], 'auto',
+                                            _svg)
+        assert view['mode'] == 'replace' and view['chosen'] == 'L0'
+        assert [t['name'] for t in view['targets']] == ['Face', 'Pocket']
+        assert [(s['name'], s['reason']) for s in view['skipped']] == \
+            [('Bore', 'uses a different tool'), ('Chamfer', 'no tool')]
+        assert view['reference_preset'] == 'Slotting'
+        cand = view['candidates'][0]
+        assert cand['ref'] == 'L0' and cand['preset_best'] == 0
+        assert cand['presets'][0]['name'] == 'Slotting'
+        assert state['candidates']['L0']['json'] == lib[0][1]
+
+    def test_other_document_tools_are_offered_with_a_distinct_ref_namespace(self):
+        other = [(2, tool(guid='doc2', description='Spare'))]
+        view, state = app_data.replace_plan(tool(), [_op('1', 'Face', tool())], [], [], other,
+                                            'auto', _svg)
+        refs = [c['ref'] for c in view['candidates']]
+        assert 'D2' in refs and all(not r.startswith('L') for r in refs)
+        assert state['candidates']['D2']['json']['description'] == 'Spare'
+
+    def test_apply_payload_carries_the_chosen_tool_the_source_and_the_preset(self):
+        lib = [(0, _lib_tool(description='Replacement'))]
+        view, state = app_data.replace_plan(tool(), [_op('1', 'Face', tool())], [], lib, [], 'auto',
+                                            _svg)
+        writes, results = app_data.replace_writes({'chosen': 'L0', 'preset': 0}, state)
+        assert results == []
+        (w,) = writes
+        assert w['tool'] == lib[0][1] and w['before'] == tool()
+        assert w['preset'] == state['candidates']['L0']['presets'][0]
+        assert [o['name'] for o in w['operations']] == ['Face']
+
+    def test_no_replacement_selected_is_a_skip_and_a_bad_preset_index_is_refused(self):
+        lib = [(0, _lib_tool())]
+        _view, state = app_data.replace_plan(tool(), [_op('1', 'Face', tool())], [], lib, [], 'auto',
+                                             _svg)
+        writes, results = app_data.replace_writes({'chosen': 'none', 'preset': None}, state)
+        assert writes == [] and results[0]['status'] == 'skipped'
+        writes, results = app_data.replace_writes({'chosen': 'L0', 'preset': 9}, state)
+        assert writes == [] and results[0]['status'] == 'failed'
+
+
+class TestReplacePage:
+    PAIRS = TestDialogRoute.PAIRS
+    OPS = [_op('1', 'Face', tool(), machine=DATRON), _op('2', 'Pocket', tool(), machine=DATRON)]
+
+    def _scenario(self, steps):
+        facts_out = app_data.document_facts(self.OPS, ['1', '2'],
+                                            [{'id': 's1', 'name': 'Setup1', 'machine': DATRON}])
+        suggestions = app_data.machine_suggestions(self.OPS, self.PAIRS, {})
+        tree = app_data.library_tree(self.PAIRS, {})
+        thumbs = app_data.Thumbs(_svg)
+        lib = [(0, _lib_tool(description='Replacement'))]
+        view, _state = app_data.replace_plan(tool(), self.OPS, [], lib, [], 'auto', thumbs)
+        plan_reply = {'ok': True, 'plan_id': 1, 'mode': 'replace', 'rows': [], 'notes': [],
+                      'replace': view, 'svgs': thumbs.svgs, 'suggestion': None}
+        preselect = {'mode': 'replace', 'scope': 'selected', 'operation_ids': ['1', '2'],
+                     'source': 'context_menu'}
+        init = {'ok': True, 'document': {'name': 'Doc', 'has_cam': True}, 'facts': facts_out,
+                'suggestions': suggestions,
+                'libraries': {'tree': tree, 'count': len(self.PAIRS), 'notes': []},
+                'settings': {'method': 'auto', 'methods': [{'key': 'auto', 'label': 'Automatic'}],
+                             'groups': [], 'default_groups': sync.DEFAULT_GROUPS, 'columns': []},
+                'dialog_buttons': [], 'engine': [], 'preselect': preselect, 'route': None}
+        apply_reply = {'ok': True, 'summary': '2 updated',
+                       'results': [app_data.result_line('r0', 'done', 'Tool replaced.', 'L0', n)
+                                   for n in ('Face', 'Pocket')]}
+        return view, {'steps': steps, 'replies': {'init': [init], 'plan': [plan_reply],
+                                                   'apply': [apply_reply]}}
+
+    def test_preview_sends_the_scope_and_apply_carries_the_chosen_tool_and_closest_preset(
+            self, tmp_path):
+        view, scenario = self._scenario([['click', 'btn-plan'], ['snap'],
+                                         ['click', 'btn-apply'], ['snap']])
+        shown, applied = _run_page(tmp_path, scenario)
+        # The plan request carries the Replace scope and its operations.
+        (plan,) = shown['plans']
+        assert (plan['mode'], plan['scope']) == ('replace', 'selected')
+        assert sorted(plan['operation_ids']) == ['1', '2']
+        # The page renders the source being replaced, the scope's operations and a candidate card
+        # with a preset dropdown, the closest preset marked.
+        r = shown['review']
+        assert r['cards'] >= 1
+        assert 'Replacing: ' in r['text'] and 'Used by: ' in r['text']
+        assert 'Preset: ' in r['text'] and 'closest' in r['text']
+        # Apply carries the chosen replacement and its preselected closest preset (index 0).
+        best = view['candidates'][0]['preset_best']
+        (sent,) = applied['applies']
+        assert {k: sent[k] for k in ('mode', 'chosen', 'preset')} == \
+            {'mode': 'replace', 'chosen': 'L0', 'preset': best}
