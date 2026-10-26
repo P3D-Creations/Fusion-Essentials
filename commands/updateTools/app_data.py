@@ -1077,8 +1077,11 @@ def replace_plan(source_json, targets, skipped, library_tools, other_tools, meth
     cards, state_cands, chosen = [], {}, None
     for prefix, tools, text in pools:
         by_ref = dict(tools)
-        ranked = matching.rank(source_json, tools, method, opts.get('ctx')) if tools else []
-        pick = matching.choose(ranked, opts.get('prefs')) if prefix == 'L' else None
+        # Replace offers every tool ranked by closeness (rank_all), not the same-tool matcher
+        # (rank), which excludes a dissimilar tool - the whole point of a replacement. The user
+        # chooses; nothing is auto-selected.
+        ranked = matching.rank_all(source_json, tools, opts.get('ctx')) if tools else []
+        pick = None
         for c in ranked:
             ref = f"{prefix}{c['ref']}"
             tool_json = by_ref[c['ref']]

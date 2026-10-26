@@ -525,6 +525,18 @@ def rank(doc_json, library_tools, method=DEFAULT_METHOD, ctx=None):
     return out
 
 
+def rank_all(doc_json, library_tools, ctx=None):
+    """Every tool scored and ordered best-first (score, then ref), with NO candidate pre-filter
+    and NO tier floor - for Replace Tool, where the user deliberately picks a DIFFERENT tool, so a
+    dissimilar tool must still be offered. rank() is the same-tool matcher and excludes these."""
+    index = library_tools if isinstance(library_tools, Index) else Index(library_tools)
+    doc = _facts(doc_json)
+    out = [dict(score_pair(doc, index.facts[n], ctx), ref=index.tools[n][0])
+           for n in range(len(index.tools))]
+    out.sort(key=lambda c: (-_RANK[c['tier']], -c['score'], _ref_key(c['ref'])))
+    return out
+
+
 # ---------------------------------------------------------------------------------------------
 # What is selected before the user looks (design spec section 6, decisions in section 11)
 # ---------------------------------------------------------------------------------------------

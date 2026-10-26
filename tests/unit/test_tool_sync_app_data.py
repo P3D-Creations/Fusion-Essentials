@@ -1430,7 +1430,8 @@ class TestReplaceScopePlanWrites:
         lib = [(0, _lib_tool(description='Replacement'))]
         view, state = app_data.replace_plan(targets[0]['tool'], targets, skipped, lib, [], 'auto',
                                             _svg)
-        assert view['mode'] == 'replace' and view['chosen'] == 'L0'
+        # Replace never auto-selects a replacement: the user picks the tool deliberately.
+        assert view['mode'] == 'replace' and view['chosen'] is None
         assert [t['name'] for t in view['targets']] == ['Face', 'Pocket']
         assert [(s['name'], s['reason']) for s in view['skipped']] == \
             [('Bore', 'uses a different tool'), ('Chamfer', 'no tool')]
@@ -1500,18 +1501,20 @@ class TestReplacePage:
     def test_preview_sends_the_scope_and_apply_carries_the_chosen_tool_and_closest_preset(
             self, tmp_path):
         view, scenario = self._scenario([['click', 'btn-plan'], ['snap'],
+                                         ['check', 'replace-cand-L0', True], ['snap'],
                                          ['click', 'btn-apply'], ['snap']])
-        shown, applied = _run_page(tmp_path, scenario)
+        shown, picked, applied = _run_page(tmp_path, scenario)
         # The plan request carries the Replace scope and its operations.
         (plan,) = shown['plans']
         assert (plan['mode'], plan['scope']) == ('replace', 'selected')
         assert sorted(plan['operation_ids']) == ['1', '2']
-        # The page renders the source being replaced, the scope's operations and a candidate card
-        # with a preset dropdown, the closest preset marked.
+        # The page renders the source being replaced, the scope's operations and a candidate card;
+        # nothing is auto-selected, so the top candidate shows but is not picked yet.
         r = shown['review']
         assert r['cards'] >= 1
         assert 'Replacing: ' in r['text'] and 'Used by: ' in r['text']
-        assert 'Preset: ' in r['text'] and 'closest' in r['text']
+        # Once the tool is picked, its preset dropdown shows with the closest preset marked.
+        assert 'Preset: ' in picked['review']['text'] and 'closest' in picked['review']['text']
         # Apply carries the chosen replacement and its preselected closest preset (index 0).
         best = view['candidates'][0]['preset_best']
         (sent,) = applied['applies']

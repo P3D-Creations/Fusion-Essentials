@@ -974,10 +974,13 @@ def _put_back(op, lib, home, values0, expressions0):
     return text if ok else f'{text} {why}'
 
 
-def _link(op, lib, index, values0, expressions0, home, off_why, expect_json=None):
+def _link(op, lib, index, values0, expressions0, home, off_why, expect_json=None,
+          keep_values=True):
     """Give op the EXISTING document tool `index`, restore every cutting value that moved, and
     verify the link (and, with expect_json, what op.tool reads). (ok, why, restored); on a
-    failure op is put back on document tool `home` and why ends with _put_back's sentence."""
+    failure op is put back on document tool `home` and why ends with _put_back's sentence.
+    keep_values False (Replace Tool, where the new tool is a DIFFERENT geometry) skips the restore:
+    the operation's values re-derive for the new tool, and the caller sets the chosen preset after."""
     target = lib.item(index)
     target_json = json.loads(target.toJson())
     count_before = _safe(lambda: lib.count)
@@ -987,9 +990,12 @@ def _link(op, lib, index, values0, expressions0, home, off_why, expect_json=None
     except Exception as e:
         failures.append(_logged('The tool could not be replaced in the operation.', e))
     tool_set = not failures
-    ok, why, restored = _restore_cutting(op, values0, expressions0)
-    if not ok:
-        failures.append(why)
+    if keep_values:
+        ok, why, restored = _restore_cutting(op, values0, expressions0)
+        if not ok:
+            failures.append(why)
+    else:
+        restored = []
     if tool_set:
         link = _verify_link(op, lib, target, target_json, count_before, off_why)
         if link:
@@ -1209,8 +1215,10 @@ def _reads_as(op, tool_json):
     return bool(back) and reads_as_written(back, tool_json)
 
 
-def relink_group(cam, ops, tool_json, old_guid):
+def relink_group(cam, ops, tool_json, old_guid, keep_values=True):
     """Move ops onto ONE document tool added from tool_json, each keeping its cutting values.
+    keep_values False (Replace Tool) lets each operation's values re-derive for the new tool
+    instead of restoring the old ones; the caller then sets the chosen preset.
 
     The tool is added once (_add_entry: DocumentToolLibrary.add, at the end, read back as
     written - else removed again and nothing is changed), then each operation is given that
@@ -1258,7 +1266,7 @@ def relink_group(cam, ops, tool_json, old_guid):
             continue
         try:
             ok, why, restored = _link(op, lib, linked, values0, expressions0, home, _OFF_NEW,
-                                      expect_json=tool_json)
+                                      expect_json=tool_json, keep_values=keep_values)
         except Exception as e:
             ok, why, restored = False, _logged('The tool could not be replaced in the operation.',
                                                e), []
@@ -1509,7 +1517,12 @@ def replace_operation_tool(cam, ops, tool_json, plan_json, preset_json):
     reads as plan_json. A tool that relinked but whose preset values would not set is reported as a
     partial: the tool was replaced, the preset was not. Returns (ok, why, detail); detail is
     relink_group's, each operation row gaining 'preset' = apply_preset_values' applied list."""
-    ok, why, detail = replace_tool(cam, ops, tool_json, plan_json)
+    if tool_changed(ops, plan_json):
+        return False, TOOL_CHANGED, _write_detail()
+    # keep_values=False: the replacement is a different tool, so the operation's values re-derive
+    # for it; the chosen preset is set next. Restoring the old tool's values would always fail.
+    ok, why, detail = relink_group(cam, ops, tool_json, (plan_json or {}).get('guid', ''),
+                                   keep_values=False)
     rows = detail.get('operations') or []
     unit = tool_json.get('unit', '')
     for n, op in enumerate(ops):

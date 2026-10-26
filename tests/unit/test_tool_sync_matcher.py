@@ -184,6 +184,20 @@ class TestRanking:
         assert matching.rank(mk(description='x'), [(0, mk(dc=8.0, description='x'))],
                              'description') == []
 
+    def test_rank_all_offers_every_tool_even_the_dissimilar_ones(self):
+        # Replace Tool: a 6 mm source and three different tools - rank() drops them all, rank_all
+        # keeps every one (no candidate pre-filter, no tier floor), best match first.
+        src = mk(dc=6.0, **{'product-id': 'P6'})
+        others = [(0, mk(guid='a', dc=8.0, **{'product-id': 'P8a'})),
+                  (1, mk(guid='b', dc=3.0, **{'product-id': 'P3'})),
+                  (2, mk(guid='c', dc=8.0, **{'product-id': 'P8b'}))]
+        assert matching.rank(src, others) == []
+        refs = [c['ref'] for c in matching.rank_all(src, others)]
+        assert sorted(refs) == [0, 1, 2]
+        # The source tool is never in the pool the caller passes, so it is never offered.
+        scores = [c['score'] for c in matching.rank_all(src, others)]
+        assert scores == sorted(scores, reverse=True)
+
 
 # ---------------------------------------------------------------------------------------------
 # Master library chain

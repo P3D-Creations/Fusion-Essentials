@@ -2844,11 +2844,12 @@ class TestReplaceOperationTool:
         assert all(a['status'] == 'set' for r in detail['operations'] for a in r['preset'])
 
     def test_an_operation_that_fails_leaves_the_others_done_with_their_preset_set(self, from_json):
-        # A stuck cutting parameter makes one operation's relink fail; the earlier one is still
-        # moved and gets its preset, and the failure is reported for its own operation only.
+        # A read-only cutting parameter makes one operation's PRESET write fail (the relink to the
+        # new tool succeeds for both); the earlier one still gets its preset, and the failure is
+        # reported for its own operation only.
         shelf = _ToolShelf([tool('a')])
         good = _Job('Face', 100, _cutting_knobs(), shelf, tool_=shelf.tools[0], resets=_RESETS)
-        stuck = _Job('Pocket', 101, _cutting_knobs(tool_spindleSpeed={'stuck': True}), shelf,
+        stuck = _Job('Pocket', 101, _cutting_knobs(tool_feedCutting={'raises': True}), shelf,
                      tool_=shelf.tools[0], resets=_RESETS)
         shelf.ops.extend([good, stuck])
         cam = types.SimpleNamespace(documentToolLibrary=shelf)
@@ -2858,13 +2859,15 @@ class TestReplaceOperationTool:
         assert not ok
         rows = detail['operations']
         assert rows[0]['ok'] and not rows[1]['ok']
-        # Face moved to the new tool and took the chosen preset; Pocket did not.
-        assert good._tool.data['guid'] == 'b'
+        # Both operations moved to the new tool; Face took the chosen preset, Pocket's preset write
+        # failed on the read-only feed and is reported as a partial.
+        assert good._tool.data['guid'] == 'b' and stuck._tool.data['guid'] == 'b'
         assert good.parameters.itemByName('tool_spindleSpeed').value.value == 8000.0
         assert all(a['status'] == 'set' for a in rows[0]['preset'])
-        assert 'preset' not in rows[1]           # a failed relink is never given preset values
-        # The source tool is kept because the write did not complete for every operation.
-        assert 'a' in [t.data['guid'] for t in shelf.tools]
+        assert rows[1]['preset'] and any(a['status'] == 'failed' for a in rows[1]['preset'])
+        assert 'Tool replaced.' in rows[1]['why'] and 'could not be set' in rows[1]['why']
+        # Both operations relinked, so the unused source tool is retired.
+        assert 'a' not in [t.data['guid'] for t in shelf.tools]
 
     def test_a_tool_changed_since_the_preview_is_refused_and_nothing_moves(self, from_json):
         cam, shelf = _world([tool('a')], [('Face', 0)])
