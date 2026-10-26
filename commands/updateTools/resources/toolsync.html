@@ -13,7 +13,7 @@
     adsk.fusionSendData('selection', {rid})
     adsk.fusionSendData('plan',      {rid, mode, ...})
         pull / push / audit: {scope, operation_ids, setups, machines, method, library | libraries, push_values}
-        clean / dedupe:      {}            (the document tool library)
+        tidy:                {}            (the document tool library)
         preset:              {operation_ids: [id], preset_action: 'update'|'new', new_name, method, libraries: [url],
                               fields: {use_stepdown, stepdown, use_stepover, stepover, ramp_angle}:
                               bool each; left out, a Use box is as the preset saved from (or updated)
@@ -32,8 +32,10 @@
     adsk.fusionSendData('apply',     {rid, plan_id, ...})
         pull: {replace_in, rows: [{id, chosen, groups, presets_from: 'copy'|'master'}]}
         push: {rows: [{id, update_document, candidates}]}
-        audit / clean: {rows: [{id, enabled}]}
-        dedupe: {rows: [{id, action: 'merge'|'renumber'|'skip', keep: guid, renumber: {guid: number}}]}
+        audit: {rows: [{id, enabled}]}
+        tidy:  {clean: {rows: [{id, enabled}]},
+                dedupe: {rows: [{id, action: 'merge'|'renumber'|'skip', keep: guid, renumber: {guid: number}}]}}
+               Tidy Tools runs both the clean and dedupe engines; each row id names its section.
         preset: {action: 'update'|'new', name, fields, update_library: bool, libraries: [url]}
                 fields must be the choice the preview was made with.
                 Save and Update Library (update_library true): the document tool first; the matched
@@ -49,7 +51,8 @@
   that opens straight into Update Tool from Library (the pull review) or Save Preset.
   A Save to Document Only apply that saved the preset replies 'next': {mode: 'push', operation_ids},
   for Update Library Tools; Save and Update Library replies no 'next'.
-  Tabs and modes: Update from Library = pull, Update Library = push, Limit Spindle Speed = audit.
+  Tabs and modes: Update from Library = pull, Update Library = push, Limit Spindle Speed = audit,
+  Tidy Tools = tidy (the clean and dedupe engines, shown together).
 -->
 <style>
 :root {
@@ -119,6 +122,8 @@ main { padding: 10px 12px; }
 .sub { padding-left: 20px; color: var(--muted); font-size: 11px; }
 .op { display: flex; align-items: flex-start; padding: 2px 6px 2px 26px; }
 .op.out { opacity: .45; }
+.op.alt { background: var(--head); }
+.op:hover { background: var(--sel); }
 .op .tool { color: var(--muted); font-size: 11px; }
 fieldset { border: 1px solid var(--line2); margin: 6px 0 0; padding: 2px 8px 4px; min-width: 0; }
 legend { color: var(--muted); padding: 0 4px; }
@@ -186,6 +191,8 @@ button.link.tip { font-weight: 600; min-width: 14px; text-align: center; }
 .detail { margin-top: 8px; }
 .doc-group { background: var(--panel); border: 1px solid var(--line); margin-bottom: 10px; }
 .doc-group .group-body > div { margin: 3px 0; }
+.tidy-head { font-weight: 600; margin: 12px 0 6px; }
+.tidy-head:first-child { margin-top: 0; }
 .choices .opt { padding: 2px 0; align-items: center; }
 .diff { max-width: 640px; }
 
@@ -216,8 +223,7 @@ button.link.tip { font-weight: 600; min-width: 14px; text-align: center; }
     <button data-mode="push" title="Update library tools from the document's tools and their presets.">Update Library</button>
     <button data-mode="replace" title="Replace the operations' tool with a different tool and preset.">Replace Tool</button>
     <button data-mode="audit" title="Limit library presets to each machine folder's maximum spindle speed.">Limit Spindle Speed</button>
-    <button data-mode="clean" title="Remove document tools that no operation uses.">Clean Unused Tools</button>
-    <button data-mode="dedupe" title="Merge or renumber duplicate document tools.">Deduplicate Tools</button>
+    <button data-mode="tidy" title="Remove unused document tools and merge or renumber duplicates.">Tidy Tools</button>
   </nav>
 </header>
 
@@ -302,13 +308,10 @@ const MODE_INFO = {
   push: {ops: true, libs: 'many', match: true},
   replace: {ops: true, libs: 'one', match: true},
   audit: {ops: false, libs: 'many', match: false},
-  clean: {ops: false, libs: false, match: false, doc: true, title: 'Clean Unused Tools',
-    desc: 'Lists the document tools that no operation uses.',
-    needs: ['library.document_tool_usage', 'document_tools.plan_clean', 'library.remove_document_tools']},
-  dedupe: {ops: false, libs: false, match: false, doc: true, title: 'Deduplicate Tools',
-    desc: 'Lists identical and similar document tools.',
-    needs: ['library.document_tool_usage', 'document_tools.find_duplicates', 'document_tools.plan_dedupe',
-      'library.apply_dedupe']},
+  tidy: {ops: false, libs: false, match: false, doc: true, title: 'Tidy Tools',
+    desc: 'Lists the document tools no operation uses and the duplicate document tools.',
+    needs: ['library.document_tool_usage', 'document_tools.plan_clean', 'library.remove_document_tools',
+      'document_tools.find_duplicates', 'document_tools.plan_dedupe', 'library.apply_dedupe']},
 };
 // Save Preset's cutting-value boxes: null until the first preview gives the defaults.
 function sameFields(a, b) { return !!a && !!b && Object.keys(a).every(k => a[k] === b[k]); }
@@ -716,13 +719,14 @@ function renderOpsList() {
     block.appendChild(h('div', {class: 'sub', text: setup.machine}));
     list.appendChild(block);
     if (!ops.length) list.appendChild(h('div', {class: 'op muted', text: 'No operations.'}));
-    ops.forEach(o => {
+    ops.forEach((o, i) => {
       const body = h('span', {}, h('div', {text: o.name}), h('div', {class: 'tool', text: toolText(o)}));
+      const alt = i % 2 ? ' alt' : '';     // zebra striping so adjacent operations read apart
       if (S.scope === 'selected') {
-        list.appendChild(h('label', {class: 'op'}, h('input', {type: 'checkbox', checked: S.checkedOps.has(o.id), onchange: e => {
+        list.appendChild(h('label', {class: 'op' + alt}, h('input', {type: 'checkbox', checked: S.checkedOps.has(o.id), onchange: e => {
           if (e.target.checked) S.checkedOps.add(o.id); else S.checkedOps.delete(o.id); renderOpsList(); renderChooseState(); }}), body));
       } else {
-        list.appendChild(h('div', {class: 'op' + (opInScope(o) ? '' : ' out')}, body));
+        list.appendChild(h('div', {class: 'op' + alt + (opInScope(o) ? '' : ' out')}, body));
       }
     });
   });
@@ -1009,21 +1013,22 @@ function initDecisions() {
     return;
   }
   p.rows.forEach(row => {
-    if (p.mode === 'pull') {
+    const m = p.mode === 'tidy' ? row.kind : p.mode;   // tidy rows carry their own section's mode
+    if (m === 'pull') {
       S.dec[row.id] = {chosen: row.chosen, groups: new Set(S.groupDefaults.pull), presetsFrom: 'copy'};
-    } else if (p.mode === 'push') {
+    } else if (m === 'push') {
       const cands = {};
       row.candidates.forEach(c => {
         cands[c.ref] = {enabled: c.enabled, groups: new Set([...S.groupDefaults.push].filter(g => !(g in c.refused)))};
       });
       S.dec[row.id] = {update_document: false, cands: cands, showMore: false};
-    } else if (p.mode === 'dedupe') {
+    } else if (m === 'dedupe') {
       const opt = (row.renumber_options || [])[0];
       S.dec[row.id] = row.status === 'identical'
         ? {action: row.enabled ? 'merge' : null, keep: row.keep, renumberGuid: null, number: ''}
         : {action: null, keep: null, renumberGuid: opt ? opt.guid : null, number: opt && opt.number != null ? String(opt.number) : ''};
     } else {
-      S.dec[row.id] = {enabled: p.mode === 'clean' ? row.checked : row.enabled};
+      S.dec[row.id] = {enabled: m === 'clean' ? row.checked : row.enabled};
     }
   });
 }
@@ -1034,7 +1039,8 @@ function reviewHeadline() {
   if (p.mode === 'replace') return pendingWrites() ? '1 change selected.' : 'Select a replacement tool.';
   if (!p.rows.length) {
     return {audit: "No preset exceeds its machine folder's maximum spindle speed.", clean: 'Every document tool is used by an operation.',
-      dedupe: 'No duplicate document tools were found.'}[p.mode] || 'No differences were found.';
+      dedupe: 'No duplicate document tools were found.',
+      tidy: 'Every document tool is used by an operation, and no duplicates were found.'}[p.mode] || 'No differences were found.';
   }
   return plural(pendingWrites(), 'change') + ' selected.';
 }
@@ -1075,19 +1081,20 @@ function pendingWrites() {
   let n = 0;
   p.rows.forEach(row => {
     const d = S.dec[row.id];
-    if (p.mode === 'pull') {
+    const m = p.mode === 'tidy' ? row.kind : p.mode;
+    if (m === 'pull') {
       if (!d.chosen) return;
       const cand = row.candidates.find(c => c.ref === d.chosen);
       const g = effectivePullGroups(row);
       if (cand && candChanges(cand, d).some(c => g.has(c.group))) n += 1;
-    } else if (p.mode === 'push') {
+    } else if (m === 'push') {
       row.candidates.forEach(c => {
         const cd = d.cands[c.ref];
         if (!cd.enabled) return;
         if (c.changes.some(x => cd.groups.has(x.group)) || clampsFor(c, cd).length) n += 1;
       });
       if (d.update_document) n += 1;
-    } else if (p.mode === 'dedupe') {
+    } else if (m === 'dedupe') {
       if (dedupeActive(row)) n += 1;
     } else if (d.enabled) n += 1;
   });
@@ -1112,23 +1119,49 @@ function renderReview() {
   else if (p.rows.length) notes.appendChild(h('div', {class: 'muted', text: 'Changes are applied when you select Apply.'}));
   const counts = {};
   p.rows.forEach(r => { counts[r.status] = (counts[r.status] || 0) + 1; });
-  let text = MODE_SUMMARY[p.mode] + ': ' + p.rows.length;
-  if (p.mode === 'pull' || p.mode === 'push') {
-    if (counts.ambiguous) text += ', ' + counts.ambiguous + ' with multiple matches';
-    if (counts.review) text += ', ' + counts.review + ' with one possible match';
-    if (counts.conflict) text += ', ' + counts.conflict + ' sharing a library tool';
-    if (counts.none) text += ', ' + counts.none + ' without a match';
+  let text;
+  if (p.mode === 'tidy') {
+    text = tidySummary(p);
+  } else {
+    text = MODE_SUMMARY[p.mode] + ': ' + p.rows.length;
+    if (p.mode === 'pull' || p.mode === 'push') {
+      if (counts.ambiguous) text += ', ' + counts.ambiguous + ' with multiple matches';
+      if (counts.review) text += ', ' + counts.review + ' with one possible match';
+      if (counts.conflict) text += ', ' + counts.conflict + ' sharing a library tool';
+      if (counts.none) text += ', ' + counts.none + ' without a match';
+    }
+    if (p.mode === 'dedupe') text += ' groups (' + (counts.identical || 0) + ' identical, ' + (counts.near || 0) + ' similar)';
+    if (p.mode === 'clean' && p.tool_count != null) text += ' of ' + p.tool_count;
   }
-  if (p.mode === 'dedupe') text += ' groups (' + (counts.identical || 0) + ' identical, ' + (counts.near || 0) + ' similar)';
-  if (p.mode === 'clean' && p.tool_count != null) text += ' of ' + p.tool_count;
   $('review-summary').textContent = text;
   renderReviewControls();
   const rows = clear($('review-rows'));
-  if (!p.rows.length) rows.appendChild(h('div', {class: 'muted', text: reviewHeadline()}));
-  if (p.mode === 'clean') { if (p.rows.length) rows.appendChild(cleanTable(p.rows)); }
-  else p.rows.forEach(row => rows.appendChild({pull: pullStrip, push: pushStrip, audit: auditRow, dedupe: dedupeGroup}[p.mode](row)));
+  if (p.mode === 'tidy') { renderTidy(p, rows); }
+  else {
+    if (!p.rows.length) rows.appendChild(h('div', {class: 'muted', text: reviewHeadline()}));
+    if (p.mode === 'clean') { if (p.rows.length) rows.appendChild(cleanTable(p.rows)); }
+    else p.rows.forEach(row => rows.appendChild({pull: pullStrip, push: pushStrip, audit: auditRow, dedupe: dedupeGroup}[p.mode](row)));
+  }
   replaceNotes(p).forEach(t => rows.appendChild(h('div', {class: 'muted small line', text: t})));
   updateApply();
+}
+
+// Tidy Tools: the unused-tools table and the duplicate groups under one preview, each row tagged
+// with its section (row.kind) so one Apply drives both engines.
+function tidyRows(p, kind) { return p.rows.filter(r => r.kind === kind); }
+function tidySummary(p) {
+  let text = 'Unused tools: ' + tidyRows(p, 'clean').length;
+  if (p.tool_count != null) text += ' of ' + p.tool_count;
+  return text + ', duplicate groups: ' + tidyRows(p, 'dedupe').length;
+}
+function renderTidy(p, rows) {
+  const unused = tidyRows(p, 'clean'), dups = tidyRows(p, 'dedupe');
+  rows.appendChild(h('div', {class: 'tidy-head', text: 'Unused tools'}));
+  if (unused.length) rows.appendChild(cleanTable(unused));
+  else rows.appendChild(h('div', {class: 'muted', text: 'Every document tool is used by an operation.'}));
+  rows.appendChild(h('div', {class: 'tidy-head', text: 'Duplicate tools'}));
+  if (dups.length) dups.forEach(row => rows.appendChild(dedupeGroup(row)));
+  else rows.appendChild(h('div', {class: 'muted', text: 'No duplicate document tools were found.'}));
 }
 
 // The hub-replace note, once for the whole page: a routine fact about how a hub library is saved,
@@ -1863,11 +1896,26 @@ function updateApply() {
   if (S.plan && !S.results && !S.busy && S.view === 'main') setMsg(reviewHeadline());
 }
 
+function dedupeRowPayload(row) {
+  const d = S.dec[row.id];
+  const renumber = {};
+  if (d.action === 'renumber' && d.renumberGuid != null) renumber[d.renumberGuid] = String(d.number).trim();
+  return {id: row.id, action: dedupeActive(row) ? d.action : 'skip', keep: d.keep, renumber: renumber};
+}
+
 function applyPayload() {
   const p = S.plan;
   if (p.mode === 'replace') {
     return {plan_id: p.plan_id, mode: 'replace', chosen: (S.replaceChoice || {}).chosen || 'none',
       preset: (S.replaceChoice || {}).preset};
+  }
+  if (p.mode === 'tidy') {
+    const out = {plan_id: p.plan_id, clean: {rows: []}, dedupe: {rows: []}};
+    p.rows.forEach(row => {
+      if (row.kind === 'dedupe') out.dedupe.rows.push(dedupeRowPayload(row));
+      else out.clean.rows.push({id: row.id, enabled: S.dec[row.id].enabled});
+    });
+    return out;
   }
   const out = {plan_id: p.plan_id, rows: []};
   p.rows.forEach(row => {
@@ -1880,11 +1928,8 @@ function applyPayload() {
     else if (p.mode === 'push') out.rows.push({id: row.id, update_document: d.update_document,
       candidates: row.candidates.map(c => ({ref: c.ref, enabled: d.cands[c.ref].enabled,
         groups: [...d.cands[c.ref].groups].filter(g => !(g in c.refused))}))});
-    else if (p.mode === 'dedupe') {
-      const renumber = {};
-      if (d.action === 'renumber' && d.renumberGuid != null) renumber[d.renumberGuid] = String(d.number).trim();
-      out.rows.push({id: row.id, action: dedupeActive(row) ? d.action : 'skip', keep: d.keep, renumber: renumber});
-    } else out.rows.push({id: row.id, enabled: d.enabled});
+    else if (p.mode === 'dedupe') out.rows.push(dedupeRowPayload(row));
+    else out.rows.push({id: row.id, enabled: d.enabled});
   });
   if (p.mode === 'pull') out.replace_in = (S.lastRequest.scope === 'document') ? 'selected' : S.replaceIn;
   return out;

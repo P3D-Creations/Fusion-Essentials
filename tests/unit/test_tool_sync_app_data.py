@@ -187,8 +187,8 @@ class TestMachineSuggestions:
         inside, outside = self.PAIRS[0][0], self.PAIRS[2][0]
         assert app_data.suggestion_notes(sug, [inside], labels) == []
         notes = app_data.suggestion_notes(sug, [inside, outside, self.PAIRS[4][0]], labels)
-        assert len(notes) == 1 and '2 selected' in notes[0] and 'hub/P3D/Kern/Mills.hub' in notes[0]
-        assert 'Fraisa' not in notes[0]
+        assert len(notes) == 1 and '2 selected' in notes[0] and 'hub/P3D/Kern/Mills' in notes[0]
+        assert '.hub' not in notes[0] and 'Fraisa' not in notes[0]
         assert app_data.suggestion_notes(None, [outside], labels) == []
 
 
@@ -370,8 +370,10 @@ class TestPushWrites:
         _rows, state = app_data.push_plan(sources, [lib], 'product_id', {}, {})
         by_url, _docs, _results = app_data.push_writes({'rows': [{'id': 's0', 'candidates': [
             {'ref': '0', 'enabled': True, 'groups': ['name']}]}]}, state)
-        assert by_url[KERN_URL][0]['target'] == '1/4" 3FL Bull in Shop Hub/Kern/Fraisa.hub'
+        assert by_url[KERN_URL][0]['target'] == '1/4" 3FL Bull in Shop Hub/Kern/Fraisa'
         assert 'hub://' not in app_data.library_label({}, 'hub://Shop%20Hub/Kern/F.hub')
+        # A hub library's '.hub' extension is dropped wherever the name is shown.
+        assert not app_data.library_label({}, 'hub://Shop%20Hub/Kern/F.hub').endswith('.hub')
 
     def test_document_update_only_when_asked_and_once_per_tool(self):
         sources = app_data.push_sources([_entry('1', 'Face', tool()), _entry('2', 'Pocket', tool())],
@@ -648,6 +650,42 @@ def test_the_page_copy_uses_fusion_wording():
     assert all(ord(c) < 128 for c in _page())
 
 
+def test_the_operation_rows_carry_striping_and_a_hover_state():
+    """The operations list separates adjacent rows: alternate rows take the 'alt' stripe (a
+    theme --var tint, not a hard-coded colour) and every row has a hover state. renderOpsList
+    hangs the stripe class off the row index."""
+    page = _page()
+    markup, _, script = page.partition('<script>')
+    style = page[page.index('<style>'):page.index('</style>')]
+    assert '.op.alt { background: var(--head); }' in style
+    assert '.op:hover { background: var(--sel); }' in style
+    # No hard-coded colour sneaks into the stripe or hover rules.
+    import re
+    for rule in re.findall(r'\.op[^\n{]*\{[^}]*\}', style):
+        assert not re.search(r'#[0-9a-fA-F]{3,6}', rule), rule
+    # The row renderer adds the stripe to every other operation row.
+    assert "const alt = i % 2 ? ' alt' : '';" in script
+    assert "'op' + alt" in script
+
+
+def test_hub_library_names_never_end_in_the_hub_extension():
+    """A hub library's '.hub' file extension is dropped wherever a name is shown - the data layer
+    (library_label, short_label, short_path) drops it, case-insensitively, so every consumer is
+    clean. Cloud and local names keep their own text."""
+    labels = {'hub://P3D/Datron/Fraisa.hub': 'hub/P3D/Datron/Fraisa.hub'}
+    for url in ('hub://P3D/Datron/Fraisa.hub', 'hub://Shop%20Hub/Kern/Mills.HUB',
+                'hub://P3D/Loose.hub'):
+        assert not app_data.library_label(labels, url).casefold().endswith('.hub'), url
+        assert not app_data.library_label({}, url).casefold().endswith('.hub'), url
+        assert not app_data.short_label({}, url).casefold().endswith('.hub'), url
+        assert not app_data.short_path(url).casefold().endswith('.hub'), url
+    # The folder path and the library name survive; only the extension goes.
+    assert app_data.library_label(labels, 'hub://P3D/Datron/Fraisa.hub') == 'hub/P3D/Datron/Fraisa'
+    assert app_data.short_path('hub://P3D/Datron/Fraisa.HUB') == 'Datron/Fraisa'
+    # A local library named with a literal '.hub' word is left untouched (not a hub url).
+    assert app_data.library_label({}, 'local://My.hub Tools') == 'My.hub Tools'
+
+
 # ---------------------------------------------------------------------------------------------
 # Clean Unused Tools
 # ---------------------------------------------------------------------------------------------
@@ -827,6 +865,88 @@ class TestDedupe:
         out = app_data.dedupe_results('garbage', state, ['near-0'])
         assert out[0]['status'] == 'failed' and 'cannot read' in out[0]['message']
         assert 'garbage' not in out[0]['message']
+
+
+# ---------------------------------------------------------------------------------------------
+# Tidy Tools: Clean Unused Tools and Deduplicate Tools under one preview and one Apply
+# ---------------------------------------------------------------------------------------------
+def _tidy_plan():
+    """clean_view and dedupe_view wrapped as their planners return them, combined by tidy_reply:
+    (reply, state)."""
+    clean_page, clean_state, clean_notes = _clean_plan({0: ['Face'], 1: []})     # d2 usage unknown
+    clean = ({'rows': clean_page, 'notes': clean_notes, 'tool_count': len(_doc_tools())}, clean_state)
+    _rows, (d_page, d_state, d_notes) = _dedupe_plan()
+    dedupe = ({'rows': d_page, 'notes': d_notes, 'tool_count': len(_dupes()),
+               'numbers_in_use': sorted(app_data.numbers_in_use(_dupes()))}, d_state)
+    return app_data.tidy_reply(clean, dedupe)
+
+
+class TestTidy:
+    def test_tidy_reply_merges_both_lists_and_keeps_each_state_addressable(self):
+        reply, state = _tidy_plan()
+        kinds = [r['kind'] for r in reply['rows']]
+        # Clean rows come first, then dedupe rows; every id is unique across the two sections.
+        assert kinds == ['clean', 'clean', 'dedupe', 'dedupe']
+        ids = [r['id'] for r in reply['rows']]
+        assert len(ids) == len(set(ids))
+        assert [r['id'] for r in reply['rows'] if r['kind'] == 'dedupe'] == ['dd-dup-0-0', 'dd-near-0']
+        assert state['mode'] == 'tidy' and reply['tool_count'] == 3
+        assert reply['numbers_in_use'] == [12, 78]
+        # Each engine's own state is kept apart, the dedupe state rekeyed to the prefixed ids.
+        assert set(state['dedupe']['rows']) == {'dd-dup-0-0', 'dd-near-0'}
+        assert json.loads(json.dumps(reply)) == reply
+
+    def test_one_apply_drives_both_sections_through_the_merged_state(self):
+        reply, state = _tidy_plan()
+        # The clean section's checked rows remove through clean_writes.
+        clean_rows = [{'id': r['id'], 'enabled': r['checked']}
+                      for r in reply['rows'] if r['kind'] == 'clean']
+        targets, _results = app_data.clean_writes({'rows': clean_rows}, state['clean'])
+        assert [t['name'] for t in targets] == ['Spare']
+        # The dedupe section resolves against the SAME merged state by its prefixed id; a stale
+        # (unprefixed) id would be refused, which proves the prefix is carried end to end.
+        decisions, results = app_data.dedupe_decisions(
+            {'rows': [{'id': 'dd-dup-0-0', 'action': 'merge', 'keep': 'd1'}]},
+            state['dedupe'], {12, 78})
+        assert results == [] and list(decisions) == ['dd-dup-0-0']
+        _d, stale = app_data.dedupe_decisions(
+            {'rows': [{'id': 'dup-0-0', 'action': 'merge', 'keep': 'd1'}]}, state['dedupe'], {12, 78})
+        assert stale and stale[0]['status'] == 'failed'
+
+    def _page_scenario(self, steps):
+        op = _op('1', 'Face', tool(), machine=DATRON)
+        facts_out = app_data.document_facts([op], ['1'],
+                                            [{'id': 's1', 'name': 'Setup1', 'machine': DATRON}])
+        reply, _state = _tidy_plan()
+        plan_reply = dict({'ok': True, 'plan_id': 1, 'mode': 'tidy', 'svgs': {}}, **reply)
+        init = {'ok': True, 'document': {'name': 'Doc', 'has_cam': True}, 'facts': facts_out,
+                'suggestions': app_data.machine_suggestions([op], [], {}),
+                'libraries': {'tree': [], 'count': 0, 'notes': []},
+                'settings': {'method': 'product_id',
+                             'methods': [{'key': 'product_id', 'label': 'Product ID'}],
+                             'groups': [], 'default_groups': sync.DEFAULT_GROUPS, 'columns': []},
+                'dialog_buttons': [], 'engine': [],
+                'preselect': {'mode': 'tidy', 'scope': 'selected', 'operation_ids': [],
+                              'source': 'context_menu'}, 'route': None}
+        apply_reply = {'ok': True, 'summary': '1 removed, 1 merged', 'results': []}
+        return {'steps': steps, 'replies': {'init': [init], 'plan': [plan_reply],
+                                            'apply': [apply_reply]}}
+
+    def test_the_preview_shows_both_lists_and_one_apply_drives_both(self, tmp_path):
+        scenario = self._page_scenario([['click', 'btn-plan'], ['snap'],
+                                        ['click', 'btn-apply'], ['snap']])
+        shown, applied = _run_page(tmp_path, scenario)
+        assert len(shown['plans']) == 1 and shown['plans'][0]['mode'] == 'tidy'
+        text = shown['review']['text']
+        # Both sections are labelled and populated under one preview.
+        assert 'Unused tools' in text and 'Duplicate tools' in text
+        assert 'Spare' in text               # an unused tool row
+        assert 'Identical tools' in text and 'Similar tools' in text   # the two duplicate groups
+        # One Apply sends both sections' rows, the dedupe ids prefixed.
+        sent = applied['applies'][0]
+        assert {'plan_id', 'clean', 'dedupe'} <= set(sent) and 'rows' not in sent
+        assert [r['id'] for r in sent['clean']['rows']] == ['c0', 'c1']
+        assert [r['id'] for r in sent['dedupe']['rows']] == ['dd-dup-0-0', 'dd-near-0']
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1346,8 +1466,8 @@ class TestPushReviewPage:
         # The library is named by its folders and name only: no 'hub/' word, no active-hub name.
         assert r['libs'] == ['Library: Datron/Fraisa']
         assert 'hub://' not in r['text'] and 'P3D' not in r['text']
-        # The full path stays on hover.
-        assert r['libTitles'] == ['hub/P3D/Datron/Fraisa.hub']
+        # The full folder path stays on hover, without the '.hub' extension.
+        assert r['libTitles'] == ['hub/P3D/Datron/Fraisa']
         # The match summary is not shown openly; it waits behind the '?' (its title/aria-label).
         assert 'Matched on' not in r['text']
         assert any(t.startswith('Matched on Product ID') for t in r['tips'])

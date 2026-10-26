@@ -36,7 +36,7 @@ from urllib.parse import unquote
 
 from . import machines, matching, plan, sync, toolrecord
 
-MODES = ('pull', 'push', 'audit', 'clean', 'dedupe', 'preset', 'replace')
+MODES = ('pull', 'push', 'audit', 'clean', 'dedupe', 'tidy', 'preset', 'replace')
 SCOPES = ('document', 'selected', 'active')
 SCOPE_ROOT_LABELS = {'hub': 'Hub Libraries', 'cloud': 'Cloud', 'local': 'Local'}
 NO_MACHINE_KEY = ''
@@ -205,14 +205,22 @@ def clamp_rows(clamps, inch=False):
     return out
 
 
+def _without_hub_ext(name):
+    """A library file name without its '.hub' extension (case-insensitive)."""
+    return name[:-4] if name.casefold().endswith('.hub') else name
+
+
 def library_label(labels, url):
     """A library's display path ({url: display}), else its url's path %-decoded: a result line
-    never shows a raw hub:// url."""
-    found = (labels or {}).get(url)
-    if found:
-        return found
+    never shows a raw hub:// url, and a hub library's '.hub' extension is dropped from the name."""
     scheme, sep, rest = str(url or '').partition('://')
-    return unquote(rest if sep else scheme)
+    found = (labels or {}).get(url)
+    label = found if found else unquote(rest if sep else scheme)
+    if scheme.casefold() == 'hub' and label:
+        parts = label.split('/')
+        parts[-1] = _without_hub_ext(parts[-1])
+        label = '/'.join(parts)
+    return label
 
 
 class Thumbs:
@@ -433,8 +441,8 @@ def short_path(url):
     parts = [unquote(p) for p in (rest if sep else scheme).split('/') if p]
     if scheme == 'hub' and len(parts) > 1:
         parts = parts[1:]
-    if parts and parts[-1].lower().endswith('.hub'):
-        parts[-1] = parts[-1][:-4]
+    if parts:
+        parts[-1] = _without_hub_ext(parts[-1])
     return '/'.join(parts)
 
 
@@ -446,8 +454,8 @@ def short_label(labels, url):
     parts = [p for p in full.split('/') if p]
     if parts and parts[0].casefold() in _SCOPE_WORDS:
         parts = parts[2:] if parts[0].casefold() == 'hub' and len(parts) > 2 else parts[1:]
-    if parts and parts[-1].casefold().endswith('.hub'):
-        parts[-1] = parts[-1][:-4]
+    if parts:
+        parts[-1] = _without_hub_ext(parts[-1])
     return '/'.join(parts) or full
 
 
@@ -1786,6 +1794,32 @@ def dedupe_results(report, state, decided_rows):
         if row_id not in reported:
             out.append(result_line(row_id, 'failed', 'No result was reported for this group.'))
     return out
+
+
+def tidy_reply(clean, dedupe):
+    """Combine the Clean Unused Tools and Deduplicate Tools previews into one Tidy Tools preview.
+
+    clean, dedupe: each the (reply, state) its planner returns. The merged reply carries one row
+    list - the clean rows (each tagged kind 'clean') then the dedupe rows (tagged 'dedupe', ids
+    prefixed 'dd-' so the two sections never share an id) - and the merged state keeps each
+    engine's own state under 'clean' / 'dedupe' for its applier.
+    """
+    clean_reply, clean_state = clean
+    dedupe_reply, dedupe_state = dedupe
+    for row in clean_reply['rows']:
+        row['kind'] = 'clean'
+    prefixed = {}
+    for row in dedupe_reply['rows']:
+        old_id = row['id']
+        row['id'] = 'dd-' + old_id
+        row['kind'] = 'dedupe'
+        prefixed[row['id']] = dedupe_state['rows'][old_id]
+    reply = {'rows': clean_reply['rows'] + dedupe_reply['rows'],
+             'notes': clean_reply['notes'] + dedupe_reply['notes'],
+             'tool_count': clean_reply['tool_count'],
+             'numbers_in_use': dedupe_reply['numbers_in_use']}
+    return reply, {'mode': 'tidy', 'clean': clean_state,
+                   'dedupe': dict(dedupe_state, rows=prefixed)}
 
 
 # ---------------------------------------------------------------------------------------------

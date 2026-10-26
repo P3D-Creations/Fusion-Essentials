@@ -727,6 +727,15 @@ def _plan_dedupe(_data, _settings_, _labels, _method, thumbs):
             'numbers_in_use': sorted(app_data.numbers_in_use(doc_tools))}, state
 
 
+def _plan_tidy(data, settings, labels, method, thumbs):
+    """Tidy Tools: Clean Unused Tools and Deduplicate Tools in one preview. Both engines run and
+    app_data.tidy_reply combines them into one row list (each row tagged with its section) and one
+    state, so one Apply drives both."""
+    clean = _plan_clean(data, settings, labels, method, thumbs)
+    dedupe = _plan_dedupe(data, settings, labels, method, thumbs)
+    return app_data.tidy_reply(clean, dedupe)
+
+
 def _preset_operation(data):
     """(operation, its operation_rows row, its tool JSON) for the one operation a Save Preset
     request names; refuses anything else."""
@@ -807,7 +816,8 @@ def _preset_libraries(urls, labels, op_id):
 
 
 _PLANNERS = {'pull': _plan_pull, 'push': _plan_push, 'audit': _plan_audit, 'clean': _plan_clean,
-             'dedupe': _plan_dedupe, 'preset': _plan_preset, 'replace': _plan_replace}
+             'dedupe': _plan_dedupe, 'tidy': _plan_tidy, 'preset': _plan_preset,
+             'replace': _plan_replace}
 
 
 def _on_plan(data):
@@ -897,6 +907,14 @@ def _apply_dedupe(data, state, results):
                               'tools. See the Text Commands window.'}
                              for row_id in decisions]}
     results += app_data.dedupe_results(report, state, list(decisions))
+
+
+def _apply_tidy(data, state, results):
+    """Apply both sections of Tidy Tools: remove the checked unused tools, then resolve the chosen
+    duplicate groups. Each engine re-reads and rechecks the document tools before it writes, so a
+    tool a section no longer matches is refused in that section, not written blind."""
+    _apply_clean(data.get('clean') or {}, state['clean'], results)
+    _apply_dedupe(data.get('dedupe') or {}, state['dedupe'], results)
 
 
 def _apply_preset(data, state, results):
@@ -1015,7 +1033,7 @@ def _apply_replace(data, state, results):
 
 _APPLIERS = {'pull': _apply_library_modes, 'push': _apply_library_modes,
              'audit': _apply_library_modes, 'clean': _apply_clean, 'dedupe': _apply_dedupe,
-             'preset': _apply_preset, 'replace': _apply_replace}
+             'tidy': _apply_tidy, 'preset': _apply_preset, 'replace': _apply_replace}
 
 
 def _on_apply(data):
