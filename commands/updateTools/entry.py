@@ -815,9 +815,19 @@ def _preset_libraries(urls, labels, op_id):
     return held['loaded']
 
 
+def _plan_history(data, settings, labels, method, thumbs):
+    """Show one library's stored backups, newest first, for the Restore view."""
+    url = data.get('library')
+    if not url:
+        raise app_data.PageError('Select a library to show its backup history.')
+    entries = library.list_library_backups(url)
+    view = app_data.history_view(entries, url, labels)
+    return view, {'mode': 'history', 'url': url, 'backups': {e['file']: e for e in entries}}
+
+
 _PLANNERS = {'pull': _plan_pull, 'push': _plan_push, 'audit': _plan_audit, 'clean': _plan_clean,
              'dedupe': _plan_dedupe, 'tidy': _plan_tidy, 'preset': _plan_preset,
-             'replace': _plan_replace}
+             'replace': _plan_replace, 'history': _plan_history}
 
 
 def _on_plan(data):
@@ -1031,9 +1041,31 @@ def _apply_replace(data, state, results):
                                                 toolrecord.summarize(write['before'])['name']))
 
 
+def _apply_history(data, state, results):
+    """Restore the chosen backup of the library the preview listed. The restore writes the backup
+    back through library.save_library, which first backs up the content it replaces."""
+    lib_file = data.get('file')
+    entry = state['backups'].get(lib_file) if lib_file else None
+    if entry is None:
+        raise app_data.PageError('That backup is no longer in the preview. Select Preview again.')
+    url = state['url']
+    target = app_data.library_label(dict(_library_pairs or []), url)
+    _begin_write()
+    try:
+        ok, why = library.restore_library(url, lib_file)
+    except Exception as e:
+        futil.log(f'{CMD_NAME}: restore_library raised\n' + traceback.format_exc())
+        ok, why = False, (f'The library could not be restored ({type(e).__name__}: {e}). See the '
+                          'Text Commands window.')
+    results.append(app_data.result_line('history', 'done' if ok else 'failed',
+                                        'Library restored from the backup.' if ok
+                                        else app_data.sentence(why), None, target))
+
+
 _APPLIERS = {'pull': _apply_library_modes, 'push': _apply_library_modes,
              'audit': _apply_library_modes, 'clean': _apply_clean, 'dedupe': _apply_dedupe,
-             'tidy': _apply_tidy, 'preset': _apply_preset, 'replace': _apply_replace}
+             'tidy': _apply_tidy, 'preset': _apply_preset, 'replace': _apply_replace,
+             'history': _apply_history}
 
 
 def _on_apply(data):

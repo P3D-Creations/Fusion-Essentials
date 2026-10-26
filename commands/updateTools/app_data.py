@@ -32,11 +32,12 @@ Values reach the page already formatted (fmt), so the page never re-derives a nu
 import copy
 import hashlib
 import json
+import time
 from urllib.parse import unquote
 
 from . import machines, matching, plan, sync, toolrecord
 
-MODES = ('pull', 'push', 'audit', 'clean', 'dedupe', 'tidy', 'preset', 'replace')
+MODES = ('pull', 'push', 'audit', 'clean', 'dedupe', 'tidy', 'preset', 'replace', 'history')
 SCOPES = ('document', 'selected', 'active')
 SCOPE_ROOT_LABELS = {'hub': 'Hub Libraries', 'cloud': 'Cloud', 'local': 'Local'}
 NO_MACHINE_KEY = ''
@@ -221,6 +222,31 @@ def library_label(labels, url):
         parts[-1] = _without_hub_ext(parts[-1])
         label = '/'.join(parts)
     return label
+
+
+# ---------------------------------------------------------------------------------------------
+# Library history: the stored backups of one library, for the Restore view
+# ---------------------------------------------------------------------------------------------
+def when(timestamp):
+    """A backup timestamp (epoch seconds) as the page shows it, in the local time zone."""
+    try:
+        return time.strftime('%Y-%m-%d %H:%M', time.localtime(float(timestamp)))
+    except (TypeError, ValueError, OSError):
+        return ''
+
+
+def history_row(entry):
+    """One backup as a page row: {'file', 'when', 'timestamp', 'tools'}."""
+    return {'file': entry.get('file', ''), 'when': when(entry.get('timestamp')),
+            'timestamp': entry.get('timestamp'),
+            'tools': plural(int(entry.get('tool_count') or 0), 'tool')}
+
+
+def history_view(backup_entries, url, labels):
+    """The Restore view for one library: its display path and its backups, newest first.
+    backup_entries: library.list_library_backups output."""
+    return {'mode': 'history', 'library': url, 'library_label': library_label(labels, url),
+            'backups': [history_row(e) for e in backup_entries]}
 
 
 class Thumbs:

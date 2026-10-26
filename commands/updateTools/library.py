@@ -35,7 +35,7 @@ import adsk.cam
 import adsk.core
 
 from ...lib import fusion360utils as futil
-from . import app_data, document_tools, plan, sync, toolrecord
+from . import app_data, backups, document_tools, plan, sync, toolrecord
 
 LOCATIONS = (
     ('hub', 'HubLibraryLocation'),
@@ -194,6 +194,7 @@ def save_library(url_text, library_json, written_indices):
         libs = tool_libraries()
     except Exception as e:
         return False, _logged('The tool libraries could not be read.', e, 'Nothing was changed.')
+    _backup_before_write(url_text, libs)
     if is_hub_url(url_text):
         return _save_hub_library(libs, url_text, library_json, written_indices)
     url = _url(url_text)
@@ -204,6 +205,58 @@ def save_library(url_text, library_json, written_indices):
     except Exception as e:
         return False, _logged('The library could not be written.', e)
     return _verify_saved(libs, url_text, library_json, written_indices)
+
+
+def _backup_data_dir():
+    """The add-in data directory backups live under, or None when it cannot be found. Imported
+    lazily so a test can stub it and the module loads without the add-in's settings side effects."""
+    try:
+        from ... import shared_state
+        return shared_state.get_settings_directory()
+    except Exception as e:
+        futil.log(f'Tool sync: the backup directory could not be found ({type(e).__name__}: {e})')
+        return None
+
+
+def _backup_before_write(url_text, libs):
+    """Back up the library's CURRENT content before a write, so the change can be rolled back. A
+    read or write failure is logged, never raised: it must not lose the user's change."""
+    base = _backup_data_dir()
+    if base is None:
+        return
+    _lib, current, why = read_library(url_text, libs)
+    if current is None:
+        futil.log(f'Tool sync: {_shown(url_text)} was not backed up before the write '
+                  f'({why or "it could not be read"}).')
+        return
+    try:
+        backups.write_backup(base, url_text, current)
+    except Exception as e:
+        futil.log(f'Tool sync: {_shown(url_text)} could not be backed up before the write '
+                  f'({type(e).__name__}: {e}).')
+
+
+def list_library_backups(url_text):
+    """Every stored backup of a library, newest first ([] when none or the directory is missing).
+    Each entry is {'file', 'url', 'timestamp', 'tool_count'} (backups.list_backups)."""
+    base = _backup_data_dir()
+    return backups.list_backups(base, url_text) if base is not None else []
+
+
+def restore_library(url_text, lib_file):
+    """Restore a stored backup by writing it back through save_library (which first backs up the
+    content it replaces, so a restore is itself undoable). Returns (ok, why)."""
+    base = _backup_data_dir()
+    if base is None:
+        return False, 'The backup folder could not be found. Nothing was changed.'
+    try:
+        library_json = backups.read_backup(base, url_text, lib_file)
+    except Exception as e:
+        return False, _logged('The backup could not be read.', e, 'Nothing was changed.')
+    if not isinstance(library_json, dict):
+        return False, 'The backup could not be read. Nothing was changed.'
+    tools = library_json.get('data') or []
+    return save_library(url_text, library_json, range(len(tools)))
 
 
 def _logged(text, error, then=''):

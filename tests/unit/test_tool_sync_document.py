@@ -2079,8 +2079,10 @@ NEW = {'data': [tool('a'), tool('b', **{'start-values': {'presets': [dict(PRESET
 
 
 @pytest.fixture
-def libraries(monkeypatch):
+def libraries(monkeypatch, tmp_path):
     fake = _Libraries({HUB: OLD, 'cloud://Scratch.tools': OLD})
+    fake.backup_dir = str(tmp_path)
+    monkeypatch.setattr(library, '_backup_data_dir', lambda: fake.backup_dir)
     monkeypatch.setattr(library, 'tool_libraries', fake.fresh)
     now = [0.0]
     monkeypatch.setattr(library, '_clock', lambda: now[0])
@@ -2260,6 +2262,47 @@ class TestSaveLibrary:
         assert libraries.calls == []
 
 
+class TestLibraryBackups:
+    """save_library backs up the PRE-change content before every write; a restore writes a chosen
+    backup back through save_library and is itself backed up; a failed/missing backup never blocks."""
+
+    def _read(self, libraries, url, entry):
+        return library.backups.read_backup(libraries.backup_dir, url, entry['file'])
+
+    def test_a_cloud_write_backs_up_the_content_it_replaces(self, libraries):
+        assert library.save_library('cloud://Scratch.tools', NEW, [1]) == (True, '')
+        (entry,) = library.list_library_backups('cloud://Scratch.tools')
+        assert entry['tool_count'] == 2
+        assert self._read(libraries, 'cloud://Scratch.tools', entry) == OLD   # pre-change, not NEW
+
+    def test_a_hub_write_backs_up_the_content_it_replaces(self, libraries):
+        assert library.save_library(HUB, NEW, [1]) == (True, '')
+        (entry,) = library.list_library_backups(HUB)
+        assert self._read(libraries, HUB, entry) == OLD
+
+    def test_a_restore_writes_the_backup_back_and_backs_up_what_it_replaced(self, libraries):
+        assert library.save_library('cloud://Scratch.tools', NEW, [1]) == (True, '')
+        (old_backup,) = library.list_library_backups('cloud://Scratch.tools')
+        assert library.restore_library('cloud://Scratch.tools', old_backup['file']) == (True, '')
+        assert libraries.store['cloud://Scratch.tools'] == OLD
+        entries = library.list_library_backups('cloud://Scratch.tools')
+        assert len(entries) == 2                      # the restore backed up the NEW it replaced
+        contents = [self._read(libraries, 'cloud://Scratch.tools', e) for e in entries]
+        assert OLD in contents and NEW in contents
+
+    def test_a_backup_failure_does_not_block_the_write(self, libraries, monkeypatch):
+        def boom(*_a, **_k):
+            raise RuntimeError('disk full')
+        monkeypatch.setattr(library.backups, 'write_backup', boom)
+        assert library.save_library('cloud://Scratch.tools', NEW, [1]) == (True, '')
+        assert libraries.store['cloud://Scratch.tools'] == NEW
+
+    def test_no_backup_directory_does_not_block_the_write(self, libraries, monkeypatch):
+        monkeypatch.setattr(library, '_backup_data_dir', lambda: None)
+        assert library.save_library(HUB, NEW, [1]) == (True, '')
+        assert libraries.store[HUB] == NEW and library.list_library_backups(HUB) == []
+
+
 # ---------------------------------------------------------------------------------------------
 # Each engine piped into its page adapter on the fakes, as entry.py wires them
 # ---------------------------------------------------------------------------------------------
@@ -2373,6 +2416,29 @@ class TestEntry:
         assert entry._engine_status() == []
         assert entry._engine(entry.library, 'apply_dedupe', 'Deduplicate Tools') is \
             library.apply_dedupe
+
+    def test_history_plan_lists_backups_and_apply_restores_the_chosen_one(self, monkeypatch):
+        entries = [{'file': 'b2.json', 'url': 'cloud://L.tools', 'timestamp': 2000.0,
+                    'tool_count': 3},
+                   {'file': 'b1.json', 'url': 'cloud://L.tools', 'timestamp': 1000.0,
+                    'tool_count': 1}]
+        monkeypatch.setattr(library, 'list_library_backups', lambda url: entries)
+        view, state = entry._plan_history({'library': 'cloud://L.tools'}, {}, {}, 'product_id', None)
+        assert [r['file'] for r in view['backups']] == ['b2.json', 'b1.json']
+        assert (view['backups'][0]['tools'], view['backups'][1]['tools']) == ('3 tools', '1 tool')
+        calls = []
+        monkeypatch.setattr(library, 'restore_library',
+                            lambda url, f: (calls.append((url, f)), (True, ''))[1])
+        results = []
+        entry._apply_history({'file': 'b1.json'}, state, results)
+        assert calls == [('cloud://L.tools', 'b1.json')]
+        assert (results[0]['status'], results[0]['row']) == ('done', 'history')
+        with pytest.raises(app_data.PageError, match='no longer in the preview'):
+            entry._apply_history({'file': 'gone.json'}, state, results)
+
+    def test_history_plan_refuses_without_a_library(self):
+        with pytest.raises(app_data.PageError, match='Select a library'):
+            entry._plan_history({}, {}, {}, 'product_id', None)
 
     def test_an_apply_that_raises_midway_keeps_the_rows_already_written(self, monkeypatch):
         monkeypatch.setattr(library, 'document_identity', lambda: 'doc')
